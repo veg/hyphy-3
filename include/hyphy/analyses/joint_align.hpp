@@ -3913,18 +3913,21 @@ public:
 
         // Build Alignment-Free Ohmic Conductance Laplacian L = D_deg - W, Moore-Penrose L^+,
         // and Foster Effective Resistance matrix Omega_af on the unaligned sequences!
-        std::vector<Scalar> upper_d;
-        upper_d.reserve(N * (N - 1) / 2);
-        for (size_t i = 0; i < N; ++i) {
-            for (size_t j = i + 1; j < N; ++j) {
-                Scalar d = D_af(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j));
-                if (d > 0.0) upper_d.push_back(d);
-            }
-        }
         Scalar sigma_af = 0.1;
-        if (!upper_d.empty()) {
-            std::sort(upper_d.begin(), upper_d.end());
-            sigma_af = std::max<Scalar>(1e-4, upper_d[upper_d.size() / 2]);
+        {
+            std::vector<Scalar> upper_d;
+            upper_d.reserve(N * (N - 1) / 2);
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t j = i + 1; j < N; ++j) {
+                    Scalar d = D_af(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j));
+                    if (d > 0.0) upper_d.push_back(d);
+                }
+            }
+            if (!upper_d.empty()) {
+                const size_t mid = upper_d.size() / 2;
+                std::nth_element(upper_d.begin(), upper_d.begin() + static_cast<ptrdiff_t>(mid), upper_d.end());
+                sigma_af = std::max<Scalar>(1e-4, upper_d[mid]);
+            }
         }
 
         Matrix Omega_af = D_af;
@@ -4033,27 +4036,32 @@ public:
 
         // Fuse direct evolutionary distance D_af with Ohmic circuit resistance Omega_af
         // (normalized to the median evolutionary scale) and construct the Grounded Green's Spectral Scaffold!
-        std::vector<Scalar> upper_om;
-        upper_om.reserve(N * (N - 1) / 2);
-        for (size_t i = 0; i < N; ++i) {
-            for (size_t j = i + 1; j < N; ++j) {
-                upper_om.push_back(Omega_af(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)));
+        Scalar med_om = 1.0;
+        {
+            std::vector<Scalar> upper_om;
+            upper_om.reserve(N * (N - 1) / 2);
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t j = i + 1; j < N; ++j) {
+                    upper_om.push_back(Omega_af(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)));
+                }
+            }
+            if (!upper_om.empty()) {
+                const size_t mid = upper_om.size() / 2;
+                std::nth_element(upper_om.begin(), upper_om.begin() + static_cast<ptrdiff_t>(mid), upper_om.end());
+                med_om = std::max<Scalar>(1e-6, upper_om[mid]);
             }
         }
-        Scalar med_om = 1.0;
-        if (!upper_om.empty()) {
-            std::sort(upper_om.begin(), upper_om.end());
-            med_om = std::max<Scalar>(1e-6, upper_om[upper_om.size() / 2]);
-        }
-        Matrix D_ohmic_af = 0.70 * D_af + 0.30 * (sigma_af / med_om) * Omega_af;
+        D_af = 0.70 * D_af + 0.30 * (sigma_af / med_om) * Omega_af;
+        Omega_af.resize(0, 0);
 
         std::vector<std::string> taxon_names(N);
         for (size_t t = 0; t < N; ++t) taxon_names[t] = unaligned_seqs[t].name;
 
         // Build balanced Grounded Dirichlet Green's Function Spectral Guide Tree
         Tree guide_tree = TreeEngine::build_spectral_scaffold_from_distances(
-            D_ohmic_af, taxon_names, false
+            D_af, taxon_names, false
         );
+        D_af.resize(0, 0);
 
         if (!settings.quiet) {
             std::ostringstream ss;
@@ -4080,10 +4088,12 @@ public:
         //    Each profile column c at node v stores its standard Felsenstein partial conditional likelihood
         //    vector \ell_c^{(v)} \in R_+^S (\ell_{c,x}^{(v)} \propto P(Data_{v,c} | X_v = x)), normalized so
         //    that its equilibrium expectation is unity (\sum_{x=1}^S \pi_x \ell_{c,x}^{(v)} = 1).
+        //    tax_pos stores sparse (taxon_idx, codon_pos) pairs for leaves in clade v so memory is O(L * N)
+        //    rather than O(L * N^2), and child profiles are released immediately upon parent merge.
         struct NodeProfile {
-            std::vector<Vector> L;                      // Felsenstein partial likelihoods \ell_c^{(v)}, size L_v x S
-            std::vector<Scalar> occupancy;              // clade column occupancy o_c^{(v)} in (0, 1]
-            std::vector<std::vector<int32_t>> tax_pos;  // size L_v x N (-1 if gap in taxon t)
+            std::vector<Vector> L;                                         // Felsenstein partial likelihoods \ell_c^{(v)}, size L_v x S
+            std::vector<Scalar> occupancy;                                 // clade column occupancy o_c^{(v)} in (0, 1]
+            std::vector<std::vector<std::pair<uint32_t, int32_t>>> tax_pos; // sparse (taxon_idx, codon_pos) per column
             size_t num_leaves = 0;
         };
 
@@ -4412,7 +4422,7 @@ public:
             size_t L_new = path.size();
             parent.L.resize(L_new);
             parent.occupancy.resize(L_new);
-            parent.tax_pos.assign(L_new, std::vector<int32_t>(N, -1));
+            parent.tax_pos.resize(L_new);
 
             Scalar w_left = static_cast<Scalar>(left.num_leaves) / static_cast<Scalar>(parent.num_leaves);
             Scalar w_right = static_cast<Scalar>(right.num_leaves) / static_cast<Scalar>(parent.num_leaves);
@@ -4428,9 +4438,12 @@ public:
                         parent.L[col] = w_left * L1_fwd[st.i] + w_right * L2_fwd[st.j];
                     }
                     parent.occupancy[col] = w_left * left.occupancy[st.i] + w_right * right.occupancy[st.j];
-                    for (size_t t = 0; t < N; ++t) {
-                        parent.tax_pos[col][t] = (left.tax_pos[st.i][t] != -1) ? left.tax_pos[st.i][t] : right.tax_pos[st.j][t];
-                    }
+                    const auto& l_tp = left.tax_pos[st.i];
+                    const auto& r_tp = right.tax_pos[st.j];
+                    auto& out_tp = parent.tax_pos[col];
+                    out_tp.reserve(l_tp.size() + r_tp.size());
+                    out_tp.insert(out_tp.end(), l_tp.begin(), l_tp.end());
+                    out_tp.insert(out_tp.end(), r_tp.begin(), r_tp.end());
                 } else if (st.op == 1) {
                     parent.L[col] = L1_fwd[st.i];
                     parent.occupancy[col] = w_left * left.occupancy[st.i];
@@ -4455,9 +4468,9 @@ public:
                 lp.num_leaves = 1;
                 lp.L.resize(m);
                 lp.occupancy.assign(m, 1.0);
-                lp.tax_pos.assign(m, std::vector<int32_t>(N, -1));
+                lp.tax_pos.resize(m);
                 for (size_t k = 0; k < m; ++k) {
-                    lp.tax_pos[k][tid] = static_cast<int32_t>(k);
+                    lp.tax_pos[k].push_back({static_cast<uint32_t>(tid), static_cast<int32_t>(k)});
                     int8_t sc = taxon_codons[tid][k];
                     if (sc >= 0 && sc < S) {
                         // Standard Felsenstein leaf conditional likelihood \ell_{k,x}^{(t)} = I[x == sc] / \pi_{sc}
@@ -4472,11 +4485,13 @@ public:
             } else {
                 if (node.children.empty()) continue;
                 int32_t c0 = node.children[0];
-                NodeProfile cur = profiles[c0];
+                NodeProfile cur = std::move(profiles[c0]);
+                profiles[c0] = NodeProfile{};
                 Scalar bl0 = guide_tree.nodes[c0].branch_length;
                 for (size_t ci = 1; ci < node.children.size(); ++ci) {
                     int32_t ck = node.children[ci];
                     cur = align_two_profiles(cur, (ci == 1) ? bl0 : 1e-4, profiles[ck], guide_tree.nodes[ck].branch_length);
+                    profiles[ck] = NodeProfile{};
                 }
                 profiles[nid] = std::move(cur);
             }
@@ -4484,22 +4499,30 @@ public:
 
         // 5. Assemble Root Profile Alignment
         NodeProfile root_prof = std::move(profiles[guide_tree.root_id]);
+        std::vector<NodeProfile>().swap(profiles);
 
         size_t C_total = root_prof.L.size();
 
         Alignment de_novo_aln;
-        for (size_t t = 0; t < N; ++t) {
-            std::string aligned_raw;
-            aligned_raw.reserve(3 * C_total);
+        {
+            std::vector<std::string> aligned_by_tax(N, std::string(3 * C_total, '-'));
             for (size_t col = 0; col < C_total; ++col) {
-                int32_t pos = root_prof.tax_pos[col][t];
-                if (pos >= 0 && static_cast<size_t>(pos) < taxon_triplets[t].size()) {
-                    aligned_raw += taxon_triplets[t][pos];
-                } else {
-                    aligned_raw += "---";
+                for (const auto& [tid, pos] : root_prof.tax_pos[col]) {
+                    if (tid < N && pos >= 0 && static_cast<size_t>(pos) < taxon_triplets[tid].size()) {
+                        const std::string& trip = taxon_triplets[tid][static_cast<size_t>(pos)];
+                        if (trip.size() == 3) {
+                            aligned_by_tax[tid][3 * col]     = trip[0];
+                            aligned_by_tax[tid][3 * col + 1] = trip[1];
+                            aligned_by_tax[tid][3 * col + 2] = trip[2];
+                        }
+                    }
                 }
             }
-            de_novo_aln.add_sequence(taxon_names[t], aligned_raw);
+            std::vector<std::vector<std::pair<uint32_t, int32_t>>>().swap(root_prof.tax_pos);
+            for (size_t t = 0; t < N; ++t) {
+                de_novo_aln.add_sequence(taxon_names[t], aligned_by_tax[t]);
+                std::string().swap(aligned_by_tax[t]);
+            }
         }
         de_novo_aln.finalize(gcode);
 
