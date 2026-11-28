@@ -291,6 +291,86 @@ public:
         return compute_tree_log_likelihood_from_P(tree, aln, P_branches, mg94_model.pi, S, custom_leaf_to_taxon, p_bridges_ptr);
     }
 
+    // Single-pattern log-likelihood when tree has no Wheatstone bridges:
+    // extracts single columns in O(S^2) on unambiguous leaves (instead of SxS GEMM) and avoids per-branch heap allocations.
+    template <typename ApplyBranchFn>
+    static Scalar compute_pattern_log_likelihood_spectral(
+        const Tree& tree,
+        const SitePattern& pattern,
+        const std::vector<size_t>& leaf_to_taxon,
+        const Vector& root_pi,
+        ApplyBranchFn&& apply_branch,
+        std::vector<Vector>& node_L,
+        std::vector<double>& node_log_scale,
+        std::vector<int8_t>& node_exact_state,
+        Vector& child_msg_buf
+    ) {
+        constexpr double SCALER_THRESH = 1e-150;
+        constexpr double SCALER_UP = 1e150;
+        constexpr double LOG_SCALER = 345.38776394910684;
+        const int S = static_cast<int>(root_pi.size());
+
+        for (int32_t node_id : tree.post_order) {
+            const auto& node = tree.nodes[node_id];
+            if (node.is_leaf) {
+                const size_t t_idx = leaf_to_taxon[node_id];
+                node_log_scale[node_id] = 0.0;
+                if (t_idx < pattern.states.size()) {
+                    const int8_t st = pattern.states[t_idx];
+                    if (st >= 0 && st < S) {
+                        node_exact_state[node_id] = st;
+                        continue;
+                    }
+                }
+                node_exact_state[node_id] = -1;
+                init_leaf_likelihood(pattern, t_idx, S, node_L[node_id]);
+            } else {
+                node_exact_state[node_id] = -1;
+                double scale_sum = 0.0;
+                int boost_count = 0;
+                bool first_child = true;
+
+                for (int32_t cid : node.children) {
+                    scale_sum += node_log_scale[cid];
+                    apply_branch(cid, node_L[cid], node_exact_state[cid], child_msg_buf);
+                    if (first_child) {
+                        node_L[node_id] = child_msg_buf;
+                        first_child = false;
+                    } else {
+                        node_L[node_id].array() *= child_msg_buf.array();
+                    }
+                    double cur_max = node_L[node_id].maxCoeff();
+                    while (cur_max < SCALER_THRESH && cur_max > 0.0) {
+                        node_L[node_id] *= SCALER_UP;
+                        cur_max *= SCALER_UP;
+                        boost_count++;
+                    }
+                }
+
+                if (first_child) {
+                    node_L[node_id].setOnes(S);
+                    node_log_scale[node_id] = scale_sum;
+                } else {
+                    double max_val = node_L[node_id].maxCoeff();
+                    while (max_val < SCALER_THRESH && max_val > 0.0) {
+                        node_L[node_id] *= SCALER_UP;
+                        max_val *= SCALER_UP;
+                        boost_count++;
+                    }
+                    node_log_scale[node_id] = scale_sum - boost_count * LOG_SCALER;
+                }
+            }
+        }
+
+        const int8_t root_st = node_exact_state[tree.root_id];
+        if (root_st >= 0 && root_st < S) {
+            const Scalar pat_l = root_pi(root_st);
+            return (pat_l > 0.0) ? (std::log(pat_l) + node_log_scale[tree.root_id]) : Scalar(-1e20);
+        }
+        const Scalar pat_l = root_pi.dot(node_L[tree.root_id]);
+        return (pat_l > 0.0) ? (std::log(pat_l) + node_log_scale[tree.root_id]) : Scalar(-1e20);
+    }
+
     // Reusable thread-local workspace for batched 61 x B_tile Inside-only (Felsenstein pruning) GEMM traversals
     struct BatchedInsideWorkspace {
         std::vector<Matrix> D;              // [num_nodes] each S x B_cap

@@ -2123,12 +2123,13 @@ public:
         FELSettings fel_s;
         fel_s.p_value_threshold = settings.p_value_threshold;
         fel_s.full_model = false;
+        fel_s.compute_ancestral_subs = false;
 
         // 1. Run FEL on the Stage 1+2 MAP realigned alignment
         FELAnalyzer fel_map(tree, map_aln, mg_params, fel_s);
         fel_map.run();
 
-        // 2. Only run a separate FEL pass on initial_aln if Stage 1+2 modified at least one sequence
+        // 2. Only evaluate changed columns in initial_aln when Stage 1+2 shifted codons
         bool any_seq_changed = (initial_aln.num_codons != map_aln.num_codons);
         if (!any_seq_changed) {
             for (size_t t = 0; t < N; ++t) {
@@ -2138,12 +2139,56 @@ public:
                 }
             }
         }
-        std::optional<FELAnalyzer> fel_rigid_opt;
+        std::vector<SiteResult> rigid_results_buf;
         if (any_seq_changed && initial_aln.num_codons == map_aln.num_codons) {
-            fel_rigid_opt.emplace(tree, initial_aln, mg_params, fel_s);
-            fel_rigid_opt->run();
+            const bool freqs_match =
+                initial_aln.pos_nuc_frequencies.isApprox(map_aln.pos_nuc_frequencies, 1e-12) &&
+                initial_aln.codon_frequencies_f3x4.size() == map_aln.codon_frequencies_f3x4.size() &&
+                initial_aln.codon_frequencies_f3x4.isApprox(map_aln.codon_frequencies_f3x4, 1e-12);
+            if (freqs_match) {
+                FELAnalyzer fel_rigid(tree, initial_aln, mg_params, fel_s);
+                std::vector<size_t> l2t(tree.num_nodes(), static_cast<size_t>(-1));
+                for (const auto& node : tree.nodes) {
+                    if (node.is_leaf) l2t[node.id] = LikelihoodEngine::find_taxon_index(initial_aln, node.name);
+                }
+                rigid_results_buf = fel_map.site_results;
+                std::vector<size_t> changed_sites;
+                for (size_t c = 0; c < C; ++c) {
+                    const auto& p_init = initial_aln.patterns[initial_aln.site_to_pattern[c]];
+                    const auto& p_map  = map_aln.patterns[map_aln.site_to_pattern[c]];
+                    if (p_init.states != p_map.states || p_init.ambiguous_masks != p_map.ambiguous_masks) {
+                        changed_sites.push_back(c);
+                    }
+                }
+                std::vector<int> solved_pat(initial_aln.patterns.size(), 0);
+                std::vector<size_t> unique_changed_pats;
+                for (size_t c : changed_sites) {
+                    size_t pid = initial_aln.site_to_pattern[c];
+                    if (!solved_pat[pid]) {
+                        solved_pat[pid] = 1;
+                        unique_changed_pats.push_back(pid);
+                    }
+                }
+                std::vector<SiteResult> pat_res(unique_changed_pats.size());
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic)
+                #endif
+                for (size_t k = 0; k < unique_changed_pats.size(); ++k) {
+                    pat_res[k] = fel_rigid.analyze_pattern(unique_changed_pats[k], l2t);
+                }
+                std::unordered_map<size_t, size_t> pid_to_k;
+                for (size_t k = 0; k < unique_changed_pats.size(); ++k) pid_to_k[unique_changed_pats[k]] = k;
+                for (size_t c : changed_sites) {
+                    rigid_results_buf[c] = pat_res[pid_to_k[initial_aln.site_to_pattern[c]]];
+                    rigid_results_buf[c].site_index = c;
+                }
+            } else {
+                FELAnalyzer fel_rigid(tree, initial_aln, mg_params, fel_s);
+                fel_rigid.run();
+                rigid_results_buf = std::move(fel_rigid.site_results);
+            }
         }
-        const auto& rigid_site_results = fel_rigid_opt.has_value() ? fel_rigid_opt->site_results : fel_map.site_results;
+        const auto& rigid_site_results = !rigid_results_buf.empty() ? rigid_results_buf : fel_map.site_results;
 
         // Map each site to its indel window (if any)
         std::vector<int> site_to_win(C, -1);
@@ -2686,41 +2731,76 @@ public:
 
         // Compute pairwise amino-acid identity and homology Z-scores across the aligned cohort for the audit report
         {
+            const size_t n_tax_adm = cur_aln.num_taxa;
+            const size_t total_pairs = n_tax_adm * (n_tax_adm - 1) / 2;
+            std::vector<Scalar> max_ids(n_tax_adm, 0.0);
+            std::vector<Scalar> max_zs(n_tax_adm, 0.0);
             std::vector<Scalar> pair_ids, pair_zs;
-            for (size_t i = 0; i < cur_aln.num_taxa; ++i) {
-                Scalar max_id = 0.0, max_z = 0.0;
-                for (size_t j = 0; j < cur_aln.num_taxa; ++j) {
-                    if (i == j) continue;
-                    size_t shared = 0, same_aa = 0;
-                    for (size_t c = 0; c < cur_aln.num_codons; ++c) {
-                        int8_t ci = cur_aln.sequences[i].codons[c];
-                        int8_t cj = cur_aln.sequences[j].codons[c];
-                        if (ci >= 0 && cj >= 0) {
-                            shared++;
-                            if (gcode_adm.sense_codon_aa[ci] == gcode_adm.sense_codon_aa[cj]) same_aa++;
+            pair_ids.reserve(total_pairs);
+            pair_zs.reserve(total_pairs);
+
+            #ifdef _OPENMP
+            #pragma omp parallel
+            #endif
+            {
+                std::vector<Scalar> loc_max_id(n_tax_adm, 0.0);
+                std::vector<Scalar> loc_max_z(n_tax_adm, 0.0);
+                std::vector<Scalar> loc_ids, loc_zs;
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 8)
+                #endif
+                for (size_t i = 0; i < n_tax_adm; ++i) {
+                    const auto& c_i = cur_aln.sequences[i].codons;
+                    for (size_t j = i + 1; j < n_tax_adm; ++j) {
+                        const auto& c_j = cur_aln.sequences[j].codons;
+                        size_t shared = 0, same_aa = 0;
+                        for (size_t c = 0; c < cur_aln.num_codons; ++c) {
+                            int8_t ci = c_i[c];
+                            int8_t cj = c_j[c];
+                            if (ci >= 0 && cj >= 0) {
+                                shared++;
+                                if (gcode_adm.sense_codon_aa[ci] == gcode_adm.sense_codon_aa[cj]) same_aa++;
+                            }
                         }
-                    }
-                    if (shared > 0) {
-                        Scalar id_ij = static_cast<Scalar>(same_aa) / static_cast<Scalar>(shared);
-                        Scalar p0 = 0.06;
-                        Scalar sd0 = std::sqrt(p0 * (1.0 - p0) / static_cast<Scalar>(shared));
-                        Scalar z_ij = (id_ij - p0) / std::max<Scalar>(1e-4, sd0);
-                        max_id = std::max(max_id, id_ij);
-                        max_z = std::max(max_z, z_ij);
-                        if (j > i) {
-                            pair_ids.push_back(id_ij);
-                            pair_zs.push_back(z_ij);
+                        if (shared > 0) {
+                            Scalar id_ij = static_cast<Scalar>(same_aa) / static_cast<Scalar>(shared);
+                            Scalar p0 = 0.06;
+                            Scalar sd0 = std::sqrt(p0 * (1.0 - p0) / static_cast<Scalar>(shared));
+                            Scalar z_ij = (id_ij - p0) / std::max<Scalar>(1e-4, sd0);
+                            loc_max_id[i] = std::max(loc_max_id[i], id_ij);
+                            loc_max_id[j] = std::max(loc_max_id[j], id_ij);
+                            loc_max_z[i] = std::max(loc_max_z[i], z_ij);
+                            loc_max_z[j] = std::max(loc_max_z[j], z_ij);
+                            loc_ids.push_back(id_ij);
+                            loc_zs.push_back(z_ij);
                         }
                     }
                 }
-                res.admission_report.entries[i].max_aa_identity = max_id;
-                res.admission_report.entries[i].max_homology_z = max_z;
+
+                #ifdef _OPENMP
+                #pragma omp critical
+                #endif
+                {
+                    for (size_t t = 0; t < n_tax_adm; ++t) {
+                        max_ids[t] = std::max(max_ids[t], loc_max_id[t]);
+                        max_zs[t] = std::max(max_zs[t], loc_max_z[t]);
+                    }
+                    pair_ids.insert(pair_ids.end(), loc_ids.begin(), loc_ids.end());
+                    pair_zs.insert(pair_zs.end(), loc_zs.begin(), loc_zs.end());
+                }
+            }
+
+            for (size_t t = 0; t < n_tax_adm; ++t) {
+                res.admission_report.entries[t].max_aa_identity = max_ids[t];
+                res.admission_report.entries[t].max_homology_z = max_zs[t];
             }
             if (!pair_ids.empty()) {
-                std::sort(pair_ids.begin(), pair_ids.end());
-                std::sort(pair_zs.begin(), pair_zs.end());
-                res.admission_report.median_aa_identity = pair_ids[pair_ids.size() / 2];
-                res.admission_report.median_pairwise_z = pair_zs[pair_zs.size() / 2];
+                const size_t mid = pair_ids.size() / 2;
+                std::nth_element(pair_ids.begin(), pair_ids.begin() + static_cast<ptrdiff_t>(mid), pair_ids.end());
+                std::nth_element(pair_zs.begin(), pair_zs.begin() + static_cast<ptrdiff_t>(mid), pair_zs.end());
+                res.admission_report.median_aa_identity = pair_ids[mid];
+                res.admission_report.median_pairwise_z = pair_zs[mid];
             }
         }
 
@@ -5829,7 +5909,10 @@ public:
     static std::vector<AlignmentObjectiveEvaluation> evaluate_candidate_alignments(
         const std::vector<std::pair<std::string, Alignment>>& candidates,
         std::optional<Tree> ref_tree = std::nullopt,
-        const JointAlignSettings& settings = JointAlignSettings{}
+        const JointAlignSettings& settings = JointAlignSettings{},
+        const MG94Parameters* pre_fitted_mg_params = nullptr,
+        const Tree* pre_fitted_work_tree = nullptr,
+        bool compute_option5_posteriors = true
     ) {
         std::vector<AlignmentObjectiveEvaluation> evals;
         if (candidates.empty()) return evals;
@@ -5838,33 +5921,38 @@ public:
         // 1. Determine common reference tree and global MG94 parameters from the first alignment (or ref_tree)
         const Alignment& base_aln = candidates[0].second;
         Tree tree;
-        if (ref_tree.has_value()) {
-            tree = *ref_tree;
-        } else if (!base_aln.embedded_tree_newick.empty()) {
-            tree = Tree::from_newick(base_aln.embedded_tree_newick);
-        } else {
-            TreeEngineSettings tes;
-            tes.quiet = true;
-            TreeEngine te(tes);
-            auto te_res = te.run(base_aln);
-            tree = te_res.optimized_tree;
-        }
-        LikelihoodEngine::reconcile_tree_leaf_names(tree, base_aln);
-
-        GTRFitter gtr_fitter(tree, base_aln);
-        auto gtr_fit = gtr_fitter.fit();
         MG94Parameters mg_params;
-        mg_params.theta_AC = gtr_fit.params.theta_AC;
-        mg_params.theta_AT = gtr_fit.params.theta_AT;
-        mg_params.theta_CG = gtr_fit.params.theta_CG;
-        mg_params.theta_CT = gtr_fit.params.theta_CT;
-        mg_params.theta_GT = gtr_fit.params.theta_GT;
+        if (pre_fitted_mg_params != nullptr && pre_fitted_work_tree != nullptr) {
+            tree = *pre_fitted_work_tree;
+            mg_params = *pre_fitted_mg_params;
+        } else {
+            if (ref_tree.has_value()) {
+                tree = *ref_tree;
+            } else if (!base_aln.embedded_tree_newick.empty()) {
+                tree = Tree::from_newick(base_aln.embedded_tree_newick);
+            } else {
+                TreeEngineSettings tes;
+                tes.quiet = true;
+                TreeEngine te(tes);
+                auto te_res = te.run(base_aln);
+                tree = te_res.optimized_tree;
+            }
+            LikelihoodEngine::reconcile_tree_leaf_names(tree, base_aln);
 
-        MG94Fitter mg_fitter(gtr_fit.tree, base_aln);
-        auto mg_fit = mg_fitter.fit_omega_and_scale(1.0, mg_params);
-        mg_params.alpha = 1.0;
-        mg_params.beta = mg_fit.x_opt(0);
-        tree = mg_fit.tree;
+            GTRFitter gtr_fitter(tree, base_aln);
+            auto gtr_fit = gtr_fitter.fit();
+            mg_params.theta_AC = gtr_fit.params.theta_AC;
+            mg_params.theta_AT = gtr_fit.params.theta_AT;
+            mg_params.theta_CG = gtr_fit.params.theta_CG;
+            mg_params.theta_CT = gtr_fit.params.theta_CT;
+            mg_params.theta_GT = gtr_fit.params.theta_GT;
+
+            MG94Fitter mg_fitter(gtr_fit.tree, base_aln);
+            auto mg_fit = mg_fitter.fit_omega_and_scale(1.0, mg_params);
+            mg_params.alpha = 1.0;
+            mg_params.beta = mg_fit.x_opt(0);
+            tree = mg_fit.tree;
+        }
 
         const auto& gcode = *(base_aln.code ? base_aln.code : GeneticCode::universal());
         Vector pi_codon = base_aln.codon_frequencies_f3x4;
@@ -6032,91 +6120,135 @@ public:
             const Scalar log_1m_ext_cv = std::log(1.0 - p_ext_cv);
 
             std::vector<Scalar> col_match_acc(C, 0.0);
+            std::vector<Scalar> tax_log_z(N, 0.0);
+            std::vector<std::vector<Scalar>> thr_col_acc;
             constexpr int B_cv = 24;
             constexpr int BAND_W = 2 * B_cv + 1;
             const Scalar NEG_INF_CV = -1e18;
 
-            for (size_t t = 0; t < N; ++t) {
+            #ifdef _OPENMP
+            #pragma omp parallel
+            #endif
+            {
+                #ifdef _OPENMP
+                #pragma omp single
+                {
+                    if (compute_option5_posteriors) {
+                        thr_col_acc.assign(static_cast<size_t>(omp_get_num_threads()), std::vector<Scalar>(C, 0.0));
+                    }
+                }
+                const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                #else
+                if (compute_option5_posteriors) {
+                    thr_col_acc.assign(1, std::vector<Scalar>(C, 0.0));
+                }
+                const size_t tid = 0;
+                #endif
+                Eigen::MatrixXd fwd_M(C + 1, BAND_W);
+                Eigen::MatrixXd fwd_G(C + 1, BAND_W);
+                Eigen::MatrixXd bwd_M(C + 1, BAND_W);
+                Eigen::MatrixXd bwd_G(C + 1, BAND_W);
                 std::vector<int8_t> obs;
                 obs.reserve(C);
                 std::vector<int> cum_obs(C + 1, 0);
-                for (size_t c = 0; c < C; ++c) {
-                    if (aln.sequences[t].codons[c] >= 0) obs.push_back(aln.sequences[t].codons[c]);
-                    cum_obs[c + 1] = static_cast<int>(obs.size());
-                }
-                int M = static_cast<int>(obs.size());
-                Eigen::MatrixXd fwd_M = Eigen::MatrixXd::Constant(C + 1, BAND_W, NEG_INF_CV);
-                Eigen::MatrixXd fwd_G = Eigen::MatrixXd::Constant(C + 1, BAND_W, NEG_INF_CV);
-                fwd_M(0, B_cv) = 0.0;
 
-                for (size_t w = 1; w <= C; ++w) {
-                    const Vector& cav = full_cavity[w - 1][t];
-                    int center_prev = cum_obs[w - 1];
-                    int center_curr = cum_obs[w];
-                    int j_lo = std::max(0, center_curr - B_cv);
-                    int j_hi = std::min(M, center_curr + B_cv);
-                    for (int j = j_lo; j <= j_hi; ++j) {
-                        int k_curr = j - center_curr + B_cv;
-                        int k_prev_same = j - center_prev + B_cv;
-                        if (k_prev_same >= 0 && k_prev_same < BAND_W) {
-                            fwd_G(w, k_curr) = log_sum_exp(
-                                fwd_M(w - 1, k_prev_same) + log_open_cv,
-                                fwd_G(w - 1, k_prev_same) + log_ext_cv
-                            );
-                        }
-                        int k_prev_diag = (j - 1) - center_prev + B_cv;
-                        if (j >= 1 && k_prev_diag >= 0 && k_prev_diag < BAND_W) {
-                            Scalar emit = std::log(std::max<Scalar>(1e-12, cav(obs[static_cast<size_t>(j - 1)])));
-                            fwd_M(w, k_curr) = log_sum_exp(
-                                fwd_M(w - 1, k_prev_diag) + log_1m_open_cv + emit,
-                                fwd_G(w - 1, k_prev_diag) + log_1m_ext_cv + emit
-                            );
-                        }
+                #ifdef _OPENMP
+                #pragma omp for schedule(static)
+                #endif
+                for (size_t t = 0; t < N; ++t) {
+                    obs.clear();
+                    cum_obs[0] = 0;
+                    for (size_t c = 0; c < C; ++c) {
+                        if (aln.sequences[t].codons[c] >= 0) obs.push_back(aln.sequences[t].codons[c]);
+                        cum_obs[c + 1] = static_cast<int>(obs.size());
                     }
-                }
-                Scalar log_Z = log_sum_exp(fwd_M(C, B_cv), fwd_G(C, B_cv));
-                ev.loto_cv_log_l += log_Z;
+                    int M = static_cast<int>(obs.size());
+                    fwd_M.setConstant(NEG_INF_CV);
+                    fwd_G.setConstant(NEG_INF_CV);
+                    fwd_M(0, B_cv) = 0.0;
 
-                // Backward pass for Option 5 per-column posterior confidence
-                Eigen::MatrixXd bwd_M = Eigen::MatrixXd::Constant(C + 1, BAND_W, NEG_INF_CV);
-                Eigen::MatrixXd bwd_G = Eigen::MatrixXd::Constant(C + 1, BAND_W, NEG_INF_CV);
-                bwd_M(C, B_cv) = 0.0;
-                bwd_G(C, B_cv) = 0.0;
-                for (size_t w = C; w >= 1; --w) {
-                    const Vector& cav = full_cavity[w - 1][t];
-                    int center_prev = cum_obs[w - 1];
-                    int center_curr = cum_obs[w];
-                    int j_lo = std::max(0, center_curr - B_cv);
-                    int j_hi = std::min(M, center_curr + B_cv);
-                    for (int j = j_lo; j <= j_hi; ++j) {
-                        int k_curr = j - center_curr + B_cv;
-                        int k_prev_same = j - center_prev + B_cv;
-                        if (k_prev_same >= 0 && k_prev_same < BAND_W) {
-                            Scalar to_g = bwd_G(w, k_curr);
-                            bwd_M(w - 1, k_prev_same) = log_sum_exp(bwd_M(w - 1, k_prev_same), to_g + log_open_cv);
-                            bwd_G(w - 1, k_prev_same) = log_sum_exp(bwd_G(w - 1, k_prev_same), to_g + log_ext_cv);
+                    for (size_t w = 1; w <= C; ++w) {
+                        const Vector& cav = full_cavity[w - 1][t];
+                        int center_prev = cum_obs[w - 1];
+                        int center_curr = cum_obs[w];
+                        int j_lo = std::max(0, center_curr - B_cv);
+                        int j_hi = std::min(M, center_curr + B_cv);
+                        for (int j = j_lo; j <= j_hi; ++j) {
+                            int k_curr = j - center_curr + B_cv;
+                            int k_prev_same = j - center_prev + B_cv;
+                            if (k_prev_same >= 0 && k_prev_same < BAND_W) {
+                                fwd_G(w, k_curr) = log_sum_exp(
+                                    fwd_M(w - 1, k_prev_same) + log_open_cv,
+                                    fwd_G(w - 1, k_prev_same) + log_ext_cv
+                                );
+                            }
+                            int k_prev_diag = (j - 1) - center_prev + B_cv;
+                            if (j >= 1 && k_prev_diag >= 0 && k_prev_diag < BAND_W) {
+                                Scalar emit = std::log(std::max<Scalar>(1e-12, cav(obs[static_cast<size_t>(j - 1)])));
+                                fwd_M(w, k_curr) = log_sum_exp(
+                                    fwd_M(w - 1, k_prev_diag) + log_1m_open_cv + emit,
+                                    fwd_G(w - 1, k_prev_diag) + log_1m_ext_cv + emit
+                                );
+                            }
                         }
-                        int k_prev_diag = (j - 1) - center_prev + B_cv;
-                        if (j >= 1 && k_prev_diag >= 0 && k_prev_diag < BAND_W) {
-                            Scalar emit = std::log(std::max<Scalar>(1e-12, cav(obs[static_cast<size_t>(j - 1)])));
-                            Scalar to_m = bwd_M(w, k_curr) + emit;
-                            bwd_M(w - 1, k_prev_diag) = log_sum_exp(bwd_M(w - 1, k_prev_diag), to_m + log_1m_open_cv);
-                            bwd_G(w - 1, k_prev_diag) = log_sum_exp(bwd_G(w - 1, k_prev_diag), to_m + log_1m_ext_cv);
+                    }
+                    Scalar log_Z = log_sum_exp(fwd_M(C, B_cv), fwd_G(C, B_cv));
+                    tax_log_z[t] = log_Z;
+
+                    if (compute_option5_posteriors) {
+                        // Backward pass for Option 5 per-column posterior confidence
+                        bwd_M.setConstant(NEG_INF_CV);
+                        bwd_G.setConstant(NEG_INF_CV);
+                        bwd_M(C, B_cv) = 0.0;
+                        bwd_G(C, B_cv) = 0.0;
+                        for (size_t w = C; w >= 1; --w) {
+                            const Vector& cav = full_cavity[w - 1][t];
+                            int center_prev = cum_obs[w - 1];
+                            int center_curr = cum_obs[w];
+                            int j_lo = std::max(0, center_curr - B_cv);
+                            int j_hi = std::min(M, center_curr + B_cv);
+                            for (int j = j_lo; j <= j_hi; ++j) {
+                                int k_curr = j - center_curr + B_cv;
+                                int k_prev_same = j - center_prev + B_cv;
+                                if (k_prev_same >= 0 && k_prev_same < BAND_W) {
+                                    Scalar to_g = bwd_G(w, k_curr);
+                                    bwd_M(w - 1, k_prev_same) = log_sum_exp(bwd_M(w - 1, k_prev_same), to_g + log_open_cv);
+                                    bwd_G(w - 1, k_prev_same) = log_sum_exp(bwd_G(w - 1, k_prev_same), to_g + log_ext_cv);
+                                }
+                                int k_prev_diag = (j - 1) - center_prev + B_cv;
+                                if (j >= 1 && k_prev_diag >= 0 && k_prev_diag < BAND_W) {
+                                    Scalar emit = std::log(std::max<Scalar>(1e-12, cav(obs[static_cast<size_t>(j - 1)])));
+                                    Scalar to_m = bwd_M(w, k_curr) + emit;
+                                    bwd_M(w - 1, k_prev_diag) = log_sum_exp(bwd_M(w - 1, k_prev_diag), to_m + log_1m_open_cv);
+                                    bwd_G(w - 1, k_prev_diag) = log_sum_exp(bwd_G(w - 1, k_prev_diag), to_m + log_1m_ext_cv);
+                                }
+                            }
+                        }
+                        auto& dst_col = thr_col_acc[tid];
+                        for (size_t w = 1; w <= C; ++w) {
+                            Scalar log_m = NEG_INF_CV;
+                            int center_curr = cum_obs[w];
+                            int j_lo = std::max(1, center_curr - B_cv);
+                            int j_hi = std::min(M, center_curr + B_cv);
+                            for (int j = j_lo; j <= j_hi; ++j) {
+                                int k_curr = j - center_curr + B_cv;
+                                log_m = log_sum_exp(log_m, fwd_M(w, k_curr) + bwd_M(w, k_curr));
+                            }
+                            Scalar p_m = std::clamp(std::exp(std::clamp(log_m - log_Z, -50.0, 0.0)), 0.0, 1.0);
+                            bool is_match = (aln.sequences[t].codons[w - 1] >= 0);
+                            dst_col[w - 1] += is_match ? p_m : (1.0 - p_m);
                         }
                     }
                 }
-                for (size_t w = 1; w <= C; ++w) {
-                    Scalar log_m = NEG_INF_CV;
-                    int center_curr = cum_obs[w];
-                    int j_lo = std::max(1, center_curr - B_cv);
-                    int j_hi = std::min(M, center_curr + B_cv);
-                    for (int j = j_lo; j <= j_hi; ++j) {
-                        int k_curr = j - center_curr + B_cv;
-                        log_m = log_sum_exp(log_m, fwd_M(w, k_curr) + bwd_M(w, k_curr));
+            }
+            for (size_t t = 0; t < N; ++t) {
+                ev.loto_cv_log_l += tax_log_z[t];
+            }
+            if (compute_option5_posteriors) {
+                for (const auto& t_acc : thr_col_acc) {
+                    for (size_t c = 0; c < C; ++c) {
+                        col_match_acc[c] += t_acc[c];
                     }
-                    Scalar p_m = std::clamp(std::exp(std::clamp(log_m - log_Z, -50.0, 0.0)), 0.0, 1.0);
-                    bool is_match = (aln.sequences[t].codons[w - 1] >= 0);
-                    col_match_acc[w - 1] += is_match ? p_m : (1.0 - p_m);
                 }
             }
 

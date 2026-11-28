@@ -5,6 +5,7 @@
 #include "hyphy/core/tree.hpp"
 #include <vector>
 #include <string>
+#include <bit>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -47,32 +48,69 @@ public:
         }
 
         size_t num_sites = aln.num_nucleotides;
+        if (num_sites == 0) {
+            D.setOnes();
+            D.diagonal().setZero();
+            return D;
+        }
+        const size_t n_words = (num_sites + 63) / 64;
 
+        // Bitpack each sequence into 64-site words:
+        //   valid_w : 1 iff unambiguous base A(00), C(01), G(10), T(11)
+        //   b0_w    : low bit  (0 = purine {A,G}, 1 = pyrimidine {C,T}) -> XOR is transversion
+        //   b1_w    : high bit (distinguishes A vs G and C vs T)        -> XOR & ~diff0 is transition
+        std::vector<uint64_t> valid_bits(N * n_words, 0ULL);
+        std::vector<uint64_t> b0_bits(N * n_words, 0ULL);
+        std::vector<uint64_t> b1_bits(N * n_words, 0ULL);
+
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+        #endif
+        for (size_t s = 0; s < N; ++s) {
+            const std::string& seq = aln.sequences[s].raw_seq;
+            const size_t len = std::min(num_sites, seq.size());
+            uint64_t* v_row = &valid_bits[s * n_words];
+            uint64_t* b0_row = &b0_bits[s * n_words];
+            uint64_t* b1_row = &b1_bits[s * n_words];
+            for (size_t k = 0; k < len; ++k) {
+                int8_t n = char_to_nuc(seq[k]);
+                if (n >= 0 && n < 4) {
+                    const size_t w = k >> 6;
+                    const uint64_t bit = 1ULL << (k & 63);
+                    v_row[w] |= bit;
+                    if (n & 1) b0_row[w] |= bit;
+                    if (n & 2) b1_row[w] |= bit;
+                }
+            }
+        }
+
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 16)
+        #endif
         for (size_t s1 = 0; s1 < N; ++s1) {
-            const std::string& seq1 = aln.sequences[s1].raw_seq;
+            const uint64_t* v1 = &valid_bits[s1 * n_words];
+            const uint64_t* p0_1 = &b0_bits[s1 * n_words];
+            const uint64_t* p1_1 = &b1_bits[s1 * n_words];
+
             for (size_t s2 = s1 + 1; s2 < N; ++s2) {
-                const std::string& seq2 = aln.sequences[s2].raw_seq;
+                const uint64_t* v2 = &valid_bits[s2 * n_words];
+                const uint64_t* p0_2 = &b0_bits[s2 * n_words];
+                const uint64_t* p1_2 = &b1_bits[s2 * n_words];
 
                 size_t sites_compared = 0;
                 size_t n_AG = 0;
                 size_t n_CT = 0;
                 size_t n_tv = 0;
 
-                for (size_t k = 0; k < num_sites; ++k) {
-                    int8_t n1 = char_to_nuc(seq1[k]);
-                    int8_t n2 = char_to_nuc(seq2[k]);
-                    if (n1 >= 0 && n1 < 4 && n2 >= 0 && n2 < 4) {
-                        sites_compared++;
-                        if (n1 != n2) {
-                            if ((n1 == 0 && n2 == 2) || (n1 == 2 && n2 == 0)) {
-                                n_AG++;
-                            } else if ((n1 == 1 && n2 == 3) || (n1 == 3 && n2 == 1)) {
-                                n_CT++;
-                            } else {
-                                n_tv++;
-                            }
-                        }
-                    }
+                for (size_t w = 0; w < n_words; ++w) {
+                    const uint64_t valid = v1[w] & v2[w];
+                    if (!valid) continue;
+                    const uint64_t diff0 = (p0_1[w] ^ p0_2[w]) & valid;
+                    const uint64_t ti = (~diff0) & (p1_1[w] ^ p1_2[w]) & valid;
+                    sites_compared += static_cast<size_t>(std::popcount(valid));
+                    n_tv += static_cast<size_t>(std::popcount(diff0));
+                    n_AG += static_cast<size_t>(std::popcount(ti & (~p0_1[w])));
+                    n_CT += static_cast<size_t>(std::popcount(ti & p0_1[w]));
                 }
 
                 Scalar d = 1.0;

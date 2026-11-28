@@ -180,6 +180,7 @@ int run_characterize(int argc, char* argv[])
 #ifdef _OPENMP
     if (num_threads > 0) {
         omp_set_num_threads(num_threads);
+        LikelihoodEngine::set_user_requested_threads(num_threads);
     } else if (std::getenv("OMP_NUM_THREADS") == nullptr) {
         int max_t = omp_get_max_threads();
         if (max_t > 8) {
