@@ -14,6 +14,8 @@
 #include "LBFGSB.h"
 #include <nlohmann/json.hpp>
 #include <Eigen/Eigenvalues>
+#include <array>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -151,205 +153,181 @@ public:
             return id;
         };
 
-        // Recursive Grounded Dirichlet Green's Function (Transfer Impedance) Spectral Partitioning:
+        // Iterative Grounded Dirichlet Green's Function (Transfer Impedance) Spectral Partitioning:
         // Grounds each sub-circuit U at its external boundary port A (or internal bulk reference potential r_i)
         // to form the transfer-impedance matrix G_{ij}^{(A)} = 0.5 * (r_i + r_j - D_{ij}), which cancels
         // terminal branch-length rate heterogeneity identically and isolates shared ancestral stem paths.
-        std::function<int32_t(const std::vector<size_t>&, const std::vector<size_t>&)> recurse_partition;
-        recurse_partition = [&](const std::vector<size_t>& indices, const std::vector<size_t>& anchor_indices) -> int32_t {
-            size_t m = indices.size();
-            if (m == 1) {
-                return create_leaf(indices[0]);
-            }
-            if (m == 2) {
-                int32_t u = create_internal();
-                int32_t c1 = create_leaf(indices[0]);
-                int32_t c2 = create_leaf(indices[1]);
-                tree.nodes[u].children = {c1, c2};
-                tree.nodes[c1].parent_id = u;
-                tree.nodes[c2].parent_id = u;
-                Scalar d = D(static_cast<Eigen::Index>(indices[0]), static_cast<Eigen::Index>(indices[1]));
-                tree.nodes[c1].branch_length = std::max<Scalar>(1e-4, d * 0.5);
-                tree.nodes[c2].branch_length = std::max<Scalar>(1e-4, d * 0.5);
-                return u;
-            }
+        //
+        // Uses an explicit LIFO work-stack and scoped scratch buffers so zero m x m matrices remain
+        // allocated across child splits (preventing O(N^3) stack-held memory blowup on deep/star-like clades).
+        struct SplitDecision {
+            bool make_polytomy = false;
+            std::vector<Scalar> poly_bls;
+            std::vector<size_t> grp1;
+            std::vector<size_t> grp2;
+            Scalar bl1 = 1e-4;
+            Scalar bl2 = 1e-4;
+        };
 
-            Matrix D_loc = Matrix::Zero(m, m);
-            for (size_t i = 0; i < m; ++i) {
-                for (size_t j = i + 1; j < m; ++j) {
-                    Scalar d = D(static_cast<Eigen::Index>(indices[i]), static_cast<Eigen::Index>(indices[j]));
-                    D_loc(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = d;
-                    D_loc(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(i)) = d;
-                }
-            }
+        constexpr size_t kExactEigenMaxTaxa = 64;
+        std::vector<uint8_t> in_sub(N, 0);
+
+        auto compute_split = [&](const std::vector<size_t>& indices) -> SplitDecision {
+            SplitDecision dec;
+            const size_t m = indices.size();
+            const bool has_anchors = (m < N);
 
             // Internal bulk reference potential r_int(i) and proximal boundary-port potential r_anc(i)
             Vector r_int = Vector::Zero(m);
-            for (size_t i = 0; i < m; ++i) {
-                r_int(static_cast<Eigen::Index>(i)) =
-                    D_loc.row(static_cast<Eigen::Index>(i)).sum() / static_cast<Scalar>(std::max<size_t>(1, m - 2));
+            {
+                Vector d_row(m);
+                const Scalar denom = static_cast<Scalar>(std::max<size_t>(1, m - 2));
+                for (size_t i = 0; i < m; ++i) {
+                    const Eigen::Index gi_idx = static_cast<Eigen::Index>(indices[i]);
+                    for (size_t j = 0; j < m; ++j) {
+                        d_row(static_cast<Eigen::Index>(j)) =
+                            (i == j) ? 0.0 : D(gi_idx, static_cast<Eigen::Index>(indices[j]));
+                    }
+                    r_int(static_cast<Eigen::Index>(i)) = d_row.sum() / denom;
+                }
             }
+
             Vector r_anc = r_int;
-            if (!anchor_indices.empty()) {
-                std::vector<std::pair<Scalar, size_t>> anc_dists;
-                anc_dists.reserve(anchor_indices.size());
-                for (size_t a : anchor_indices) {
+            if (has_anchors) {
+                for (size_t idx : indices) in_sub[idx] = 1;
+                std::array<std::pair<Scalar, size_t>, 4> top4{};
+                size_t k_port = 0;
+                for (size_t a = 0; a < N; ++a) {
+                    if (in_sub[a]) continue;
+                    const Eigen::Index ea = static_cast<Eigen::Index>(a);
                     Scalar min_d = 1e18;
                     for (size_t i = 0; i < m; ++i) {
-                        min_d = std::min(min_d, D(static_cast<Eigen::Index>(indices[i]), static_cast<Eigen::Index>(a)));
+                        min_d = std::min(min_d, D(static_cast<Eigen::Index>(indices[i]), ea));
                     }
-                    anc_dists.push_back({min_d, a});
+                    const std::pair<Scalar, size_t> cand{min_d, a};
+                    if (k_port < 4) {
+                        size_t pos = k_port++;
+                        while (pos > 0 && cand < top4[pos - 1]) {
+                            top4[pos] = top4[pos - 1];
+                            --pos;
+                        }
+                        top4[pos] = cand;
+                    } else if (cand < top4[3]) {
+                        size_t pos = 3;
+                        while (pos > 0 && cand < top4[pos - 1]) {
+                            top4[pos] = top4[pos - 1];
+                            --pos;
+                        }
+                        top4[pos] = cand;
+                    }
                 }
-                std::sort(anc_dists.begin(), anc_dists.end());
-                size_t k_port = std::min<size_t>(4, anc_dists.size());
-                for (size_t i = 0; i < m; ++i) {
-                    Scalar s = 0.0;
-                    for (size_t k = 0; k < k_port; ++k) {
-                        s += D(static_cast<Eigen::Index>(indices[i]), static_cast<Eigen::Index>(anc_dists[k].second));
+                for (size_t idx : indices) in_sub[idx] = 0;
+
+                if (k_port > 0) {
+                    for (size_t i = 0; i < m; ++i) {
+                        const Eigen::Index gi_idx = static_cast<Eigen::Index>(indices[i]);
+                        Scalar s = 0.0;
+                        for (size_t k = 0; k < k_port; ++k) {
+                            s += D(gi_idx, static_cast<Eigen::Index>(top4[k].second));
+                        }
+                        r_anc(static_cast<Eigen::Index>(i)) = s / static_cast<Scalar>(k_port);
                     }
-                    r_anc(static_cast<Eigen::Index>(i)) = s / static_cast<Scalar>(k_port);
                 }
             }
 
             // Grounded Dirichlet Green's Matrices (Transfer Impedance):
-            // G_anc(i, j) = 0.5 * (r_anc(i) + r_anc(j) - D_loc(i, j))
-            // G_int(i, j) = 0.5 * (r_int(i) + r_int(j) - D_loc(i, j))
+            // G_anc(i, j) = 0.5 * (r_anc(i) + r_anc(j) - D(indices[i], indices[j]))
+            // G_int(i, j) = 0.5 * (r_int(i) + r_int(j) - D(indices[i], indices[j]))
+            // Reuse G to stage raw G_int before shifting, avoiding D_loc and G_int allocations.
             Matrix G_anc = Matrix::Zero(m, m);
-            Matrix G_int = Matrix::Zero(m, m);
+            Matrix G = Matrix::Zero(m, m);
             Scalar min_ga = 1e18, min_gi = 1e18;
             for (size_t i = 0; i < m; ++i) {
+                const Eigen::Index ii = static_cast<Eigen::Index>(i);
+                const Eigen::Index gi_idx = static_cast<Eigen::Index>(indices[i]);
                 for (size_t j = i + 1; j < m; ++j) {
-                    Eigen::Index ii = static_cast<Eigen::Index>(i);
-                    Eigen::Index jj = static_cast<Eigen::Index>(j);
-                    Scalar ga = 0.5 * (r_anc(ii) + r_anc(jj) - D_loc(ii, jj));
-                    Scalar gi = 0.5 * (r_int(ii) + r_int(jj) - D_loc(ii, jj));
+                    const Eigen::Index jj = static_cast<Eigen::Index>(j);
+                    const Scalar d_ij = D(gi_idx, static_cast<Eigen::Index>(indices[j]));
+                    const Scalar ga = 0.5 * (r_anc(ii) + r_anc(jj) - d_ij);
+                    const Scalar gi = 0.5 * (r_int(ii) + r_int(jj) - d_ij);
                     G_anc(ii, jj) = G_anc(jj, ii) = ga;
-                    G_int(ii, jj) = G_int(jj, ii) = gi;
+                    G(ii, jj) = G(jj, ii) = gi;
                     min_ga = std::min(min_ga, ga);
                     min_gi = std::min(min_gi, gi);
                 }
             }
-            Matrix G = Matrix::Zero(m, m);
-            std::vector<Scalar> pos_g;
-            pos_g.reserve(m * (m - 1) / 2);
-            for (size_t i = 0; i < m; ++i) {
-                for (size_t j = i + 1; j < m; ++j) {
-                    Eigen::Index ii = static_cast<Eigen::Index>(i);
-                    Eigen::Index jj = static_cast<Eigen::Index>(j);
-                    G_anc(ii, jj) = G_anc(jj, ii) = std::max<Scalar>(0.0, G_anc(ii, jj) - min_ga);
-                    G_int(ii, jj) = G_int(jj, ii) = std::max<Scalar>(0.0, G_int(ii, jj) - min_gi);
-                    G(ii, jj) = G(jj, ii) = anchor_indices.empty()
-                        ? G_int(ii, jj)
-                        : (0.60 * G_anc(ii, jj) + 0.40 * G_int(ii, jj));
-                    if (G(ii, jj) > 1e-6) pos_g.push_back(G(ii, jj));
+
+            Scalar tau_g = 0.05;
+            Scalar max_g = 0.0;
+            {
+                std::vector<Scalar> pos_g;
+                pos_g.reserve(m * (m - 1) / 2);
+                for (size_t i = 0; i < m; ++i) {
+                    const Eigen::Index ii = static_cast<Eigen::Index>(i);
+                    for (size_t j = i + 1; j < m; ++j) {
+                        const Eigen::Index jj = static_cast<Eigen::Index>(j);
+                        const Scalar ga_c = std::max<Scalar>(0.0, G_anc(ii, jj) - min_ga);
+                        const Scalar gi_c = std::max<Scalar>(0.0, G(ii, jj) - min_gi);
+                        G_anc(ii, jj) = G_anc(jj, ii) = ga_c;
+                        const Scalar g_comb = has_anchors ? (0.60 * ga_c + 0.40 * gi_c) : gi_c;
+                        G(ii, jj) = G(jj, ii) = g_comb;
+                        if (g_comb > 1e-6) {
+                            pos_g.push_back(g_comb);
+                            if (g_comb > max_g) max_g = g_comb;
+                        }
+                    }
+                }
+                if (!pos_g.empty()) {
+                    const size_t mid = pos_g.size() / 2;
+                    std::nth_element(pos_g.begin(), pos_g.begin() + static_cast<ptrdiff_t>(mid), pos_g.end());
+                    tau_g = std::max<Scalar>(1e-4, pos_g[mid]);
                 }
             }
 
+            auto set_star_polytomy = [&]() {
+                dec.make_polytomy = true;
+                dec.poly_bls.resize(m);
+                for (size_t i = 0; i < m; ++i) {
+                    Scalar avg_d = 0.0;
+                    for (size_t j = 0; j < m; ++j) {
+                        if (j != i) avg_d += D(static_cast<Eigen::Index>(indices[i]), static_cast<Eigen::Index>(indices[j]));
+                    }
+                    dec.poly_bls[i] = std::max<Scalar>(1e-4, 0.5 * avg_d / static_cast<Scalar>(m - 1));
+                }
+            };
+
             if (m == 3) {
-                // For m == 3, the pair (i, j) with the largest grounded transfer impedance shares the internal stem
                 Scalar best_g = -1e18;
                 size_t best_solo = 0;
                 for (size_t solo = 0; solo < 3; ++solo) {
-                    Eigen::Index ii = static_cast<Eigen::Index>((solo + 1) % 3);
-                    Eigen::Index jj = static_cast<Eigen::Index>((solo + 2) % 3);
-                    Scalar g_val = anchor_indices.empty() ? G(ii, jj) : G_anc(ii, jj);
+                    const Eigen::Index ii = static_cast<Eigen::Index>((solo + 1) % 3);
+                    const Eigen::Index jj = static_cast<Eigen::Index>((solo + 2) % 3);
+                    const Scalar g_val = has_anchors ? G_anc(ii, jj) : G(ii, jj);
                     if (g_val > best_g) {
                         best_g = g_val;
                         best_solo = solo;
                     }
                 }
                 if (allow_polytomies && best_g < star_threshold * 0.05) {
-                    int32_t poly_node = create_internal();
-                    for (size_t idx : indices) {
-                        int32_t c = create_leaf(idx);
-                        tree.nodes[poly_node].children.push_back(c);
-                        tree.nodes[c].parent_id = poly_node;
-                        Scalar avg_d = 0.0;
-                        for (size_t o : indices) {
-                            if (o != idx) avg_d += D(static_cast<Eigen::Index>(idx), static_cast<Eigen::Index>(o));
-                        }
-                        avg_d /= static_cast<Scalar>(m - 1);
-                        tree.nodes[c].branch_length = std::max<Scalar>(1e-4, avg_d * 0.5);
-                    }
-                    return poly_node;
+                    set_star_polytomy();
+                    return dec;
                 }
-                std::vector<size_t> grp1 = {indices[best_solo]};
-                std::vector<size_t> grp2 = {indices[(best_solo + 1) % 3], indices[(best_solo + 2) % 3]};
-                std::vector<size_t> anc1 = grp2;
-                anc1.insert(anc1.end(), anchor_indices.begin(), anchor_indices.end());
-                std::vector<size_t> anc2 = grp1;
-                anc2.insert(anc2.end(), anchor_indices.begin(), anchor_indices.end());
-                int32_t parent = create_internal();
-                int32_t child1 = recurse_partition(grp1, anc1);
-                int32_t child2 = recurse_partition(grp2, anc2);
-                tree.nodes[parent].children = {child1, child2};
-                tree.nodes[child1].parent_id = parent;
-                tree.nodes[child2].parent_id = parent;
-                Scalar d_solo = 0.5 * (D_loc(best_solo, (best_solo + 1) % 3) + D_loc(best_solo, (best_solo + 2) % 3));
-                tree.nodes[child1].branch_length = std::max<Scalar>(1e-4, d_solo * 0.5);
-                tree.nodes[child2].branch_length = std::max<Scalar>(1e-4, best_g);
-                return parent;
+                const size_t p1 = (best_solo + 1) % 3;
+                const size_t p2 = (best_solo + 2) % 3;
+                dec.grp1 = {indices[best_solo]};
+                dec.grp2 = {indices[p1], indices[p2]};
+                const Scalar d_solo = 0.5 * (
+                    D(static_cast<Eigen::Index>(indices[best_solo]), static_cast<Eigen::Index>(indices[p1])) +
+                    D(static_cast<Eigen::Index>(indices[best_solo]), static_cast<Eigen::Index>(indices[p2]))
+                );
+                dec.bl1 = std::max<Scalar>(1e-4, d_solo * 0.5);
+                dec.bl2 = std::max<Scalar>(1e-4, best_g);
+                return dec;
             }
 
-            Scalar tau_g = 0.05;
-            Scalar max_g = 0.0;
-            if (!pos_g.empty()) {
-                std::sort(pos_g.begin(), pos_g.end());
-                tau_g = std::max<Scalar>(1e-4, pos_g[pos_g.size() / 2]);
-                max_g = pos_g.back();
-            }
-
-            // Build Grounded Ohmic Coupling Matrix W from shared ancestral stem impedance G(i, j)
-            Matrix W = Matrix::Zero(m, m);
-            Vector deg = Vector::Zero(m);
-            for (size_t i = 0; i < m; ++i) {
-                for (size_t j = i + 1; j < m; ++j) {
-                    Eigen::Index ii = static_cast<Eigen::Index>(i);
-                    Eigen::Index jj = static_cast<Eigen::Index>(j);
-                    Scalar w = G(ii, jj) * std::exp(std::min<Scalar>(5.0, G(ii, jj) / tau_g)) + 1e-6;
-                    W(ii, jj) = W(jj, ii) = w;
-                    deg(ii) += w;
-                    deg(jj) += w;
-                }
-            }
-
-            Vector inv_sqrt_deg(m);
-            for (size_t i = 0; i < m; ++i) {
-                inv_sqrt_deg(static_cast<Eigen::Index>(i)) =
-                    (deg(static_cast<Eigen::Index>(i)) > 1e-12)
-                        ? (1.0 / std::sqrt(deg(static_cast<Eigen::Index>(i))))
-                        : 1.0;
-            }
-            Matrix L_norm = Matrix::Identity(m, m) - inv_sqrt_deg.asDiagonal() * W * inv_sqrt_deg.asDiagonal();
-            L_norm = 0.5 * (L_norm + L_norm.transpose());
-            Eigen::SelfAdjointEigenSolver<Matrix> es_nm(L_norm);
-            if (es_nm.info() != Eigen::Success) {
-                int32_t u = create_internal();
-                for (size_t idx : indices) {
-                    int32_t c = create_leaf(idx);
-                    tree.nodes[u].children.push_back(c);
-                    tree.nodes[c].parent_id = u;
-                }
-                return u;
-            }
-
-            // In a Grounded Green's transfer impedance graph G(i, j), a star radiation has near-zero
-            // shared internal stem impedance across all pairs (max_g < 0.05 * star_threshold)
-            bool is_star = allow_polytomies && (m <= 8) && (max_g < star_threshold * 0.05);
-            if (is_star) {
-                int32_t poly_node = create_internal();
-                for (size_t idx : indices) {
-                    int32_t c = create_leaf(idx);
-                    tree.nodes[poly_node].children.push_back(c);
-                    tree.nodes[c].parent_id = poly_node;
-                    Scalar avg_d = 0.0;
-                    for (size_t o : indices) {
-                        if (o != idx) avg_d += D(static_cast<Eigen::Index>(idx), static_cast<Eigen::Index>(o));
-                    }
-                    avg_d /= static_cast<Scalar>(m - 1);
-                    tree.nodes[c].branch_length = std::max<Scalar>(1e-4, avg_d * 0.5);
-                }
-                return poly_node;
+            if (allow_polytomies && (m <= 8) && (max_g < star_threshold * 0.05)) {
+                set_star_polytomy();
+                return dec;
             }
 
             std::vector<std::vector<size_t>> orders;
@@ -361,52 +339,122 @@ public:
                 });
                 orders.push_back(std::move(ord));
             };
-            add_vec_order(deg);
-            add_vec_order(G_anc.rowwise().sum());
-            if (m <= 64) {
-                Matrix L_unnorm = Matrix(deg.asDiagonal()) - W;
-                L_unnorm = 0.5 * (L_unnorm + L_unnorm.transpose());
-                Eigen::SelfAdjointEigenSolver<Matrix> es_un(L_unnorm);
-                Eigen::SelfAdjointEigenSolver<Matrix> es_G(G);
-                if (es_G.info() == Eigen::Success) {
-                    add_vec_order(es_G.eigenvectors().col(static_cast<Eigen::Index>(m - 1)));
-                    add_vec_order(es_G.eigenvectors().col(static_cast<Eigen::Index>(m - 2)));
+
+            // Scope W and Laplacian eigensolvers so W is freed before bipartition scan allocates suff_max_G
+            {
+                Matrix W = Matrix::Zero(m, m);
+                Vector deg = Vector::Zero(m);
+                for (size_t i = 0; i < m; ++i) {
+                    const Eigen::Index ii = static_cast<Eigen::Index>(i);
+                    for (size_t j = i + 1; j < m; ++j) {
+                        const Eigen::Index jj = static_cast<Eigen::Index>(j);
+                        const Scalar w = G(ii, jj) * std::exp(std::min<Scalar>(5.0, G(ii, jj) / tau_g)) + 1e-6;
+                        W(ii, jj) = W(jj, ii) = w;
+                        deg(ii) += w;
+                        deg(jj) += w;
+                    }
                 }
-                if (es_un.info() == Eigen::Success) {
-                    add_vec_order(es_un.eigenvectors().col(1));
-                    if (m >= 4) add_vec_order(es_un.eigenvectors().col(2));
+
+                Vector inv_sqrt_deg(m);
+                for (size_t i = 0; i < m; ++i) {
+                    inv_sqrt_deg(static_cast<Eigen::Index>(i)) =
+                        (deg(static_cast<Eigen::Index>(i)) > 1e-12)
+                            ? (1.0 / std::sqrt(deg(static_cast<Eigen::Index>(i))))
+                            : 1.0;
                 }
-            } else {
-                // Fast O(m^2) deflated power iteration for top-2 modes of G when m > 64
-                Vector v1 = G.rowwise().sum();
-                if (v1.norm() > 1e-12) v1.normalize();
-                for (int it = 0; it < 10; ++it) {
-                    v1 = G * v1;
-                    Scalar nrm = v1.norm();
-                    if (nrm > 1e-12) v1 /= nrm;
+
+                add_vec_order(deg);
+                Vector ga_row_sum = G_anc.rowwise().sum();
+                add_vec_order(ga_row_sum);
+
+                if (m <= kExactEigenMaxTaxa) {
+                    Matrix L_norm = Matrix::Identity(m, m) - inv_sqrt_deg.asDiagonal() * W * inv_sqrt_deg.asDiagonal();
+                    L_norm = 0.5 * (L_norm + L_norm.transpose());
+                    Eigen::SelfAdjointEigenSolver<Matrix> es_nm(L_norm);
+                    if (es_nm.info() != Eigen::Success) {
+                        dec.make_polytomy = true;
+                        dec.poly_bls.assign(m, 0.01);
+                        return dec;
+                    }
+
+                    Matrix L_unnorm = Matrix(deg.asDiagonal()) - W;
+                    L_unnorm = 0.5 * (L_unnorm + L_unnorm.transpose());
+                    Eigen::SelfAdjointEigenSolver<Matrix> es_un(L_unnorm);
+                    Eigen::SelfAdjointEigenSolver<Matrix> es_G(G);
+                    if (es_G.info() == Eigen::Success) {
+                        add_vec_order(es_G.eigenvectors().col(static_cast<Eigen::Index>(m - 1)));
+                        add_vec_order(es_G.eigenvectors().col(static_cast<Eigen::Index>(m - 2)));
+                    }
+                    if (es_un.info() == Eigen::Success) {
+                        add_vec_order(es_un.eigenvectors().col(1));
+                        if (m >= 4) add_vec_order(es_un.eigenvectors().col(2));
+                    }
+                    add_vec_order(inv_sqrt_deg.asDiagonal() * es_nm.eigenvectors().col(1));
+                    if (m >= 4) {
+                        add_vec_order(inv_sqrt_deg.asDiagonal() * es_nm.eigenvectors().col(2));
+                    }
+                } else {
+                    auto make_hash_seed = [&](uint64_t salt) -> Vector {
+                        Vector h(m);
+                        for (size_t i = 0; i < m; ++i) {
+                            uint64_t z = (static_cast<uint64_t>(indices[i]) + 1ULL) * 0x9E3779B97F4A7C15ULL + salt;
+                            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                            z ^= (z >> 31);
+                            h(static_cast<Eigen::Index>(i)) =
+                                static_cast<Scalar>(static_cast<int64_t>(z)) * 5.421010862427522e-20;
+                        }
+                        return h;
+                    };
+
+                    auto run_power_mode = [&](const Vector& seed_a, uint64_t salt, const auto& apply_op,
+                                              std::initializer_list<const Vector*> orth, int iters) -> Vector {
+                        auto project_out = [&](Vector& x) {
+                            for (const Vector* u : orth) x -= u->dot(x) * (*u);
+                        };
+                        auto iterate_from = [&](Vector v) -> std::pair<Scalar, Vector> {
+                            project_out(v);
+                            if (v.norm() <= 1e-12) return {-1e18, Vector::Zero(m)};
+                            v.normalize();
+                            for (int it = 0; it < iters; ++it) {
+                                v = apply_op(v);
+                                project_out(v);
+                                const Scalar nrm = v.norm();
+                                if (nrm <= 1e-12) return {-1e18, Vector::Zero(m)};
+                                v /= nrm;
+                            }
+                            const Scalar rayleigh = v.dot(apply_op(v));
+                            return {rayleigh, std::move(v)};
+                        };
+                        auto [rq_a, va] = iterate_from(seed_a);
+                        auto [rq_b, vb] = iterate_from(make_hash_seed(salt));
+                        return (rq_b > rq_a + 1e-12) ? std::move(vb) : std::move(va);
+                    };
+
+                    // Top-2 modes of G in O(m^2)
+                    auto op_G = [&](const Vector& x) -> Vector { return G * x; };
+                    Vector v1 = run_power_mode(G.rowwise().sum(), 0x13579BDF2468ACE0ULL, op_G, {}, 12);
+                    add_vec_order(v1);
+                    Vector v2 = run_power_mode(ga_row_sum, 0x2468ACE013579BDFULL, op_G, {&v1}, 12);
+                    add_vec_order(v2);
+
+                    // Fiedler modes 1 & 2 of L_norm = I - D^{-1/2} W D^{-1/2} via PSD shifted operator
+                    // M = 2I - L_norm = I + D^{-1/2} W D^{-1/2}, deflating stationary mode u0 = sqrt(deg) / ||sqrt(deg)||
+                    Vector u0 = deg.cwiseMax(1e-12).cwiseSqrt();
+                    if (u0.norm() > 1e-12) u0.normalize();
+                    auto op_M = [&](const Vector& x) -> Vector {
+                        return x + inv_sqrt_deg.cwiseProduct(W * inv_sqrt_deg.cwiseProduct(x));
+                    };
+                    Vector u1 = run_power_mode(inv_sqrt_deg.cwiseProduct(ga_row_sum), 0xA5A5F0F012345678ULL, op_M, {&u0}, 28);
+                    add_vec_order(inv_sqrt_deg.cwiseProduct(u1));
+                    Vector u2 = run_power_mode(v1, 0x5A5A0F0F87654321ULL, op_M, {&u0, &u1}, 28);
+                    add_vec_order(inv_sqrt_deg.cwiseProduct(u2));
                 }
-                add_vec_order(v1);
-                Vector v2 = G_anc.rowwise().sum();
-                v2 -= v1.dot(v2) * v1;
-                if (v2.norm() > 1e-12) v2.normalize();
-                for (int it = 0; it < 10; ++it) {
-                    v2 = G * v2;
-                    v2 -= v1.dot(v2) * v1;
-                    Scalar nrm = v2.norm();
-                    if (nrm > 1e-12) v2 /= nrm;
-                }
-                add_vec_order(v2);
-            }
-            add_vec_order(inv_sqrt_deg.asDiagonal() * es_nm.eigenvectors().col(1));
-            if (m >= 4) {
-                add_vec_order(inv_sqrt_deg.asDiagonal() * es_nm.eigenvectors().col(2));
             }
 
-            // Evaluate candidate bipartitions (L_idx, R_idx) along the spectral modes in O(m^2)
-            // using incremental prefix/suffix max and sum tables:
+            // Evaluate candidate bipartitions (L_idx, R_idx) along spectral modes in O(m^2)
+            // using one m x (m + 1) suffix-max table and O(m) incremental prefix vectors.
             Scalar best_score = -1e18;
-            std::vector<size_t> grp1, grp2;
-
             Scalar total_ga_sum = 0.0;
             for (size_t i = 0; i < m; ++i) {
                 for (size_t j = i + 1; j < m; ++j) {
@@ -414,151 +462,191 @@ public:
                 }
             }
 
-            Matrix pref_max_G(m, m + 1);
             Matrix suff_max_G(m, m + 1);
-            Matrix suff_max_GA(m, m + 1);
-            std::vector<Scalar> sum_in_L(m + 1, 0.0);
+            std::vector<Scalar> cur_pref_G(m, -1e18);
+            std::vector<Scalar> cur_pref_GA(m, -1e18);
             std::vector<Scalar> sum_in_R(m + 1, 0.0);
 
             for (const auto& ord : orders) {
                 for (size_t p = 0; p < m; ++p) {
-                    Eigen::Index up = static_cast<Eigen::Index>(ord[p]);
-                    Scalar cur_pg = -1e18;
-                    pref_max_G(static_cast<Eigen::Index>(p), 0) = -1e18;
-                    for (size_t q = 0; q < m; ++q) {
-                        if (q != p) {
-                            cur_pg = std::max(cur_pg, G(up, static_cast<Eigen::Index>(ord[q])));
-                        }
-                        pref_max_G(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(q + 1)) = cur_pg;
-                    }
+                    const Eigen::Index up = static_cast<Eigen::Index>(ord[p]);
                     Scalar cur_sg = -1e18;
-                    Scalar cur_sga = -1e18;
                     suff_max_G(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(m)) = -1e18;
-                    suff_max_GA(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(m)) = -1e18;
                     for (size_t q = m; q > 0; --q) {
-                        size_t qq = q - 1;
-                        Eigen::Index uq = static_cast<Eigen::Index>(ord[qq]);
+                        const size_t qq = q - 1;
                         if (qq != p) {
-                            cur_sg = std::max(cur_sg, G(up, uq));
+                            cur_sg = std::max(cur_sg, G(up, static_cast<Eigen::Index>(ord[qq])));
                         }
-                        cur_sga = std::max(cur_sga, G_anc(up, uq));
                         suff_max_G(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(qq)) = cur_sg;
-                        suff_max_GA(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(qq)) = cur_sga;
                     }
                 }
 
-                sum_in_L[0] = 0.0;
-                for (size_t k = 1; k <= m; ++k) {
-                    Scalar add_l = 0.0;
-                    Eigen::Index uk = static_cast<Eigen::Index>(ord[k - 1]);
-                    for (size_t q = 0; q + 1 < k; ++q) {
-                        add_l += G_anc(uk, static_cast<Eigen::Index>(ord[q]));
-                    }
-                    sum_in_L[k] = sum_in_L[k - 1] + add_l;
-                }
                 sum_in_R[m] = 0.0;
                 for (size_t k = m; k > 0; --k) {
-                    size_t kk = k - 1;
+                    const size_t kk = k - 1;
                     Scalar add_r = 0.0;
-                    Eigen::Index uk = static_cast<Eigen::Index>(ord[kk]);
+                    const Eigen::Index uk = static_cast<Eigen::Index>(ord[kk]);
                     for (size_t q = kk + 1; q < m; ++q) {
                         add_r += G_anc(uk, static_cast<Eigen::Index>(ord[q]));
                     }
                     sum_in_R[kk] = sum_in_R[k] + add_r;
                 }
 
+                std::fill(cur_pref_G.begin(), cur_pref_G.end(), -1e18);
+                std::fill(cur_pref_GA.begin(), cur_pref_GA.end(), -1e18);
+                Scalar cur_sum_L = 0.0;
+
                 for (size_t k = 1; k < m; ++k) {
-                    if (anchor_indices.empty() && (k == 1 || k == m - 1) && m >= 4) {
+                    const size_t q_added = k - 1;
+                    const Eigen::Index uq = static_cast<Eigen::Index>(ord[q_added]);
+                    for (size_t q = 0; q < q_added; ++q) {
+                        cur_sum_L += G_anc(uq, static_cast<Eigen::Index>(ord[q]));
+                    }
+                    for (size_t p = 0; p < m; ++p) {
+                        if (p != q_added) {
+                            cur_pref_G[p] = std::max(cur_pref_G[p], G(static_cast<Eigen::Index>(ord[p]), uq));
+                        }
+                    }
+                    for (size_t q = k; q < m; ++q) {
+                        cur_pref_GA[q] = std::max(cur_pref_GA[q], G_anc(static_cast<Eigen::Index>(ord[q]), uq));
+                    }
+
+                    if (!has_anchors && (k == 1 || k == m - 1) && m >= 4) {
                         continue;
                     }
-                    size_t nL = k;
-                    size_t nR = m - k;
-                    Eigen::Index ek = static_cast<Eigen::Index>(k);
+                    const size_t nL = k;
+                    const size_t nR = m - k;
+                    const Eigen::Index ek = static_cast<Eigen::Index>(k);
 
-                    Scalar sum_in = sum_in_L[k] + sum_in_R[k];
-                    Scalar sum_cross = std::max<Scalar>(0.0, total_ga_sum - sum_in);
-                    Scalar mean_cross = sum_cross / static_cast<Scalar>(nL * nR);
-
-                    Scalar max_cross = -1e18;
-                    for (size_t p = 0; p < k; ++p) {
-                        max_cross = std::max(max_cross, suff_max_GA(static_cast<Eigen::Index>(p), ek));
-                    }
+                    const Scalar sum_in = cur_sum_L + sum_in_R[k];
+                    const Scalar sum_cross = std::max<Scalar>(0.0, total_ga_sum - sum_in);
+                    const Scalar mean_cross = sum_cross / static_cast<Scalar>(nL * nR);
+                    const Scalar max_cross = *std::max_element(cur_pref_GA.begin() + static_cast<ptrdiff_t>(k), cur_pref_GA.end());
 
                     Scalar min_node_margin = 1e18;
                     Scalar sum_node_margin = 0.0;
                     if (nL >= 2) {
                         for (size_t p = 0; p < k; ++p) {
-                            Eigen::Index ep = static_cast<Eigen::Index>(p);
-                            Scalar marg = pref_max_G(ep, ek) - suff_max_G(ep, ek);
+                            const Scalar marg = cur_pref_G[p] - suff_max_G(static_cast<Eigen::Index>(p), ek);
                             min_node_margin = std::min(min_node_margin, marg);
                             sum_node_margin += marg;
                         }
                     }
                     if (nR >= 2) {
                         for (size_t p = k; p < m; ++p) {
-                            Eigen::Index ep = static_cast<Eigen::Index>(p);
-                            Scalar marg = suff_max_G(ep, ek) - pref_max_G(ep, ek);
+                            const Scalar marg = suff_max_G(static_cast<Eigen::Index>(p), ek) - cur_pref_G[p];
                             min_node_margin = std::min(min_node_margin, marg);
                             sum_node_margin += marg;
                         }
                     }
-                    Scalar mean_node_margin = sum_node_margin / static_cast<Scalar>(m);
+                    const Scalar mean_node_margin = sum_node_margin / static_cast<Scalar>(m);
 
-                    Scalar cnt_in = static_cast<Scalar>(nL * (nL - 1) / 2 + nR * (nR - 1) / 2);
-                    Scalar mean_in = (cnt_in > 0.0) ? (sum_in / cnt_in) : 0.0;
-                    Scalar stem_gap = mean_in - mean_cross;
+                    const Scalar cnt_in = static_cast<Scalar>(nL * (nL - 1) / 2 + nR * (nR - 1) / 2);
+                    const Scalar mean_in = (cnt_in > 0.0) ? (sum_in / cnt_in) : 0.0;
+                    const Scalar stem_gap = mean_in - mean_cross;
 
-                    Scalar score = 0.50 * min_node_margin + 0.30 * mean_node_margin + 0.20 * (stem_gap - 0.5 * max_cross);
+                    const Scalar score = 0.50 * min_node_margin + 0.30 * mean_node_margin + 0.20 * (stem_gap - 0.5 * max_cross);
                     if (score > best_score) {
                         best_score = score;
-                        grp1.clear();
-                        grp2.clear();
-                        for (size_t p = 0; p < k; ++p) grp1.push_back(indices[ord[p]]);
-                        for (size_t p = k; p < m; ++p) grp2.push_back(indices[ord[p]]);
+                        dec.grp1.clear();
+                        dec.grp2.clear();
+                        dec.grp1.reserve(k);
+                        dec.grp2.reserve(m - k);
+                        for (size_t p = 0; p < k; ++p) dec.grp1.push_back(indices[ord[p]]);
+                        for (size_t p = k; p < m; ++p) dec.grp2.push_back(indices[ord[p]]);
                     }
                 }
             }
 
-            if (grp1.empty() || grp2.empty()) {
-                grp1.clear();
-                grp2.clear();
+            if (dec.grp1.empty() || dec.grp2.empty()) {
+                dec.grp1.clear();
+                dec.grp2.clear();
                 for (size_t i = 0; i < m; ++i) {
-                    if (i < m / 2) grp1.push_back(indices[i]);
-                    else grp2.push_back(indices[i]);
+                    if (i < m / 2) dec.grp1.push_back(indices[i]);
+                    else dec.grp2.push_back(indices[i]);
                 }
             }
-
-            std::vector<size_t> anc1 = grp2;
-            anc1.insert(anc1.end(), anchor_indices.begin(), anchor_indices.end());
-            std::vector<size_t> anc2 = grp1;
-            anc2.insert(anc2.end(), anchor_indices.begin(), anchor_indices.end());
-
-            int32_t parent = create_internal();
-            int32_t child1 = recurse_partition(grp1, anc1);
-            int32_t child2 = recurse_partition(grp2, anc2);
-
-            tree.nodes[parent].children = {child1, child2};
-            tree.nodes[child1].parent_id = parent;
-            tree.nodes[child2].parent_id = parent;
 
             Scalar cross_dist = 0.0;
-            for (size_t i : grp1) {
-                for (size_t j : grp2) {
-                    cross_dist += D(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j));
+            for (size_t i : dec.grp1) {
+                const Eigen::Index ei = static_cast<Eigen::Index>(i);
+                for (size_t j : dec.grp2) {
+                    cross_dist += D(ei, static_cast<Eigen::Index>(j));
                 }
             }
-            cross_dist /= static_cast<Scalar>(grp1.size() * grp2.size());
-            tree.nodes[child1].branch_length = std::max<Scalar>(1e-4, cross_dist * 0.25);
-            tree.nodes[child2].branch_length = std::max<Scalar>(1e-4, cross_dist * 0.25);
+            cross_dist /= static_cast<Scalar>(dec.grp1.size() * dec.grp2.size());
+            dec.bl1 = std::max<Scalar>(1e-4, cross_dist * 0.25);
+            dec.bl2 = std::max<Scalar>(1e-4, cross_dist * 0.25);
+            return dec;
+        };
 
-            return parent;
+        struct WorkFrame {
+            std::vector<size_t> indices;
+            int32_t parent_id = INVALID_INDEX;
+            size_t child_slot = 0;
+            Scalar assigned_bl = 0.01;
         };
 
         std::vector<size_t> all_taxa(N);
         std::iota(all_taxa.begin(), all_taxa.end(), 0);
-        std::vector<size_t> empty_anchor;
 
-        int32_t root = recurse_partition(all_taxa, empty_anchor);
+        std::vector<WorkFrame> work_stack;
+        work_stack.push_back(WorkFrame{std::move(all_taxa), INVALID_INDEX, 0, 0.01});
+        int32_t root = INVALID_INDEX;
+
+        while (!work_stack.empty()) {
+            WorkFrame frame = std::move(work_stack.back());
+            work_stack.pop_back();
+
+            const size_t m = frame.indices.size();
+            int32_t my_id = INVALID_INDEX;
+
+            if (m == 1) {
+                my_id = create_leaf(frame.indices[0]);
+            } else if (m == 2) {
+                my_id = create_internal();
+                const int32_t c1 = create_leaf(frame.indices[0]);
+                const int32_t c2 = create_leaf(frame.indices[1]);
+                tree.nodes[my_id].children = {c1, c2};
+                tree.nodes[c1].parent_id = my_id;
+                tree.nodes[c2].parent_id = my_id;
+                const Scalar d = D(static_cast<Eigen::Index>(frame.indices[0]),
+                                   static_cast<Eigen::Index>(frame.indices[1]));
+                tree.nodes[c1].branch_length = std::max<Scalar>(1e-4, d * 0.5);
+                tree.nodes[c2].branch_length = std::max<Scalar>(1e-4, d * 0.5);
+            } else {
+                SplitDecision dec = compute_split(frame.indices);
+                if (dec.make_polytomy) {
+                    my_id = create_internal();
+                    tree.nodes[my_id].children.reserve(m);
+                    for (size_t i = 0; i < m; ++i) {
+                        const int32_t c = create_leaf(frame.indices[i]);
+                        tree.nodes[my_id].children.push_back(c);
+                        tree.nodes[c].parent_id = my_id;
+                        tree.nodes[c].branch_length = dec.poly_bls[i];
+                    }
+                } else {
+                    my_id = create_internal();
+                    tree.nodes[my_id].children.assign(2, INVALID_INDEX);
+
+                    // Release parent frame buffer before pushing children
+                    std::vector<size_t>().swap(frame.indices);
+
+                    // Push right child first, left child second so LIFO pops left child first (matching recursive DFS)
+                    work_stack.push_back(WorkFrame{std::move(dec.grp2), my_id, 1, dec.bl2});
+                    work_stack.push_back(WorkFrame{std::move(dec.grp1), my_id, 0, dec.bl1});
+                }
+            }
+
+            if (frame.parent_id == INVALID_INDEX) {
+                root = my_id;
+            } else {
+                tree.nodes[frame.parent_id].children[frame.child_slot] = my_id;
+                tree.nodes[my_id].parent_id = frame.parent_id;
+                tree.nodes[my_id].branch_length = frame.assigned_bl;
+            }
+        }
+
         tree.root_id = root;
         tree.compute_post_order();
         return tree;

@@ -195,3 +195,98 @@ TEST_CASE("TreeEngine: Option C - Default GTR vs Explicit MG94 Codon Optimizatio
         CHECK(res.final_log_l > -4000.0);
     }
 }
+
+TEST_CASE("TreeEngine: Large-N (>64) Iterative Spectral Scaffold Separates Deep Clades & Star Clusters") {
+    // 160 taxa (> kExactEigenMaxTaxa = 64): Clade A (80 star-like taxa) separated by an
+    // internal stem of length 0.40 from Clade B (80 pectinate/caterpillar taxa).
+    const size_t N = 160;
+    std::vector<std::string> names(N);
+    std::vector<Scalar> tip_len(N, 0.0);
+    for (size_t i = 0; i < N; ++i) {
+        names[i] = (i < 80 ? "CladeA_" : "CladeB_") + std::to_string(i);
+        tip_len[i] = 0.005 + 0.0005 * static_cast<Scalar>(i % 17);
+    }
+
+    Matrix D = Matrix::Zero(N, N);
+    for (size_t i = 0; i < N; ++i) {
+        for (size_t j = i + 1; j < N; ++j) {
+            Scalar d = tip_len[i] + tip_len[j];
+            if ((i < 80) != (j < 80)) {
+                d += 0.40 + 0.004 * static_cast<Scalar>((i >= 80 ? (i - 80) : (j - 80)));
+            } else if (i >= 80 && j >= 80) {
+                // Additive caterpillar spine inside Clade B
+                d += 0.004 * static_cast<Scalar>(j - i);
+            }
+            D(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = d;
+            D(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(i)) = d;
+        }
+    }
+
+    Tree tree = TreeEngine::build_spectral_scaffold_from_distances(D, names, true, 0.05, 0.15);
+
+    REQUIRE(tree.num_leaves() == N);
+    REQUIRE(tree.root_id != INVALID_INDEX);
+    REQUIRE(tree.post_order.size() == tree.num_nodes());
+
+    for (const auto& nm : names) {
+        CHECK(tree.leaf_name_to_id.count(nm) == 1);
+    }
+    for (const auto& nd : tree.nodes) {
+        if (nd.id != tree.root_id) {
+            CHECK(std::isfinite(nd.branch_length));
+            CHECK(nd.branch_length > 0.0);
+        }
+    }
+
+    // Verify the root bipartition cleanly separates CladeA (0..79) from CladeB (80..159)
+    REQUIRE(tree.nodes[tree.root_id].children.size() == 2);
+    int32_t c0 = tree.nodes[tree.root_id].children[0];
+    std::vector<int32_t> stk = {c0};
+    size_t cnt_a = 0, cnt_b = 0;
+    while (!stk.empty()) {
+        int32_t u = stk.back();
+        stk.pop_back();
+        if (tree.nodes[u].is_leaf) {
+            if (tree.nodes[u].name.rfind("CladeA_", 0) == 0) cnt_a++;
+            else cnt_b++;
+        }
+        for (int32_t ch : tree.nodes[u].children) stk.push_back(ch);
+    }
+    CHECK(((cnt_a == 80 && cnt_b == 0) || (cnt_a == 0 && cnt_b == 80)));
+
+    // Symmetric interleaved block matrix (A,B,B,A repeated, N = 80 > 64) where row sums are uniform
+    {
+        const size_t M = 80;
+        std::vector<std::string> sym_names(M);
+        std::vector<int> grp(M, 0);
+        for (size_t i = 0; i < M; ++i) {
+            const size_t mod = i % 4;
+            grp[i] = (mod == 0 || mod == 3) ? 0 : 1;
+            sym_names[i] = (grp[i] == 0 ? "SymA_" : "SymB_") + std::to_string(i);
+        }
+        Matrix D_sym = Matrix::Zero(M, M);
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = i + 1; j < M; ++j) {
+                const Scalar d = (grp[i] == grp[j]) ? 1.0 : 2.0;
+                D_sym(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = d;
+                D_sym(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(i)) = d;
+            }
+        }
+        Tree sym_tree = TreeEngine::build_spectral_scaffold_from_distances(D_sym, sym_names, true, 0.05, 0.15);
+        REQUIRE(sym_tree.num_leaves() == M);
+        REQUIRE(sym_tree.nodes[sym_tree.root_id].children.size() == 2);
+        std::vector<int32_t> st = {sym_tree.nodes[sym_tree.root_id].children[0]};
+        size_t sa = 0, sb = 0;
+        while (!st.empty()) {
+            int32_t u = st.back();
+            st.pop_back();
+            if (sym_tree.nodes[u].is_leaf) {
+                if (sym_tree.nodes[u].name.rfind("SymA_", 0) == 0) sa++;
+                else sb++;
+            }
+            for (int32_t ch : sym_tree.nodes[u].children) st.push_back(ch);
+        }
+        CHECK(((sa == 40 && sb == 0) || (sa == 0 && sb == 40)));
+    }
+}
+
