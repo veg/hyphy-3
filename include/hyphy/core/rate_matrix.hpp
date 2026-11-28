@@ -255,6 +255,28 @@ public:
         // near-zero-probability transitions; probabilities cannot be negative.
         return P.cwiseMax(0.0);
     }
+
+    // Apply transition_matrix(t) * v with zero heap allocations:
+    //   - On unambiguous leaves (leaf_state >= 0), extracts column leaf_state in O(S^2) (61x fewer FLOPs than SxS GEMM),
+    //     which is bit-identical to transition_matrix(t).cwiseMax(min_floor).col(leaf_state).
+    //   - On internal/ambiguous branches, uses a thread_local SxS buffer to preserve exact entrywise non-negativity
+    //     flooring before multiplying v (avoiding cancellation at t = 0 or large rate norms).
+    void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,
+                                 Vector& tmp, Vector& out, Scalar min_floor = 0.0) const {
+        if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
+            tmp = V_pi.col(leaf_state);
+            tmp.array() *= (eigenvalues * branch_length).array().exp();
+            out.noalias() = U_pi * tmp;
+            out = out.cwiseMax(min_floor);
+            return;
+        }
+        thread_local Matrix P_scratch;
+        P_scratch = transition_matrix(branch_length);
+        if (min_floor > 0.0) {
+            P_scratch = P_scratch.cwiseMax(min_floor);
+        }
+        out.noalias() = P_scratch * v;
+    }
 };
 
 /**

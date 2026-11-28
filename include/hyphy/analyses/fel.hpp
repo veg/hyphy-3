@@ -94,6 +94,7 @@ struct FELSettings {
     Scalar p_value_threshold = 0.1;
     bool full_model = true;
     bool srv = true;
+    bool compute_ancestral_subs = true;
     std::string test_branches = "All"; // "All", "Internal", "Leaves", "Unlabeled", or tag/comma-separated names
     std::string test_branch_regex = ""; // Optional regex to match branch names
     std::vector<std::string> test_branch_names = {}; // Optional explicit branch names
@@ -307,6 +308,24 @@ public:
         }
     }
 
+    template <typename ApplyBranchFn>
+    static Scalar compute_pattern_log_likelihood_spectral(
+        const Tree& tree,
+        const SitePattern& pattern,
+        const std::vector<size_t>& leaf_to_taxon,
+        const Vector& root_pi,
+        ApplyBranchFn&& apply_branch,
+        std::vector<Vector>& node_L,
+        std::vector<double>& node_log_scale,
+        std::vector<int8_t>& node_exact_state,
+        Vector& child_msg_buf
+    ) {
+        return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
+            tree, pattern, leaf_to_taxon, root_pi, std::forward<ApplyBranchFn>(apply_branch),
+            node_L, node_log_scale, node_exact_state, child_msg_buf
+        );
+    }
+
     // Backward-compatible unscaled pattern likelihood
     static Scalar compute_pattern_likelihood(
         const Tree& tree,
@@ -358,7 +377,9 @@ public:
 
         std::vector<Vector> thread_node_L(tree.num_nodes(), Vector::Zero(S));
         std::vector<double> thread_node_scale(tree.num_nodes(), 0.0);
-        std::vector<Matrix> P_branches(tree.num_nodes());
+        std::vector<int8_t> thread_exact_st(tree.num_nodes(), -1);
+        Vector spec_tmp(S), spec_msg(S);
+        std::vector<Matrix> P_branches(tree.bridges.empty() ? 0 : tree.num_nodes());
 
         if (num_background == 0) {
             // Fast path: All branches tested (2-parameter Alternative vs 1-parameter Null)
@@ -373,6 +394,16 @@ public:
                     p.beta = omega;
                     mg.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
                     cached_omega = omega;
+                }
+
+                if (tree.bridges.empty()) {
+                    auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
+                        mg.apply_transition_to_vec(a_safe * tree.nodes[cid].branch_length, v, leaf_st, spec_tmp, out, 0.0);
+                    };
+                    return compute_pattern_log_likelihood_spectral(
+                        tree, pattern, leaf_to_taxon, mg.pi, apply_br,
+                        thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                    );
                 }
 
                 for (const auto& node : tree.nodes) {
@@ -454,6 +485,24 @@ public:
             p_t.alpha = a;
             p_t.beta = b_test;
             mg_test.update(p_t, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+
+            if (tree.bridges.empty()) {
+                const bool same_rate = (std::abs(b_test - b_bg) < 1e-9);
+                if (!same_rate) {
+                    MG94Parameters p_b = base_params;
+                    p_b.alpha = a;
+                    p_b.beta = b_bg;
+                    mg_bg.update(p_b, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                }
+                auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
+                    const MG94Matrix& m = (same_rate || is_test_branch[cid]) ? mg_test : mg_bg;
+                    m.apply_transition_to_vec(tree.nodes[cid].branch_length, v, leaf_st, spec_tmp, out, 0.0);
+                };
+                return compute_pattern_log_likelihood_spectral(
+                    tree, pattern, leaf_to_taxon, mg_test.pi, apply_br,
+                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                );
+            }
 
             const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = nullptr;
             if (std::abs(b_test - b_bg) < 1e-9) {
@@ -800,7 +849,9 @@ public:
         #pragma omp parallel for schedule(dynamic)
         for (size_t p = 0; p < num_patterns; ++p) {
             pattern_results[p] = analyze_pattern(p, leaf_to_taxon);
-            pattern_results[p].subs = reconstruct_ancestral_pattern(p, leaf_to_taxon);
+            if (settings.compute_ancestral_subs) {
+                pattern_results[p].subs = reconstruct_ancestral_pattern(p, leaf_to_taxon);
+            }
 
             const auto& r = pattern_results[p];
             SiteSelectionType type = SiteSelectionType::Neutral;

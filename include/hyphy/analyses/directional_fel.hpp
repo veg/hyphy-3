@@ -742,20 +742,12 @@ public:
                 }
             }
 
-            // Pattern likelihood evaluation
-            Scalar tree_lnl = 0.0;
+            // Batched 61 x B_tile GEMM pattern likelihood evaluation
             int S = gcode.num_sense_codons;
-            std::vector<Vector> node_L(num_nodes, Vector(S));
-            std::vector<double> node_log_scale(num_nodes, 0.0);
-
-            for (size_t p = 0; p < aln.patterns.size(); ++p) {
-                const auto& pat = aln.patterns[p];
-                Scalar pat_l = compute_pattern_log_likelihood(
-                    cand_tree, pat, leaf_to_taxon, base_matrix, P_branches, node_L, node_log_scale,
-                    cand_tree.bridges.empty() ? nullptr : &P_bridges
-                );
-                tree_lnl += pat.weight * pat_l;
-            }
+            Scalar tree_lnl = LikelihoodEngine::compute_tree_log_likelihood_from_P(
+                cand_tree, aln, P_branches, base_matrix.pi, S, &leaf_to_taxon,
+                cand_tree.bridges.empty() ? nullptr : &P_bridges
+            );
 
             cand_list[i].node_u = ue.u;
             cand_list[i].node_v = ue.v;
@@ -1381,7 +1373,9 @@ public:
         // Thread-local likelihood scratchpad
         std::vector<Vector> thread_node_L(num_nodes, Vector(S));
         std::vector<double> thread_node_scale(num_nodes, 0.0);
-        std::vector<Matrix> P_branches(num_nodes);
+        std::vector<int8_t> thread_exact_st(num_nodes, -1);
+        Vector spec_tmp(S), spec_out(S), spec_msg(S);
+        std::vector<Matrix> P_branches(tree.bridges.empty() ? 0 : num_nodes);
         std::vector<MG94Matrix> regime_matrices(K);
         Scalar cached_omega = -1.0;
 
@@ -1402,6 +1396,44 @@ public:
                     }
                     cached_omega = omega;
                 }
+            }
+
+            const auto& mg_root = (K == 3) ? regimes[1].base_matrix : regimes[0].base_matrix;
+
+            if (tree.bridges.empty()) {
+                auto apply_br = [&](int32_t nid, const Vector& v, int8_t leaf_st, Vector& out) {
+                    Scalar eff_bl = a_safe * tree.nodes[nid].branch_length;
+                    if (K == 3 && nid >= 0 && static_cast<size_t>(nid) < branch_regime_weights.size()) {
+                        const auto& w = branch_regime_weights[nid];
+                        if (w[1] > 0.99) {
+                            (*active_mats)[1].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, out, 0.0);
+                            return;
+                        } else if (w[2] > 0.99) {
+                            (*active_mats)[2].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, out, 0.0);
+                            return;
+                        } else if (w[0] > 0.99) {
+                            (*active_mats)[0].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, out, 0.0);
+                            return;
+                        } else {
+                            (*active_mats)[1].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, out, 0.0);
+                            out *= w[1];
+                            if (w[2] > 1e-4) {
+                                (*active_mats)[2].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, spec_out, 0.0);
+                                out.noalias() += w[2] * spec_out;
+                            }
+                            if (w[0] > 1e-4) {
+                                (*active_mats)[0].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, spec_out, 0.0);
+                                out.noalias() += w[0] * spec_out;
+                            }
+                            return;
+                        }
+                    }
+                    (*active_mats)[0].apply_transition_to_vec(eff_bl, v, leaf_st, spec_tmp, out, 0.0);
+                };
+                return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
+                    tree, pattern, leaf_to_taxon, mg_root.pi, apply_br,
+                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                );
             }
 
             auto eval_branch_P = [&](int32_t nid, Scalar bl) -> Matrix {
@@ -1438,7 +1470,6 @@ public:
                 }
             }
 
-            const auto& mg_root = (K == 3) ? regimes[1].base_matrix : regimes[0].base_matrix;
             return compute_pattern_log_likelihood(
                 tree, pattern, leaf_to_taxon, mg_root, P_branches, thread_node_L, thread_node_scale,
                 tree.bridges.empty() ? nullptr : &P_bridges
