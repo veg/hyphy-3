@@ -76,6 +76,12 @@ public:
     size_t num_tested = 0;
     size_t num_background = 0;
 
+    // Precomputed ω=0 and ω=1 eigensystems + linear syn/nonsyn scaling factors
+    MG94Matrix mg_omega0;
+    MG94Matrix mg_omega1;
+    Scalar scale_syn = 0.0;
+    Scalar scale_nonsyn = 0.0;
+
     MEMEAnalyzer(Tree t, Alignment a, MG94Parameters params = MG94Parameters{}, std::string branches_spec = "All")
         : tree(t), aln(std::move(a)), base_params(params), fel_analyzer(t, aln, params), test_branches(std::move(branches_spec)) {
         prepare_branch_lengths();
@@ -148,10 +154,24 @@ public:
     }
 
     void prepare_branch_lengths() {
+        const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
         MG94Matrix mat;
-        mat.update(base_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *(aln.code ? aln.code : GeneticCode::universal()));
+        mat.update(base_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
         Scalar Q_scale = mat.scale_factor;
         conversion_factor = (Q_scale > 1e-12) ? (3.0 / Q_scale) : 1.0;
+
+        MG94Parameters p0 = base_params;
+        p0.alpha = 1.0;
+        p0.beta = 0.0;
+        mg_omega0.update(p0, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+
+        MG94Parameters p1 = base_params;
+        p1.alpha = 1.0;
+        p1.beta = 1.0;
+        mg_omega1.update(p1, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+
+        scale_syn = mg_omega0.scale_factor;
+        scale_nonsyn = mg_omega1.scale_factor - mg_omega0.scale_factor;
 
         baseline_tree_length = 0.0;
         for (auto& node : tree.nodes) {
@@ -163,9 +183,75 @@ public:
         tree.scale_bridge_lengths(conversion_factor);
     }
 
+    struct MEMEThreadWorkspace {
+        std::vector<Vector> node_L;
+        std::vector<double> node_scale;
+        std::vector<int8_t> exact_st;
+        Vector spec_tmp;
+        Vector spec_out1;
+        Vector spec_out2;
+        Vector spec_msg;
+        Vector ebf_tmp;
+        Matrix scratch_P;
+        std::vector<Matrix> P1;
+        std::vector<Matrix> P_plus;
+        std::vector<Matrix> P_mix;
+        std::vector<Matrix> P_temp;
+        std::vector<std::array<Matrix, 3>> P_bridges_1;
+        std::vector<std::array<Matrix, 3>> P_bridges_plus;
+        std::vector<std::array<Matrix, 3>> P_bridges_mix;
+        std::vector<std::array<Matrix, 3>> P_bridges_temp;
+        LikelihoodEngine::InsideOutsideWorkspace io_ws;
+        MG94Matrix mg1;
+        MG94Matrix mg_plus;
+        MG94Matrix mg_bg;
+        Scalar cached_w1 = -1.0;
+        Scalar cached_wp = -1.0;
+        Scalar cached_wbg = -1.0;
+        bool has_mg1 = false;
+        bool has_mg_plus = false;
+        bool has_mg_bg = false;
+
+        void init(size_t num_nodes, size_t num_bridges, int S) {
+            if (node_L.size() != num_nodes || (num_nodes > 0 && node_L[0].size() != S)) {
+                node_L.assign(num_nodes, Vector::Zero(S));
+                node_scale.assign(num_nodes, 0.0);
+                exact_st.assign(num_nodes, -1);
+                spec_tmp.resize(S);
+                spec_out1.resize(S);
+                spec_out2.resize(S);
+                spec_msg.resize(S);
+                ebf_tmp.resize(S);
+                P1.resize(num_nodes);
+                P_plus.resize(num_nodes);
+                P_mix.resize(num_nodes);
+                P_temp.resize(num_nodes);
+                scratch_P.resize(S, S);
+                io_ws.init(num_nodes, S);
+            }
+            if (P_bridges_mix.size() != num_bridges) {
+                P_bridges_1.resize(num_bridges);
+                P_bridges_plus.resize(num_bridges);
+                P_bridges_mix.resize(num_bridges);
+                P_bridges_temp.resize(num_bridges);
+            }
+        }
+    };
+
     MEMESiteResult analyze_pattern(
         size_t p_idx,
         const std::vector<size_t>& leaf_to_taxon
+    ) const {
+        MEMEThreadWorkspace local_ws;
+        const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+        local_ws.init(tree.num_nodes(), tree.bridges.size(), gcode.num_sense_codons);
+        return analyze_pattern(p_idx, leaf_to_taxon, local_ws);
+    }
+
+    MEMESiteResult analyze_pattern(
+        size_t p_idx,
+        const std::vector<size_t>& leaf_to_taxon,
+        MEMEThreadWorkspace& ws
     ) const {
         const auto& pattern = aln.patterns[p_idx];
         const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
@@ -176,13 +262,7 @@ public:
         res.site_index = p_idx;
         res.branch_ebf.assign(num_nodes, 1.0);
 
-        // Run FEL on this pattern as the starting baseline
-        SiteResult fel_res = fel_analyzer.analyze_pattern(p_idx, leaf_to_taxon);
-        res.fel_alpha = fel_res.alpha;
-        res.fel_beta = fel_res.beta;
-        res.log_l_fel = fel_res.log_l_alt;
-
-        // Invariant pattern check
+        // Invariant pattern check before invoking FEL
         int8_t first_state = -1;
         bool is_invariant = true;
         for (int8_t s : pattern.states) {
@@ -212,70 +292,100 @@ public:
             return res;
         }
 
-        std::vector<Vector> thread_node_L(num_nodes, Vector::Zero(S));
-        std::vector<double> thread_node_scale(num_nodes, 0.0);
-        std::vector<Matrix> P_branches(num_nodes);
+        // Run FEL on this pattern as the starting baseline
+        SiteResult fel_res = fel_analyzer.analyze_pattern(p_idx, leaf_to_taxon);
+        res.fel_alpha = fel_res.alpha;
+        res.fel_beta = fel_res.beta;
+        res.log_l_fel = fel_res.log_l_alt;
+
+        ws.init(num_nodes, tree.bridges.size(), S);
+
+        auto get_mg_for_omega = [&](Scalar omega, MG94Matrix& slot, Scalar& cached_w, bool& has_cached) -> const MG94Matrix& {
+            if (std::abs(omega) <= 1e-12) {
+                return mg_omega0;
+            }
+            if (std::abs(omega - 1.0) <= 1e-12) {
+                return mg_omega1;
+            }
+            if (!has_cached || std::abs(omega - cached_w) > 1e-12) {
+                MG94Parameters p = base_params;
+                p.alpha = 1.0;
+                p.beta = omega;
+                slot.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                cached_w = omega;
+                has_cached = true;
+            }
+            return slot;
+        };
 
         bool has_bg = (num_background > 0);
         auto eval_pattern_meme_lnl = [&](Scalar a, Scalar w1, Scalar p1, Scalar b_plus, Scalar b_bg) -> Scalar {
-            Scalar b1 = a * w1;
-            MG94Parameters p_1 = base_params;
-            p_1.alpha = a;
-            p_1.beta = b1;
-
-            MG94Parameters p_p = base_params;
-            p_p.alpha = a;
-            p_p.beta = b_plus;
-
-            MG94Matrix mg1, mg_plus, mg_bg;
-            mg1.update(p_1, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-            mg_plus.update(p_p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            const Scalar a_safe = std::max<Scalar>(a, 1e-12);
+            const Scalar wp = b_plus / a_safe;
+            const MG94Matrix& m1 = get_mg_for_omega(w1, ws.mg1, ws.cached_w1, ws.has_mg1);
+            const MG94Matrix& mp = get_mg_for_omega(wp, ws.mg_plus, ws.cached_wp, ws.has_mg_plus);
+            const MG94Matrix* mbg_ptr = nullptr;
             if (has_bg) {
-                MG94Parameters p_bg = base_params;
-                p_bg.alpha = a;
-                p_bg.beta = b_bg;
-                mg_bg.update(p_bg, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                const Scalar wbg = b_bg / a_safe;
+                mbg_ptr = &get_mg_for_omega(wbg, ws.mg_bg, ws.cached_wbg, ws.has_mg_bg);
             }
 
-            Scalar p_plus_wt = 1.0 - p1;
+            const Scalar p_plus_wt = 1.0 - p1;
+            if (tree.bridges.empty()) {
+                auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
+                    const Scalar eff_t = a_safe * tree.nodes[static_cast<size_t>(cid)].branch_length;
+                    const bool is_test = (static_cast<size_t>(cid) < is_test_branch.size()) ? is_test_branch[static_cast<size_t>(cid)] : true;
+                    if (is_test) {
+                        m1.apply_transition_to_vec(eff_t, v, leaf_st, ws.spec_tmp, ws.spec_out1, 0.0);
+                        mp.apply_transition_to_vec(eff_t, v, leaf_st, ws.spec_tmp, ws.spec_out2, 0.0);
+                        out.noalias() = p1 * ws.spec_out1 + p_plus_wt * ws.spec_out2;
+                    } else {
+                        mbg_ptr->apply_transition_to_vec(eff_t, v, leaf_st, ws.spec_tmp, out, 0.0);
+                    }
+                };
+                return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
+                    tree, pattern, leaf_to_taxon, m1.pi, apply_br,
+                    ws.node_L, ws.node_scale, ws.exact_st, ws.spec_msg
+                );
+            }
+
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
-                    bool is_test = (static_cast<size_t>(node.id) < is_test_branch.size()) ? is_test_branch[node.id] : true;
+                    const Scalar eff_t = a_safe * node.branch_length;
+                    const bool is_test = (static_cast<size_t>(node.id) < is_test_branch.size()) ? is_test_branch[node.id] : true;
                     if (is_test) {
-                        P_branches[node.id] = p1 * mg1.transition_matrix(node.branch_length) +
-                                              p_plus_wt * mg_plus.transition_matrix(node.branch_length);
+                        m1.transition_matrix_into(eff_t, ws.P_mix[node.id]);
+                        ws.P_mix[node.id] *= p1;
+                        mp.add_weighted_transition(p_plus_wt, eff_t, ws.P_mix[node.id], ws.scratch_P);
                     } else {
-                        P_branches[node.id] = mg_bg.transition_matrix(node.branch_length);
+                        mbg_ptr->transition_matrix_into(eff_t, ws.P_mix[node.id]);
                     }
                 }
             }
 
-            std::vector<std::array<Matrix, 3>> P_bridges;
-            const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = nullptr;
-            if (!tree.bridges.empty()) {
-                P_bridges.resize(tree.bridges.size());
-                for (size_t k = 0; k < tree.bridges.size(); ++k) {
-                    const auto& wb = tree.bridges[k];
-                    int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
-                    bool is_test = (bid >= 0 && static_cast<size_t>(bid) < is_test_branch.size()) ? is_test_branch[bid] : true;
-                    for (int r = 0; r < 3; ++r) {
-                        if (wb.weights[r] > 0.0 || r == 0) {
-                            Scalar tbl = wb.branch_lengths[r];
-                            if (is_test) {
-                                P_bridges[k][r] = p1 * mg1.transition_matrix(tbl) +
-                                                  p_plus_wt * mg_plus.transition_matrix(tbl);
-                            } else {
-                                P_bridges[k][r] = mg_bg.transition_matrix(tbl);
-                            }
+            for (size_t k = 0; k < tree.bridges.size(); ++k) {
+                const auto& wb = tree.bridges[k];
+                int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
+                bool is_test = (bid >= 0 && static_cast<size_t>(bid) < is_test_branch.size()) ? is_test_branch[bid] : true;
+                for (int r = 0; r < 3; ++r) {
+                    if (wb.weights[r] > 0.0 || r == 0) {
+                        const Scalar eff_t = a_safe * wb.branch_lengths[r];
+                        if (is_test) {
+                            m1.transition_matrix_into(eff_t, ws.P_bridges_mix[k][r]);
+                            ws.P_bridges_mix[k][r] *= p1;
+                            mp.add_weighted_transition(p_plus_wt, eff_t, ws.P_bridges_mix[k][r], ws.scratch_P);
                         } else {
-                            P_bridges[k][r] = Matrix::Identity(S, S);
+                            mbg_ptr->transition_matrix_into(eff_t, ws.P_bridges_mix[k][r]);
                         }
+                    } else {
+                        ws.P_bridges_mix[k][r] = Matrix::Identity(S, S);
                     }
                 }
-                p_bridges_ptr = &P_bridges;
             }
 
-            return FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg1, P_branches, thread_node_L, thread_node_scale, p_bridges_ptr);
+            return FELAnalyzer::compute_pattern_log_likelihood(
+                tree, pattern, leaf_to_taxon, m1, ws.P_mix, ws.node_L, ws.node_scale, &ws.P_bridges_mix
+            );
         };
 
         // Construct grid starting points matching HyPhy 2.5 MEME.bf
@@ -327,7 +437,8 @@ public:
             }
             std::array<Scalar, 5> lb_alt5 = {1e-4, 0.0, 1e-6, 1e-4, 1e-4};
             std::array<Scalar, 5> ub_alt5 = {10000.0, 1.0, 1.0 - 1e-6, 100000.0, 100000.0};
-            auto opt_alt5 = NelderMeadND<5>::minimize(obj_alt5, start_grid5[0], lb_alt5, ub_alt5, 1e-5, 800, start_grid5);
+            std::vector<std::array<Scalar, 5>> extra_alt5(start_grid5.begin() + 1, start_grid5.end());
+            auto opt_alt5 = NelderMeadND<5>::minimize(obj_alt5, start_grid5[0], lb_alt5, ub_alt5, 1e-5, 800, extra_alt5);
             res.alpha = opt_alt5.x[0];
             omega1 = opt_alt5.x[1];
             res.p1 = opt_alt5.x[2];
@@ -343,7 +454,8 @@ public:
             };
             std::array<Scalar, 4> lb_alt = {1e-4, 0.0, 1e-6, 1e-4};
             std::array<Scalar, 4> ub_alt = {10000.0, 1.0, 1.0 - 1e-6, 100000.0};
-            auto opt_alt = NelderMeadND<4>::minimize(obj_alt, start_grid[0], lb_alt, ub_alt, 1e-5, 800, start_grid);
+            std::vector<std::array<Scalar, 4>> extra_alt4(start_grid.begin() + 1, start_grid.end());
+            auto opt_alt = NelderMeadND<4>::minimize(obj_alt, start_grid[0], lb_alt, ub_alt, 1e-5, 800, extra_alt4);
             res.alpha = opt_alt.x[0];
             omega1 = opt_alt.x[1];
             res.p1 = opt_alt.x[2];
@@ -377,7 +489,8 @@ public:
                 }
                 std::array<Scalar, 4> lb_null4 = {1e-4, 0.0, 1e-6, 1e-4};
                 std::array<Scalar, 4> ub_null4 = {10000.0, 1.0, 1.0 - 1e-6, 100000.0};
-                auto opt_null4 = NelderMeadND<4>::minimize(obj_null4, null_grid4[0], lb_null4, ub_null4, 1e-5, 800, null_grid4);
+                std::vector<std::array<Scalar, 4>> extra_null4(null_grid4.begin() + 1, null_grid4.end());
+                auto opt_null4 = NelderMeadND<4>::minimize(obj_null4, null_grid4[0], lb_null4, ub_null4, 1e-5, 800, extra_null4);
                 log_l_null = -opt_null4.f;
                 alpha_null = opt_null4.x[0];
                 omega1_null = opt_null4.x[1];
@@ -389,12 +502,14 @@ public:
                         return -eval_pattern_meme_lnl(x[0], x[1], x[2], x[3], x[4]);
                     };
                     std::vector<std::array<Scalar, 5>> warm_alt_grid5 = {
-                        {alpha_null, omega1_null, p1_null, alpha_null, beta_bg_null},
                         {alpha_null, omega1_null, 0.99, alpha_null, beta_bg_null}
                     };
                     std::array<Scalar, 5> lb_alt5 = {1e-4, 0.0, 1e-6, 1e-4, 1e-4};
                     std::array<Scalar, 5> ub_alt5 = {10000.0, 1.0, 1.0 - 1e-6, 100000.0, 100000.0};
-                    auto opt_alt2 = NelderMeadND<5>::minimize(obj_alt5, warm_alt_grid5[0], lb_alt5, ub_alt5, 1e-5, 800, warm_alt_grid5);
+                    auto opt_alt2 = NelderMeadND<5>::minimize(
+                        obj_alt5, {alpha_null, omega1_null, p1_null, alpha_null, beta_bg_null},
+                        lb_alt5, ub_alt5, 1e-5, 800, warm_alt_grid5
+                    );
                     if (-opt_alt2.f > res.log_l_meme) {
                         res.alpha = opt_alt2.x[0];
                         omega1 = opt_alt2.x[1];
@@ -422,7 +537,8 @@ public:
 
                 std::array<Scalar, 3> lb_null = {1e-4, 0.0, 1e-6};
                 std::array<Scalar, 3> ub_null = {10000.0, 1.0, 1.0 - 1e-6};
-                auto opt_null = NelderMeadND<3>::minimize(obj_null, null_grid[0], lb_null, ub_null, 1e-5, 800, null_grid);
+                std::vector<std::array<Scalar, 3>> extra_null(null_grid.begin() + 1, null_grid.end());
+                auto opt_null = NelderMeadND<3>::minimize(obj_null, null_grid[0], lb_null, ub_null, 1e-5, 800, extra_null);
 
                 log_l_null = -opt_null.f;
                 alpha_null = opt_null.x[0];
@@ -436,10 +552,12 @@ public:
                     std::array<Scalar, 4> lb_alt = {1e-4, 0.0, 1e-6, 1e-4};
                     std::array<Scalar, 4> ub_alt = {10000.0, 1.0, 1.0 - 1e-6, 100000.0};
                     std::vector<std::array<Scalar, 4>> warm_alt_grid = {
-                        {alpha_null, omega1_null, p1_null, alpha_null},
                         {alpha_null, omega1_null, 0.99, alpha_null}
                     };
-                    auto opt_alt2 = NelderMeadND<4>::minimize(obj_alt, warm_alt_grid[0], lb_alt, ub_alt, 1e-5, 800, warm_alt_grid);
+                    auto opt_alt2 = NelderMeadND<4>::minimize(
+                        obj_alt, {alpha_null, omega1_null, p1_null, alpha_null},
+                        lb_alt, ub_alt, 1e-5, 800, warm_alt_grid
+                    );
                     if (-opt_alt2.f > res.log_l_meme) {
                         res.alpha = opt_alt2.x[0];
                         omega1 = opt_alt2.x[1];
@@ -480,72 +598,71 @@ public:
                 res.p_value = (2.0 / 3.0) * (0.45 * std::erfc(std::sqrt(lrt / 2.0)) + 0.55 * std::exp(-lrt / 2.0));
             }
 
-            // Compute branch Empirical Bayes Factors (EBF)
-            MG94Parameters p_1 = base_params;
-            p_1.alpha = res.alpha;
-            p_1.beta = res.beta1;
-
-            MG94Parameters p_p = base_params;
-            p_p.alpha = res.alpha;
-            p_p.beta = res.beta_plus;
-
-            MG94Matrix mg1, mg_plus, mg_bg;
-            mg1.update(p_1, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-            mg_plus.update(p_p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            // Compute branch Empirical Bayes Factors (EBF) in O(B S^2) via a single Inside-Outside pass
+            const Scalar a_res = std::max<Scalar>(res.alpha, 1e-12);
+            const Scalar w1_res = res.beta1 / a_res;
+            const Scalar wp_res = res.beta_plus / a_res;
+            const MG94Matrix& m1 = get_mg_for_omega(w1_res, ws.mg1, ws.cached_w1, ws.has_mg1);
+            const MG94Matrix& mp = get_mg_for_omega(wp_res, ws.mg_plus, ws.cached_wp, ws.has_mg_plus);
+            const MG94Matrix* mbg_ptr = nullptr;
             if (has_bg) {
-                MG94Parameters p_bg = base_params;
-                p_bg.alpha = res.alpha;
-                p_bg.beta = (res.beta_bg > 0.0) ? res.beta_bg : res.beta1;
-                mg_bg.update(p_bg, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                const Scalar wbg_res = ((res.beta_bg > 0.0) ? res.beta_bg : res.beta1) / a_res;
+                mbg_ptr = &get_mg_for_omega(wbg_res, ws.mg_bg, ws.cached_wbg, ws.has_mg_bg);
             }
 
-            std::vector<Matrix> P1(num_nodes), P_plus(num_nodes), P_mix(num_nodes);
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
+                    const Scalar eff_t = a_res * node.branch_length;
                     bool is_test = (static_cast<size_t>(node.id) < is_test_branch.size()) ? is_test_branch[node.id] : true;
-                    P1[node.id] = mg1.transition_matrix(node.branch_length);
-                    P_plus[node.id] = mg_plus.transition_matrix(node.branch_length);
                     if (is_test) {
-                        P_mix[node.id] = res.p1 * P1[node.id] + res.p_plus * P_plus[node.id];
+                        m1.transition_matrix_into(eff_t, ws.P1[node.id]);
+                        mp.transition_matrix_into(eff_t, ws.P_plus[node.id]);
+                        ws.P_mix[node.id].resize(S, S);
+                        ws.P_mix[node.id].noalias() = res.p1 * ws.P1[node.id] + res.p_plus * ws.P_plus[node.id];
                     } else {
-                        P_mix[node.id] = mg_bg.transition_matrix(node.branch_length);
+                        mbg_ptr->transition_matrix_into(eff_t, ws.P_mix[node.id]);
                     }
+                } else {
+                    ws.P_mix[node.id].setIdentity(S, S);
                 }
             }
 
-            std::vector<std::array<Matrix, 3>> P_bridges_1, P_bridges_plus, P_bridges_mix, P_bridges_temp;
+            const std::vector<std::array<Matrix, 3>>* p_bridges_mix_ptr = nullptr;
             const std::vector<std::array<Matrix, 3>>* p_bridges_temp_ptr = nullptr;
             if (!tree.bridges.empty()) {
-                P_bridges_1.resize(tree.bridges.size());
-                P_bridges_plus.resize(tree.bridges.size());
-                P_bridges_mix.resize(tree.bridges.size());
                 for (size_t k = 0; k < tree.bridges.size(); ++k) {
                     const auto& wb = tree.bridges[k];
                     int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
                     bool is_test = (bid >= 0 && static_cast<size_t>(bid) < is_test_branch.size()) ? is_test_branch[bid] : true;
                     for (int r = 0; r < 3; ++r) {
                         if (wb.weights[r] > 0.0 || r == 0) {
-                            Scalar tbl = wb.branch_lengths[r];
-                            P_bridges_1[k][r] = mg1.transition_matrix(tbl);
-                            P_bridges_plus[k][r] = mg_plus.transition_matrix(tbl);
+                            Scalar eff_t = a_res * wb.branch_lengths[r];
+                            m1.transition_matrix_into(eff_t, ws.P_bridges_1[k][r]);
+                            mp.transition_matrix_into(eff_t, ws.P_bridges_plus[k][r]);
                             if (is_test) {
-                                P_bridges_mix[k][r] = res.p1 * P_bridges_1[k][r] + res.p_plus * P_bridges_plus[k][r];
+                                ws.P_bridges_mix[k][r].resize(S, S);
+                                ws.P_bridges_mix[k][r].noalias() = res.p1 * ws.P_bridges_1[k][r] + res.p_plus * ws.P_bridges_plus[k][r];
                             } else {
-                                P_bridges_mix[k][r] = mg_bg.transition_matrix(tbl);
+                                mbg_ptr->transition_matrix_into(eff_t, ws.P_bridges_mix[k][r]);
                             }
                         } else {
-                            P_bridges_1[k][r] = Matrix::Identity(S, S);
-                            P_bridges_plus[k][r] = Matrix::Identity(S, S);
-                            P_bridges_mix[k][r] = Matrix::Identity(S, S);
+                            ws.P_bridges_1[k][r] = Matrix::Identity(S, S);
+                            ws.P_bridges_plus[k][r] = Matrix::Identity(S, S);
+                            ws.P_bridges_mix[k][r] = Matrix::Identity(S, S);
                         }
                     }
                 }
-                P_bridges_temp = P_bridges_mix;
-                p_bridges_temp_ptr = &P_bridges_temp;
+                p_bridges_mix_ptr = &ws.P_bridges_mix;
             }
 
+            LikelihoodEngine::compute_inside_outside_in_place(
+                tree, pattern, leaf_to_taxon, ws.P_mix, m1.pi, S, ws.io_ws, p_bridges_mix_ptr
+            );
+            const bool have_io = (ws.io_ws.likelihood > 0.0 && std::isfinite(ws.io_ws.log_likelihood));
+            const double root_scale = ws.io_ws.node_log_scale[tree.root_id];
+            bool init_fallback_temp = false;
+
             int branches_under_sel = 0;
-            std::vector<Matrix> P_temp = P_mix;
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
                     bool is_test = (static_cast<size_t>(node.id) < is_test_branch.size()) ? is_test_branch[node.id] : true;
@@ -563,22 +680,50 @@ public:
                     }
                     Scalar log_L1 = -1e20;
                     Scalar log_L_plus = -1e20;
-                    if (bridge_k >= 0) {
-                        P_bridges_temp[static_cast<size_t>(bridge_k)] = P_bridges_1[static_cast<size_t>(bridge_k)];
-                        log_L1 = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg1, P_temp, thread_node_L, thread_node_scale, p_bridges_temp_ptr);
-                        P_bridges_temp[static_cast<size_t>(bridge_k)] = P_bridges_plus[static_cast<size_t>(bridge_k)];
-                        log_L_plus = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg1, P_temp, thread_node_L, thread_node_scale, p_bridges_temp_ptr);
-                        P_bridges_temp[static_cast<size_t>(bridge_k)] = P_bridges_mix[static_cast<size_t>(bridge_k)];
-                    } else if (node.parent_id != INVALID_INDEX) {
-                        // Conditional on branch node.id being in class 1
-                        P_temp[node.id] = P1[node.id];
-                        log_L1 = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg1, P_temp, thread_node_L, thread_node_scale, p_bridges_temp_ptr);
-
-                        // Conditional on branch node.id being in class +
-                        P_temp[node.id] = P_plus[node.id];
-                        log_L_plus = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg1, P_temp, thread_node_L, thread_node_scale, p_bridges_temp_ptr);
-
-                        P_temp[node.id] = P_mix[node.id]; // restore
+                    if (have_io && bridge_k < 0 && node.parent_id != INVALID_INDEX) {
+                        Scalar L1 = 0.0;
+                        Scalar L_plus = 0.0;
+                        const size_t nid = static_cast<size_t>(node.id);
+                        int8_t exact_leaf_st = -1;
+                        if (node.is_leaf) {
+                            const size_t t_idx = leaf_to_taxon[nid];
+                            if (t_idx < pattern.states.size() && pattern.states[t_idx] >= 0 && pattern.states[t_idx] < S) {
+                                exact_leaf_st = pattern.states[t_idx];
+                            }
+                        }
+                        if (exact_leaf_st >= 0) {
+                            L1 = ws.io_ws.V[nid].dot(ws.P1[nid].col(exact_leaf_st));
+                            L_plus = ws.io_ws.V[nid].dot(ws.P_plus[nid].col(exact_leaf_st));
+                        } else {
+                            ws.ebf_tmp.noalias() = ws.P1[nid] * ws.io_ws.D[nid];
+                            L1 = ws.io_ws.V[nid].dot(ws.ebf_tmp);
+                            ws.ebf_tmp.noalias() = ws.P_plus[nid] * ws.io_ws.D[nid];
+                            L_plus = ws.io_ws.V[nid].dot(ws.ebf_tmp);
+                        }
+                        log_L1 = (L1 > 0.0) ? (std::log(L1) + root_scale) : -1e20;
+                        log_L_plus = (L_plus > 0.0) ? (std::log(L_plus) + root_scale) : -1e20;
+                    } else if (bridge_k >= 0 || node.parent_id != INVALID_INDEX) {
+                        if (!init_fallback_temp) {
+                            ws.P_temp = ws.P_mix;
+                            if (!tree.bridges.empty()) {
+                                ws.P_bridges_temp = ws.P_bridges_mix;
+                                p_bridges_temp_ptr = &ws.P_bridges_temp;
+                            }
+                            init_fallback_temp = true;
+                        }
+                        if (bridge_k >= 0) {
+                            ws.P_bridges_temp[static_cast<size_t>(bridge_k)] = ws.P_bridges_1[static_cast<size_t>(bridge_k)];
+                            log_L1 = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, m1, ws.P_temp, ws.node_L, ws.node_scale, p_bridges_temp_ptr);
+                            ws.P_bridges_temp[static_cast<size_t>(bridge_k)] = ws.P_bridges_plus[static_cast<size_t>(bridge_k)];
+                            log_L_plus = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, m1, ws.P_temp, ws.node_L, ws.node_scale, p_bridges_temp_ptr);
+                            ws.P_bridges_temp[static_cast<size_t>(bridge_k)] = ws.P_bridges_mix[static_cast<size_t>(bridge_k)];
+                        } else {
+                            ws.P_temp[node.id] = ws.P1[node.id];
+                            log_L1 = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, m1, ws.P_temp, ws.node_L, ws.node_scale, p_bridges_temp_ptr);
+                            ws.P_temp[node.id] = ws.P_plus[node.id];
+                            log_L_plus = FELAnalyzer::compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, m1, ws.P_temp, ws.node_L, ws.node_scale, p_bridges_temp_ptr);
+                            ws.P_temp[node.id] = ws.P_mix[node.id];
+                        }
                     } else {
                         continue;
                     }
@@ -612,23 +757,12 @@ public:
             res.p_value_meme_vs_fel = 1.0;
         }
 
-        MG94Parameters p_1_tbl = base_params;
-        p_1_tbl.alpha = res.alpha;
-        p_1_tbl.beta = res.beta1;
-        MG94Parameters p_p_tbl = base_params;
-        p_p_tbl.alpha = res.alpha;
-        p_p_tbl.beta = res.beta_plus;
-        MG94Matrix mg1_tbl, mg_plus_tbl, mg_bg_tbl;
-        mg1_tbl.update(p_1_tbl, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-        mg_plus_tbl.update(p_p_tbl, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-        if (has_bg) {
-            MG94Parameters p_bg_tbl = base_params;
-            p_bg_tbl.alpha = res.alpha;
-            p_bg_tbl.beta = (res.beta_bg > 0.0) ? res.beta_bg : res.beta1;
-            mg_bg_tbl.update(p_bg_tbl, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-        }
-        Scalar test_rate = (res.p1 * mg1_tbl.scale_factor + res.p_plus * mg_plus_tbl.scale_factor) / 3.0;
-        Scalar bg_rate = has_bg ? (mg_bg_tbl.scale_factor / 3.0) : test_rate;
+        const Scalar mg1_scale = res.alpha * scale_syn + res.beta1 * scale_nonsyn;
+        const Scalar mgp_scale = res.alpha * scale_syn + res.beta_plus * scale_nonsyn;
+        const Scalar b_bg_eff = (res.beta_bg > 0.0) ? res.beta_bg : res.beta1;
+        const Scalar mgbg_scale = res.alpha * scale_syn + b_bg_eff * scale_nonsyn;
+        Scalar test_rate = (res.p1 * mg1_scale + res.p_plus * mgp_scale) / 3.0;
+        Scalar bg_rate = has_bg ? (mgbg_scale / 3.0) : test_rate;
         Scalar site_tbl = 0.0;
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id) {
@@ -653,6 +787,10 @@ public:
             }
         }
 
+        const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+        const int S = gcode.num_sense_codons;
+        const size_t num_nodes = tree.num_nodes();
+        const size_t num_bridges = tree.bridges.size();
         size_t num_patterns = aln.patterns.size();
         std::vector<MEMESiteResult> pattern_results(num_patterns);
 
@@ -667,20 +805,29 @@ public:
             .enable_chart = true
         });
 
-        #pragma omp parallel for schedule(dynamic)
-        for (size_t p = 0; p < num_patterns; ++p) {
-            pattern_results[p] = analyze_pattern(p, leaf_to_taxon);
+        int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 16);
+        (void)n_threads;
 
-            const auto& r = pattern_results[p];
-            SiteSelectionType type = SiteSelectionType::Neutral;
-            Scalar metric = 0.0;
-            std::string detail;
-            if (r.p_value <= p_value_threshold && r.beta_plus > r.alpha) {
-                type = SiteSelectionType::Positive;
-                metric = r.beta_plus / std::max(r.alpha, 1e-4);
-                detail = "▲ β+ = " + SiteVisualizer::format_scalar(r.beta_plus, 2) + " (p+ = " + SiteVisualizer::format_scalar(r.p_plus, 2) + "), p = " + SiteVisualizer::format_pvalue(r.p_value);
+        #pragma omp parallel num_threads(n_threads)
+        {
+            MEMEThreadWorkspace ws;
+            ws.init(num_nodes, num_bridges, S);
+
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                pattern_results[p] = analyze_pattern(p, leaf_to_taxon, ws);
+
+                const auto& r = pattern_results[p];
+                SiteSelectionType type = SiteSelectionType::Neutral;
+                Scalar metric = 0.0;
+                std::string detail;
+                if (r.p_value <= p_value_threshold && r.beta_plus > r.alpha) {
+                    type = SiteSelectionType::Positive;
+                    metric = r.beta_plus / std::max(r.alpha, 1e-4);
+                    detail = "▲ β+ = " + SiteVisualizer::format_scalar(r.beta_plus, 2) + " (p+ = " + SiteVisualizer::format_scalar(r.p_plus, 2) + "), p = " + SiteVisualizer::format_pvalue(r.p_value);
+                }
+                viz.record_pattern(p, aln.patterns[p].sites, type, r.p_value, metric, detail);
             }
-            viz.record_pattern(p, aln.patterns[p].sites, type, r.p_value, metric, detail);
         }
 
         viz.finish();

@@ -9,6 +9,7 @@
 #include "hyphy/core/stats.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/opt/nelder_mead.hpp"
+#include "LBFGSB.h"
 #include "hyphy/core/json_output.hpp"
 #include "nlohmann/json.hpp"
 
@@ -854,6 +855,377 @@ public:
         }
     }
 
+    struct CachedSynEdge {
+        int u = 0;
+        int v = 0;
+        int class_id = 0;
+        Scalar q_uv = 0.0;
+        Scalar q_vu = 0.0;
+        Scalar b_uv = 0.0;
+        Scalar fixed_rate = 1.0;
+    };
+
+    struct CachedNonSynEdge {
+        int u = 0;
+        int v = 0;
+        Scalar q_uv = 0.0;
+    };
+
+    struct GeneEvalCache {
+        int S = 0;
+        Scalar bridge_conv = 3.0;
+        Vector pi;
+        Vector sqrt_pi;
+        Vector inv_sqrt_pi;
+        Matrix B_ns;
+        std::vector<CachedSynEdge> syn_edges;
+        std::vector<CachedNonSynEdge> ns_edges;
+
+        static GeneEvalCache build(const GeneContext& g, const MSSPartition& part, const GeneticCode& gcode) {
+            GeneEvalCache c;
+            c.S = gcode.num_sense_codons;
+            c.bridge_conv = (g.mg94_scale_factor > 0.0) ? (3.0 / g.mg94_scale_factor) : 3.0;
+
+            MG94Parameters p_ns = g.mg94_params;
+            p_ns.alpha = 0.0;
+            p_ns.beta = 1.0;
+            p_ns.syn_pair_rates = nullptr;
+            MG94Matrix m_ns;
+            m_ns.update(p_ns, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, gcode);
+
+            c.pi = m_ns.pi;
+            c.sqrt_pi = Vector::Zero(c.S);
+            c.inv_sqrt_pi = Vector::Zero(c.S);
+            for (int i = 0; i < c.S; ++i) {
+                Scalar p_i = std::max<Scalar>(c.pi(i), 1e-12);
+                c.sqrt_pi(i) = std::sqrt(p_i);
+                c.inv_sqrt_pi(i) = 1.0 / c.sqrt_pi(i);
+            }
+
+            c.B_ns = Matrix::Zero(c.S, c.S);
+            for (int u = 0; u < c.S; ++u) {
+                Scalar row_sum = 0.0;
+                for (int v = 0; v < c.S; ++v) {
+                    if (u == v) continue;
+                    Scalar q_uv = m_ns.Q(u, v);
+                    if (q_uv != 0.0) {
+                        c.ns_edges.push_back({u, v, q_uv});
+                        row_sum += q_uv;
+                        if (u < v) {
+                            Scalar q_vu = m_ns.Q(v, u);
+                            Scalar b_uv = 0.5 * (
+                                c.sqrt_pi(u) * c.inv_sqrt_pi(v) * q_uv +
+                                c.sqrt_pi(v) * c.inv_sqrt_pi(u) * q_vu
+                            );
+                            c.B_ns(u, v) = b_uv;
+                            c.B_ns(v, u) = b_uv;
+                        }
+                    }
+                }
+                c.B_ns(u, u) = -row_sum;
+            }
+
+            MG94Parameters p_syn = g.mg94_params;
+            p_syn.alpha = 1.0;
+            p_syn.beta = 0.0;
+            p_syn.syn_pair_rates = nullptr;
+            MG94Matrix m_syn;
+            m_syn.update(p_syn, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, gcode);
+
+            c.syn_edges.reserve(part.pairs.size());
+            for (size_t idx = 0; idx < part.pairs.size(); ++idx) {
+                const auto& sp = part.pairs[idx];
+                Scalar q_uv = m_syn.Q(sp.u, sp.v);
+                Scalar q_vu = m_syn.Q(sp.v, sp.u);
+                Scalar b_uv = 0.5 * (
+                    c.sqrt_pi(sp.u) * c.inv_sqrt_pi(sp.v) * q_uv +
+                    c.sqrt_pi(sp.v) * c.inv_sqrt_pi(sp.u) * q_vu
+                );
+                Scalar fixed_r = (part.is_empirical_fixed && idx < part.empirical_pair_rates.size())
+                                     ? part.empirical_pair_rates[idx]
+                                     : 1.0;
+                c.syn_edges.push_back({sp.u, sp.v, sp.class_id, q_uv, q_vu, b_uv, fixed_r});
+            }
+            return c;
+        }
+    };
+
+    struct GeneEigenWorkspace {
+        Matrix B;
+        Matrix U_pi;
+        Matrix V_pi;
+        Vector eigenvalues;
+        Eigen::SelfAdjointEigenSolver<Matrix> es;
+        Vector exp_lambda;
+        Matrix U_scaled;
+        std::vector<Matrix> P_br;
+        std::vector<std::array<Matrix, 3>> P_bridges;
+        LikelihoodEngine::BatchedInsideWorkspace ws_in;
+        LikelihoodEngine::BatchedInsideOutsideWorkspace ws_io;
+        std::vector<Matrix> A_branches;
+        std::vector<Matrix> A_bridges;
+        Matrix V_scaled;
+        Matrix D_br;
+        Matrix V_br;
+        Vector inv_L_vec;
+        Matrix H_total;
+        Matrix E_loewner;
+        Matrix A_tilde;
+        Matrix W;
+
+        void update_eigen(const GeneEvalCache& cache, const std::vector<Scalar>& class_rates, Scalar omega, bool is_empirical) {
+            int S = cache.S;
+            B.noalias() = omega * cache.B_ns;
+            for (const auto& e : cache.syn_edges) {
+                Scalar r = is_empirical
+                               ? e.fixed_rate
+                               : ((e.class_id >= 0 && static_cast<size_t>(e.class_id) < class_rates.size())
+                                      ? class_rates[e.class_id]
+                                      : 1.0);
+                Scalar b_val = r * e.b_uv;
+                B(e.u, e.v) += b_val;
+                B(e.v, e.u) += b_val;
+                B(e.u, e.u) -= r * e.q_uv;
+                B(e.v, e.v) -= r * e.q_vu;
+            }
+
+            if (es.eigenvalues().size() != S) {
+                es = Eigen::SelfAdjointEigenSolver<Matrix>(S);
+            }
+            es.compute(B, Eigen::ComputeEigenvectors);
+            eigenvalues = es.eigenvalues();
+            U_pi.resize(S, S);
+            V_pi.resize(S, S);
+            U_pi.noalias() = cache.inv_sqrt_pi.asDiagonal() * es.eigenvectors();
+            V_pi.noalias() = es.eigenvectors().transpose() * cache.sqrt_pi.asDiagonal();
+        }
+
+        void transition_into(Scalar t, int S, Matrix& P_out) {
+            exp_lambda = (eigenvalues * t).array().exp().matrix();
+            U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+            P_out.resize(S, S);
+            P_out.noalias() = U_scaled * V_pi;
+            P_out = P_out.cwiseMax(0.0);
+        }
+
+        void build_transitions(const GeneContext& g, const GeneEvalCache& cache, Scalar sc) {
+            size_t nn = g.tree.num_nodes();
+            int S = cache.S;
+            if (P_br.size() != nn) P_br.assign(nn, Matrix());
+            for (const auto& node : g.tree.nodes) {
+                if (node.id != g.tree.root_id && node.parent_id != INVALID_INDEX) {
+                    transition_into(g.branch_tau[node.id] * sc, S, P_br[node.id]);
+                }
+            }
+            if (!g.tree.bridges.empty()) {
+                P_bridges.resize(g.tree.bridges.size());
+                for (size_t k = 0; k < g.tree.bridges.size(); ++k) {
+                    for (int r = 0; r < 3; ++r) {
+                        if (g.tree.bridges[k].weights[r] > 0.0 || r == 0) {
+                            transition_into(g.tree.bridges[k].branch_lengths[r] * cache.bridge_conv * sc, S, P_bridges[k][r]);
+                        } else {
+                            P_bridges[k][r] = Matrix::Identity(S, S);
+                        }
+                    }
+                }
+            }
+        }
+
+        Scalar eval_log_l_only(const GeneContext& g, const GeneEvalCache& cache, Scalar sc) {
+            build_transitions(g, cache, sc);
+            const size_t num_patterns = g.aln.patterns.size();
+            const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = g.tree.bridges.empty() ? nullptr : &P_bridges;
+            const size_t tile_size = 64;
+            Scalar total_ll = 0.0;
+            for (size_t p_start = 0; p_start < num_patterns; p_start += tile_size) {
+                size_t p_end = std::min(num_patterns, p_start + tile_size);
+                LikelihoodEngine::compute_inside_batch_in_place(
+                    g.tree, g.aln, p_start, p_end, g.leaf_to_taxon,
+                    P_br, cache.pi, cache.S, ws_in, p_bridges_ptr
+                );
+                for (size_t p = p_start; p < p_end; ++p) {
+                    total_ll += g.aln.patterns[p].weight * ws_in.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                }
+            }
+            return total_ll;
+        }
+
+        Scalar eval_log_l_and_grad(
+            const GeneContext& g,
+            const GeneEvalCache& cache,
+            Scalar sc,
+            size_t K,
+            std::vector<Scalar>& dL_dc,
+            Scalar& dL_domega,
+            Scalar& dL_dsc
+        ) {
+            build_transitions(g, cache, sc);
+            const size_t nn = g.tree.num_nodes();
+            const size_t num_patterns = g.aln.patterns.size();
+            const int S = cache.S;
+            const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = g.tree.bridges.empty() ? nullptr : &P_bridges;
+
+            if (A_branches.size() != nn) A_branches.resize(nn);
+            for (const auto& node : g.tree.nodes) {
+                if (node.id != g.tree.root_id && node.parent_id != INVALID_INDEX) {
+                    A_branches[node.id].setZero(S, S);
+                }
+            }
+            size_t n_br_arms = g.tree.bridges.size() * 3;
+            if (A_bridges.size() != n_br_arms) A_bridges.resize(n_br_arms);
+            for (size_t kr = 0; kr < n_br_arms; ++kr) A_bridges[kr].setZero(S, S);
+
+            const Scalar SCALER_UP = 1e150;
+            const Scalar SCALER_DOWN = 1e-150;
+            const size_t tile_size = 64;
+            const size_t cur_tile = std::min(tile_size, std::max<size_t>(1, num_patterns));
+            if (V_scaled.rows() != S || static_cast<size_t>(V_scaled.cols()) < cur_tile) V_scaled.resize(S, cur_tile);
+            if (!g.tree.bridges.empty()) {
+                if (D_br.rows() != S || static_cast<size_t>(D_br.cols()) < cur_tile) D_br.resize(S, cur_tile);
+                if (V_br.rows() != S || static_cast<size_t>(V_br.cols()) < cur_tile) V_br.resize(S, cur_tile);
+            }
+            if (static_cast<size_t>(inv_L_vec.size()) < cur_tile) inv_L_vec.resize(cur_tile);
+
+            Scalar total_ll = 0.0;
+            for (size_t p_start = 0; p_start < num_patterns; p_start += tile_size) {
+                size_t p_end = std::min(num_patterns, p_start + tile_size);
+                Eigen::Index B_sz = static_cast<Eigen::Index>(p_end - p_start);
+                LikelihoodEngine::compute_inside_outside_batch_in_place(
+                    g.tree, g.aln, p_start, p_end, g.leaf_to_taxon,
+                    P_br, cache.pi, S, ws_io, p_bridges_ptr
+                );
+                for (Eigen::Index b = 0; b < B_sz; ++b) {
+                    size_t p = p_start + static_cast<size_t>(b);
+                    Scalar L_p = ws_io.likelihood(b);
+                    if (L_p > 0.0) {
+                        total_ll += g.aln.patterns[p].weight * ws_io.log_likelihood(b);
+                        inv_L_vec(b) = g.aln.patterns[p].weight / L_p;
+                    } else {
+                        inv_L_vec(b) = 0.0;
+                    }
+                }
+
+                auto V_sc_sub = V_scaled.leftCols(B_sz);
+                for (const auto& node : g.tree.nodes) {
+                    if (node.id != g.tree.root_id && node.parent_id != INVALID_INDEX) {
+                        int32_t bid = node.id;
+                        auto D_sub = ws_io.D[bid].leftCols(B_sz);
+                        auto V_sub = ws_io.V[bid].leftCols(B_sz);
+                        for (Eigen::Index b = 0; b < B_sz; ++b) {
+                            Scalar w_inv = inv_L_vec(b);
+                            if (w_inv > 0.0) {
+                                V_sc_sub.col(b).noalias() = w_inv * V_sub.col(b);
+                            } else {
+                                V_sc_sub.col(b).setZero();
+                            }
+                        }
+                        A_branches[bid].noalias() += V_sc_sub * D_sub.transpose();
+                    }
+                }
+
+                for (size_t k = 0; k < g.tree.bridges.size(); ++k) {
+                    const auto& wb = g.tree.bridges[k];
+                    int32_t uid = wb.hub_node_id;
+                    auto M_A = ws_io.P_D[wb.children[0]].leftCols(B_sz);
+                    auto M_B = ws_io.P_D[wb.children[1]].leftCols(B_sz);
+                    auto M_C = ws_io.P_D[wb.children[2]].leftCols(B_sz);
+                    auto U_uid = ws_io.U[uid].leftCols(B_sz);
+                    auto D_br_sub = D_br.leftCols(B_sz);
+                    auto V_br_sub = V_br.leftCols(B_sz);
+
+                    for (int r = 0; r < 3; ++r) {
+                        if (wb.weights[r] <= 0.0) continue;
+                        size_t kr = 3 * k + static_cast<size_t>(r);
+                        if (r == 0) {
+                            D_br_sub.array() = M_A.array() * M_B.array();
+                            V_br_sub.array() = wb.weights[0] * (U_uid.array() * M_C.array());
+                        } else if (r == 1) {
+                            D_br_sub.array() = M_A.array() * M_C.array();
+                            V_br_sub.array() = wb.weights[1] * (U_uid.array() * M_B.array());
+                        } else {
+                            D_br_sub.array() = M_B.array() * M_C.array();
+                            V_br_sub.array() = wb.weights[2] * (U_uid.array() * M_A.array());
+                        }
+                        for (Eigen::Index b = 0; b < B_sz; ++b) {
+                            Scalar w_inv = inv_L_vec(b);
+                            if (w_inv <= 0.0) {
+                                V_br_sub.col(b).setZero();
+                                continue;
+                            }
+                            int net_boost = ws_io.boost_counts(uid, b);
+                            while (net_boost > 0) {
+                                V_br_sub.col(b) *= SCALER_UP;
+                                net_boost--;
+                            }
+                            while (net_boost < 0) {
+                                V_br_sub.col(b) *= SCALER_DOWN;
+                                net_boost++;
+                            }
+                            V_br_sub.col(b) *= w_inv;
+                        }
+                        A_bridges[kr].noalias() += V_br_sub * D_br_sub.transpose();
+                    }
+                }
+            }
+
+            if (H_total.rows() != S || H_total.cols() != S) {
+                H_total.resize(S, S);
+                E_loewner.resize(S, S);
+                A_tilde.resize(S, S);
+                W.resize(S, S);
+            }
+            H_total.setZero();
+            dL_dsc = 0.0;
+
+            for (const auto& node : g.tree.nodes) {
+                if (node.id != g.tree.root_id && node.parent_id != INVALID_INDEX) {
+                    int32_t bid = node.id;
+                    Scalar tau_b = g.branch_tau[bid];
+                    Scalar tb = tau_b * sc;
+                    A_tilde.noalias() = U_pi.transpose() * A_branches[bid] * V_pi.transpose();
+                    Scalar d_tb = (A_tilde.diagonal().array() * eigenvalues.array() * (eigenvalues * tb).array().exp()).sum();
+                    dL_dsc += tau_b * d_tb;
+                    LikelihoodEngine::compute_symmetric_loewner(eigenvalues, tb, E_loewner);
+                    H_total.noalias() += A_tilde.cwiseProduct(E_loewner);
+                }
+            }
+
+            for (size_t k = 0; k < g.tree.bridges.size(); ++k) {
+                const auto& wb = g.tree.bridges[k];
+                for (int r = 0; r < 3; ++r) {
+                    if (wb.weights[r] <= 0.0) continue;
+                    size_t kr = 3 * k + static_cast<size_t>(r);
+                    Scalar tau_kr = wb.branch_lengths[r] * cache.bridge_conv;
+                    Scalar tb = tau_kr * sc;
+                    A_tilde.noalias() = U_pi.transpose() * A_bridges[kr] * V_pi.transpose();
+                    Scalar d_tb = (A_tilde.diagonal().array() * eigenvalues.array() * (eigenvalues * tb).array().exp()).sum();
+                    dL_dsc += tau_kr * d_tb;
+                    LikelihoodEngine::compute_symmetric_loewner(eigenvalues, tb, E_loewner);
+                    H_total.noalias() += A_tilde.cwiseProduct(E_loewner);
+                }
+            }
+
+            W.noalias() = V_pi.transpose() * H_total * U_pi.transpose();
+
+            dL_domega = 0.0;
+            for (const auto& e : cache.ns_edges) {
+                dL_domega += e.q_uv * (W(e.u, e.v) - W(e.u, e.u));
+            }
+            if (dL_dc.size() == K) {
+                std::fill(dL_dc.begin(), dL_dc.end(), 0.0);
+                for (const auto& e : cache.syn_edges) {
+                    if (e.class_id >= 0 && static_cast<size_t>(e.class_id) < K) {
+                        dL_dc[e.class_id] +=
+                            e.q_uv * (W(e.u, e.v) - W(e.u, e.u)) +
+                            e.q_vu * (W(e.v, e.u) - W(e.v, e.v));
+                    }
+                }
+            }
+
+            return total_ll;
+        }
+    };
+
     Scalar evaluate_gene_log_l(
         const GeneContext& g,
         const MG94Matrix& m,
@@ -861,13 +1233,14 @@ public:
         int S
     ) const {
         size_t nn = g.tree.num_nodes();
-        std::vector<Matrix> P_br(nn);
+        thread_local std::vector<Matrix> P_br;
+        thread_local std::vector<std::array<Matrix, 3>> P_bridges;
+        if (P_br.size() != nn) P_br.assign(nn, Matrix());
         for (const auto& node : g.tree.nodes) {
-            if (node.id != g.tree.root_id) {
-                P_br[node.id] = m.transition_matrix(g.branch_tau[node.id] * sc);
+            if (node.id != g.tree.root_id && node.parent_id != INVALID_INDEX) {
+                m.transition_matrix_into(g.branch_tau[node.id] * sc, P_br[node.id]);
             }
         }
-        std::vector<std::array<Matrix, 3>> P_bridges;
         const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = nullptr;
         if (!g.tree.bridges.empty()) {
             Scalar conv = (g.mg94_scale_factor > 0.0) ? (3.0 / g.mg94_scale_factor) : 3.0;
@@ -875,7 +1248,7 @@ public:
             for (size_t k = 0; k < g.tree.bridges.size(); ++k) {
                 for (int r = 0; r < 3; ++r) {
                     if (g.tree.bridges[k].weights[r] > 0.0 || r == 0) {
-                        P_bridges[k][r] = m.transition_matrix(g.tree.bridges[k].branch_lengths[r] * conv * sc);
+                        m.transition_matrix_into(g.tree.bridges[k].branch_lengths[r] * conv * sc, P_bridges[k][r]);
                     } else {
                         P_bridges[k][r] = Matrix::Identity(S, S);
                     }
@@ -895,24 +1268,165 @@ public:
         const std::vector<Scalar>* custom_gene_scalers = nullptr,
         const std::vector<Scalar>* custom_gene_omegas = nullptr
     ) const {
-        int S = code->num_sense_codons;
-        std::vector<Scalar> syn_mat = part.expand_to_matrix(S, class_rates);
+        const GeneticCode& gcode = *(code ? code : GeneticCode::universal());
         Scalar total_ll = 0.0;
-
+        GeneEigenWorkspace ws;
         for (size_t g_idx = 0; g_idx < genes.size(); ++g_idx) {
             const auto& g = genes[g_idx];
-            MG94Parameters p = g.mg94_params;
-            p.alpha = 1.0;
-            p.beta = custom_gene_omegas ? (*custom_gene_omegas)[g_idx] : g.omega;
-            p.syn_pair_rates = &syn_mat;
-
-            MG94Matrix m;
-            m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-
+            GeneEvalCache cache = GeneEvalCache::build(g, part, gcode);
+            Scalar omega_g = custom_gene_omegas ? (*custom_gene_omegas)[g_idx] : g.omega;
             Scalar g_scale = custom_gene_scalers ? (*custom_gene_scalers)[g_idx] : g.tree_scaler;
-            total_ll += evaluate_gene_log_l(g, m, g_scale, S);
+            ws.update_eigen(cache, class_rates, omega_g, part.is_empirical_fixed);
+            total_ll += ws.eval_log_l_only(g, cache, g_scale);
         }
         return total_ll;
+    }
+
+    static Scalar optimize_gene_1d_or_2d(
+        const GeneContext& g,
+        const GeneEvalCache& cache,
+        GeneEigenWorkspace& ws,
+        const std::vector<Scalar>& class_rates,
+        bool is_empirical,
+        bool fix_omega,
+        bool fix_scaler,
+        Scalar& io_scaler,
+        Scalar& io_omega,
+        int max_iters = 25
+    ) {
+        if (fix_omega && fix_scaler) {
+            ws.update_eigen(cache, class_rates, io_omega, is_empirical);
+            return ws.eval_log_l_only(g, cache, io_scaler);
+        }
+        if (fix_omega) {
+            ws.update_eigen(cache, class_rates, io_omega, is_empirical);
+            Scalar best_s = std::clamp(io_scaler, 1e-3, 1000.0);
+            Scalar best_ll = ws.eval_log_l_only(g, cache, best_s);
+            auto [opt_s, opt_nll] = Brent1D::minimize([&](Scalar sc) {
+                return -ws.eval_log_l_only(g, cache, sc);
+            }, 1e-3, best_s, 1000.0, 1e-4, std::max(max_iters, 20));
+            if (-opt_nll > best_ll && std::isfinite(-opt_nll)) {
+                io_scaler = std::clamp(opt_s, 1e-3, 1000.0);
+                return -opt_nll;
+            }
+            io_scaler = best_s;
+            return best_ll;
+        }
+        if (fix_scaler) {
+            // Optimize log(omega) in 1D with exact Fréchet gradient
+            Scalar cur_s = std::clamp(io_scaler, 1e-3, 1000.0);
+            Vector x(1), lb(1), ub(1);
+            x(0) = std::log(std::clamp(io_omega, 1e-5, 50.0));
+            lb(0) = std::log(1e-5);
+            ub(0) = std::log(50.0);
+
+            Scalar best_x0 = x(0);
+            ws.update_eigen(cache, class_rates, std::exp(best_x0), is_empirical);
+            std::vector<Scalar> dummy_dc;
+            Scalar dummy_dw = 0.0, dummy_ds = 0.0;
+            Scalar best_ll = ws.eval_log_l_and_grad(g, cache, cur_s, 0, dummy_dc, dummy_dw, dummy_ds);
+
+            struct Omega1DObj {
+                const GeneContext& g;
+                const GeneEvalCache& cache;
+                GeneEigenWorkspace& ws;
+                const std::vector<Scalar>& class_rates;
+                bool is_emp;
+                Scalar sc;
+                Scalar& best_x0;
+                Scalar& best_ll;
+                std::vector<Scalar> dummy_dc;
+                Scalar operator()(const Vector& v, Vector& grad) {
+                    Scalar w = std::exp(std::clamp(v(0), std::log(1e-5), std::log(50.0)));
+                    ws.update_eigen(cache, class_rates, w, is_emp);
+                    Scalar dw = 0.0, ds = 0.0;
+                    Scalar ll = ws.eval_log_l_and_grad(g, cache, sc, 0, dummy_dc, dw, ds);
+                    if (!std::isfinite(ll)) {
+                        grad.setZero();
+                        return 1e30;
+                    }
+                    if (ll > best_ll) {
+                        best_ll = ll;
+                        best_x0 = v(0);
+                    }
+                    grad(0) = -(w * dw);
+                    return -ll;
+                }
+            } obj{g, cache, ws, class_rates, is_empirical, cur_s, best_x0, best_ll, {}};
+
+            LBFGSpp::LBFGSBParam<Scalar> param;
+            param.m = 4;
+            param.epsilon = 1e-5;
+            param.max_iterations = std::max(10, max_iters);
+            LBFGSpp::LBFGSBSolver<Scalar> solver(param);
+            Scalar fx = -best_ll;
+            try {
+                solver.minimize(obj, x, fx, lb, ub);
+            } catch (...) {}
+            io_omega = std::clamp(std::exp(best_x0), 1e-5, 50.0);
+            return best_ll;
+        }
+
+        // Joint 2D (log omega, log scaler) optimization with exact Fréchet gradients
+        Vector x(2), lb(2), ub(2);
+        x(0) = std::log(std::clamp(io_omega, 1e-5, 50.0));
+        x(1) = std::log(std::clamp(io_scaler, 1e-3, 1000.0));
+        lb(0) = std::log(1e-5);
+        ub(0) = std::log(50.0);
+        lb(1) = std::log(1e-3);
+        ub(1) = std::log(1000.0);
+
+        Vector best_x = x;
+        ws.update_eigen(cache, class_rates, std::exp(x(0)), is_empirical);
+        std::vector<Scalar> dummy_dc;
+        Scalar init_dw = 0.0, init_ds = 0.0;
+        Scalar best_ll = ws.eval_log_l_and_grad(g, cache, std::exp(x(1)), 0, dummy_dc, init_dw, init_ds);
+
+        struct Obj2D {
+            const GeneContext& g;
+            const GeneEvalCache& cache;
+            GeneEigenWorkspace& ws;
+            const std::vector<Scalar>& class_rates;
+            bool is_emp;
+            Vector& best_x;
+            Scalar& best_ll;
+            std::vector<Scalar> dummy_dc;
+
+            Scalar operator()(const Vector& v, Vector& grad) {
+                Scalar lw = std::clamp(v(0), std::log(1e-5), std::log(50.0));
+                Scalar ls = std::clamp(v(1), std::log(1e-3), std::log(1000.0));
+                Scalar w = std::exp(lw);
+                Scalar s = std::exp(ls);
+                ws.update_eigen(cache, class_rates, w, is_emp);
+                Scalar dw = 0.0, ds = 0.0;
+                Scalar ll = ws.eval_log_l_and_grad(g, cache, s, 0, dummy_dc, dw, ds);
+                if (!std::isfinite(ll)) {
+                    grad.setZero();
+                    return 1e30;
+                }
+                if (ll > best_ll) {
+                    best_ll = ll;
+                    best_x = v;
+                }
+                grad(0) = -(w * dw);
+                grad(1) = -(s * ds);
+                return -ll;
+            }
+        } obj{g, cache, ws, class_rates, is_empirical, best_x, best_ll, {}};
+
+        LBFGSpp::LBFGSBParam<Scalar> param;
+        param.m = 5;
+        param.epsilon = 1e-5;
+        param.max_iterations = std::max(12, max_iters);
+        LBFGSpp::LBFGSBSolver<Scalar> solver(param);
+        Scalar fx = -best_ll;
+        try {
+            solver.minimize(obj, x, fx, lb, ub);
+        } catch (...) {}
+
+        io_omega = std::clamp(std::exp(best_x(0)), 1e-5, 50.0);
+        io_scaler = std::clamp(std::exp(best_x(1)), 1e-3, 1000.0);
+        return best_ll;
     }
 
     // Optimize class_rates (and per-gene tree_scaler + optional per-gene omega) for a given MSSPartition
@@ -923,7 +1437,9 @@ public:
         std::vector<Scalar>& gene_scalers,
         std::vector<Scalar>& gene_omegas,
         bool fix_omega,
-        int max_cycles = 8
+        int max_cycles = 8,
+        bool fix_scaler = false,
+        Scalar log_ridge_penalty = 0.0
     ) const {
         size_t K = part.num_classes();
         size_t G = genes.size();
@@ -949,138 +1465,319 @@ public:
 
         normalize_class_rates(class_rates, norm, part.neutral_class_id, class_flux);
 
-        if (part.is_empirical_fixed || K <= 1) {
-            // Only optimize gene_scalers and (if !fix_omega) gene_omegas
-            int S = code->num_sense_codons;
-            std::vector<Scalar> syn_mat = part.expand_to_matrix(S, class_rates);
-            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
-                const auto& g = genes[g_idx];
-                if (fix_omega) {
-                    MG94Parameters p = g.mg94_params;
-                    p.alpha = 1.0;
-                    p.beta = gene_omegas[g_idx];
-                    p.syn_pair_rates = &syn_mat;
-                    MG94Matrix m;
-                    m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                    auto [best_s, _] = Brent1D::minimize([&](Scalar sc) {
-                        return -evaluate_gene_log_l(g, m, sc, S);
-                    }, 1e-3, gene_scalers[g_idx], 1000.0, 1e-4, 40);
-                    gene_scalers[g_idx] = best_s;
-                } else {
-                    auto opt2 = NelderMead2D::minimize([&](Scalar w, Scalar sc) {
-                        if (w < 1e-5 || w > 50.0 || sc < 1e-3 || sc > 1000.0) return 1e20;
-                        MG94Parameters p = g.mg94_params;
-                        p.alpha = 1.0;
-                        p.beta = w;
-                        p.syn_pair_rates = &syn_mat;
-                        MG94Matrix m;
-                        m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                        return -evaluate_gene_log_l(g, m, sc, S);
-                    }, gene_omegas[g_idx], gene_scalers[g_idx], 1e-5, 1000.0, 1e-4, 40);
-                    gene_omegas[g_idx] = std::clamp(opt2.a, 1e-5, 50.0);
-                    gene_scalers[g_idx] = std::clamp(opt2.b, 1e-3, 1000.0);
-                }
-            }
-            return evaluate_composite_log_l(part, class_rates, &gene_scalers, &gene_omegas);
+        const GeneticCode& gcode = *(code ? code : GeneticCode::universal());
+        std::vector<GeneEvalCache> caches(G);
+        for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+            caches[g_idx] = GeneEvalCache::build(genes[g_idx], part, gcode);
         }
 
-        // Determine reference class index to hold fixed during coordinate/L-BFGS updates
+        auto eval_penalty = [&](const std::vector<Scalar>& cr) -> Scalar {
+            if (log_ridge_penalty <= 0.0) return 0.0;
+            Scalar pen = 0.0;
+            for (size_t k = 0; k < K; ++k) {
+                Scalar lr = std::log(std::max<Scalar>(cr[k], 1e-5));
+                pen += 0.5 * log_ridge_penalty * lr * lr;
+            }
+            return pen;
+        };
+
+        if (part.is_empirical_fixed || K <= 1) {
+            std::vector<Scalar> g_lls(G, 0.0);
+            int n_threads = LikelihoodEngine::optimal_omp_threads(G, 1, 8);
+            (void)n_threads;
+            #pragma omp parallel for schedule(dynamic) num_threads(n_threads) if(G > 1 && n_threads > 1)
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                GeneEigenWorkspace ws;
+                g_lls[g_idx] = optimize_gene_1d_or_2d(
+                    genes[g_idx], caches[g_idx], ws, class_rates,
+                    part.is_empirical_fixed, fix_omega, fix_scaler,
+                    gene_scalers[g_idx], gene_omegas[g_idx], 25
+                );
+            }
+            Scalar total_ll = 0.0;
+            for (Scalar v : g_lls) total_ll += v;
+            return total_ll;
+        }
+
+        // Determine reference class index held as unit gauge pivot during L-BFGS-B
         int ref_k = part.neutral_class_id;
         if (norm != MSSNormalization::NeutralRef || ref_k < 0 || static_cast<size_t>(ref_k) >= K) {
-            // Pick class with largest flux weight as pivot during optimization, then re-normalize
             ref_k = static_cast<int>(std::max_element(class_flux.begin(), class_flux.end()) - class_flux.begin());
         }
 
-        Scalar prev_ll = evaluate_composite_log_l(part, class_rates, &gene_scalers, &gene_omegas);
+        std::vector<Scalar> weights_w(K, 0.0);
+        for (size_t k = 0; k < K; ++k) {
+            weights_w[k] = (norm == MSSNormalization::Unweighted) ? (1.0 / static_cast<Scalar>(K)) : class_flux[k];
+        }
 
-        for (int cycle = 0; cycle < max_cycles; ++cycle) {
-            // Step A: Optimize each non-pivot class rate via 1D Brent
-            for (size_t k = 0; k < K; ++k) {
-                if (static_cast<int>(k) == ref_k) continue;
-                if (class_flux[k] <= 1e-12) continue;
+        std::vector<size_t> free_classes;
+        for (size_t k = 0; k < K; ++k) {
+            if (static_cast<int>(k) == ref_k) continue;
+            if (class_flux[k] <= 1e-12) continue;
+            free_classes.push_back(k);
+        }
 
-                Scalar init_r = class_rates[k];
-                auto obj_k = [&](Scalar r_val) -> Scalar {
-                    std::vector<Scalar> cand = class_rates;
-                    cand[k] = r_val;
-                    if (norm != MSSNormalization::NeutralRef) {
-                        normalize_class_rates(cand, norm, part.neutral_class_id, class_flux);
-                    }
-                    return -evaluate_composite_log_l(part, cand, &gene_scalers, &gene_omegas);
-                };
-                Scalar lo = std::max(1e-3, init_r * 0.15);
-                Scalar hi = std::min(100.0, std::max(10.0, init_r * 6.0));
-                auto [best_r, _] = Brent1D::minimize(obj_k, lo, init_r, hi, 1e-4, 40);
-                class_rates[k] = best_r;
-                if (norm != MSSNormalization::NeutralRef) {
-                    normalize_class_rates(class_rates, norm, part.neutral_class_id, class_flux);
-                }
-            }
+        const size_t n_free_c = free_classes.size();
+        const size_t per_gene_dims = (fix_scaler ? 0 : 1) + (fix_omega ? 0 : 1);
+        const size_t dim = n_free_c + G * per_gene_dims;
 
-            // Step B: Update per-gene tree scaler and (optionally) omega
-            int S = code->num_sense_codons;
-            std::vector<Scalar> syn_mat = part.expand_to_matrix(S, class_rates);
-            #pragma omp parallel for schedule(dynamic) if(G > 1)
+        if (dim == 0) {
+            Scalar total_ll = 0.0;
+            GeneEigenWorkspace ws;
             for (size_t g_idx = 0; g_idx < G; ++g_idx) {
-                const auto& g = genes[g_idx];
-                if (fix_omega) {
-                    MG94Parameters p = g.mg94_params;
-                    p.alpha = 1.0;
-                    p.beta = gene_omegas[g_idx];
-                    p.syn_pair_rates = &syn_mat;
-                    MG94Matrix m;
-                    m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                    auto [best_s, _] = Brent1D::minimize([&](Scalar sc) {
-                        return -evaluate_gene_log_l(g, m, sc, S);
-                    }, 1e-3, gene_scalers[g_idx], 1000.0, 1e-4, 40);
-                    gene_scalers[g_idx] = best_s;
-                } else {
-                    auto opt2 = NelderMead2D::minimize([&](Scalar w, Scalar sc) {
-                        if (w < 1e-5 || w > 50.0 || sc < 1e-3 || sc > 1000.0) return 1e20;
-                        MG94Parameters p = g.mg94_params;
-                        p.alpha = 1.0;
-                        p.beta = w;
-                        p.syn_pair_rates = &syn_mat;
-                        MG94Matrix m;
-                        m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                        return -evaluate_gene_log_l(g, m, sc, S);
-                    }, gene_omegas[g_idx], gene_scalers[g_idx], 1e-5, 1000.0, 1e-4, 40);
-                    gene_omegas[g_idx] = std::clamp(opt2.a, 1e-5, 50.0);
-                    gene_scalers[g_idx] = std::clamp(opt2.b, 1e-3, 1000.0);
+                ws.update_eigen(caches[g_idx], class_rates, gene_omegas[g_idx], false);
+                total_ll += ws.eval_log_l_only(genes[g_idx], caches[g_idx], gene_scalers[g_idx]);
+            }
+            return total_ll;
+        }
+
+        auto decode_x = [&](const Vector& x, std::vector<Scalar>& cr, std::vector<Scalar>& gs, std::vector<Scalar>& go) {
+            cr.assign(K, 1.0);
+            for (size_t i = 0; i < n_free_c; ++i) {
+                size_t k = free_classes[i];
+                cr[k] = std::exp(x(static_cast<Eigen::Index>(i)));
+            }
+            if (norm == MSSNormalization::NeutralRef) {
+                for (size_t k = 0; k < K; ++k) {
+                    if (static_cast<int>(k) == ref_k) cr[k] = 1.0;
+                    else cr[k] = std::clamp(cr[k], 1e-5, 100.0);
+                }
+            } else {
+                Scalar mean_r = 0.0;
+                for (size_t k = 0; k < K; ++k) mean_r += weights_w[k] * cr[k];
+                if (mean_r > 1e-12) {
+                    for (size_t k = 0; k < K; ++k) cr[k] /= mean_r;
                 }
             }
 
-            normalize_class_rates(class_rates, norm, part.neutral_class_id, class_flux);
-            Scalar cur_ll = evaluate_composite_log_l(part, class_rates, &gene_scalers, &gene_omegas);
-            Scalar gain = cur_ll - prev_ll;
-            if (cycle >= 2 && gain < 1e-4) {
-                prev_ll = cur_ll;
-                break;
+            gs = gene_scalers;
+            go = gene_omegas;
+            Eigen::Index off = static_cast<Eigen::Index>(n_free_c);
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                if (!fix_scaler) gs[g_idx] = std::clamp(std::exp(x(off++)), 1e-3, 1000.0);
+                if (!fix_omega) go[g_idx] = std::clamp(std::exp(x(off++)), 1e-5, 50.0);
             }
-            prev_ll = cur_ll;
+        };
+
+        Vector x(dim), lb(dim), ub(dim);
+        Scalar r_ref = std::max<Scalar>(class_rates[ref_k], 1e-6);
+        const Scalar log_c_lo = (norm == MSSNormalization::NeutralRef) ? std::log(1e-5) : std::log(1e-5);
+        const Scalar log_c_hi = (norm == MSSNormalization::NeutralRef) ? std::log(100.0) : std::log(1e4);
+        for (size_t i = 0; i < n_free_c; ++i) {
+            size_t k = free_classes[i];
+            Scalar ratio = (norm == MSSNormalization::NeutralRef)
+                               ? std::clamp<Scalar>(class_rates[k], 1e-5, 100.0)
+                               : std::clamp<Scalar>(class_rates[k] / r_ref, 1e-5, 1e4);
+            x(static_cast<Eigen::Index>(i)) = std::log(ratio);
+            lb(static_cast<Eigen::Index>(i)) = log_c_lo;
+            ub(static_cast<Eigen::Index>(i)) = log_c_hi;
+        }
+        {
+            Eigen::Index off = static_cast<Eigen::Index>(n_free_c);
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                if (!fix_scaler) {
+                    x(off) = std::log(std::clamp<Scalar>(gene_scalers[g_idx], 1e-3, 1000.0));
+                    lb(off) = std::log(1e-3);
+                    ub(off) = std::log(1000.0);
+                    off++;
+                }
+                if (!fix_omega) {
+                    x(off) = std::log(std::clamp<Scalar>(gene_omegas[g_idx], 1e-5, 50.0));
+                    lb(off) = std::log(1e-5);
+                    ub(off) = std::log(50.0);
+                    off++;
+                }
+            }
         }
 
-        // Single-gene 1D Brent scaler polish if G == 1 (F-061)
-        if (G == 1 && !fix_omega) {
-            int S = code->num_sense_codons;
-            std::vector<Scalar> syn_mat = part.expand_to_matrix(S, class_rates);
-            const auto& g = genes[0];
-            MG94Parameters p = g.mg94_params;
-            p.alpha = 1.0;
-            p.beta = gene_omegas[0];
-            p.syn_pair_rates = &syn_mat;
-            MG94Matrix m;
-            m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-            auto [best_s, best_nll] = Brent1D::minimize([&](Scalar sc) {
-                return -evaluate_gene_log_l(g, m, sc, S);
-            }, 1e-3, gene_scalers[0], 1000.0, 1e-4, 40);
-            if (-best_nll > prev_ll) {
-                gene_scalers[0] = best_s;
-                prev_ll = -best_nll;
+        // Initial penalized objective value before optimization
+        Scalar best_pen_ll = -1e30;
+        Scalar best_raw_ll = -1e30;
+        Vector best_x = x;
+        {
+            std::vector<Scalar> cr0, gs0, go0;
+            decode_x(x, cr0, gs0, go0);
+            Scalar ll0 = 0.0;
+            GeneEigenWorkspace ws;
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                ws.update_eigen(caches[g_idx], cr0, go0[g_idx], false);
+                ll0 += ws.eval_log_l_only(genes[g_idx], caches[g_idx], gs0[g_idx]);
+            }
+            best_raw_ll = ll0;
+            best_pen_ll = ll0 - eval_penalty(cr0);
+        }
+
+        int n_threads_g = LikelihoodEngine::optimal_omp_threads(G, 1, 8);
+        (void)n_threads_g;
+        std::vector<GeneEigenWorkspace> gene_ws(G);
+
+        struct JointMSSObj {
+            const std::vector<GeneContext>& genes;
+            const std::vector<GeneEvalCache>& caches;
+            std::vector<GeneEigenWorkspace>& gene_ws;
+            size_t K;
+            size_t G;
+            int ref_k;
+            MSSNormalization norm;
+            const std::vector<Scalar>& weights_w;
+            const std::vector<size_t>& free_classes;
+            bool fix_omega;
+            bool fix_scaler;
+            Scalar log_ridge_penalty;
+            const std::vector<Scalar>& orig_scalers;
+            const std::vector<Scalar>& orig_omegas;
+            int n_threads_g;
+            Vector& best_x;
+            Scalar& best_pen_ll;
+            Scalar& best_raw_ll;
+
+            Scalar operator()(const Vector& v, Vector& grad) {
+                std::vector<Scalar> cr(K, 1.0);
+                size_t n_fc = free_classes.size();
+                for (size_t i = 0; i < n_fc; ++i) {
+                    cr[free_classes[i]] = std::exp(v(static_cast<Eigen::Index>(i)));
+                }
+                if (norm == MSSNormalization::NeutralRef) {
+                    for (size_t k = 0; k < K; ++k) {
+                        if (static_cast<int>(k) == ref_k) cr[k] = 1.0;
+                        else cr[k] = std::clamp(cr[k], 1e-5, 100.0);
+                    }
+                } else {
+                    Scalar mean_r = 0.0;
+                    for (size_t k = 0; k < K; ++k) mean_r += weights_w[k] * cr[k];
+                    if (mean_r > 1e-12) {
+                        for (size_t k = 0; k < K; ++k) cr[k] /= mean_r;
+                    }
+                }
+
+                std::vector<Scalar> gs = orig_scalers;
+                std::vector<Scalar> go = orig_omegas;
+                {
+                    Eigen::Index off = static_cast<Eigen::Index>(n_fc);
+                    for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                        if (!fix_scaler) gs[g_idx] = std::clamp(std::exp(v(off++)), 1e-3, 1000.0);
+                        if (!fix_omega) go[g_idx] = std::clamp(std::exp(v(off++)), 1e-5, 50.0);
+                    }
+                }
+
+                std::vector<Scalar> g_ll(G, 0.0), g_dw(G, 0.0), g_ds(G, 0.0);
+                std::vector<std::vector<Scalar>> g_dc(G, std::vector<Scalar>(K, 0.0));
+
+                if (G > 1 && n_threads_g > 1) {
+                    #pragma omp parallel for schedule(dynamic) num_threads(n_threads_g)
+                    for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                        gene_ws[g_idx].update_eigen(caches[g_idx], cr, go[g_idx], false);
+                        g_ll[g_idx] = gene_ws[g_idx].eval_log_l_and_grad(
+                            genes[g_idx], caches[g_idx], gs[g_idx], K,
+                            g_dc[g_idx], g_dw[g_idx], g_ds[g_idx]
+                        );
+                    }
+                } else {
+                    for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                        gene_ws[g_idx].update_eigen(caches[g_idx], cr, go[g_idx], false);
+                        g_ll[g_idx] = gene_ws[g_idx].eval_log_l_and_grad(
+                            genes[g_idx], caches[g_idx], gs[g_idx], K,
+                            g_dc[g_idx], g_dw[g_idx], g_ds[g_idx]
+                        );
+                    }
+                }
+
+                Scalar raw_ll = 0.0;
+                std::vector<Scalar> dL_dc(K, 0.0);
+                for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                    raw_ll += g_ll[g_idx];
+                    for (size_t k = 0; k < K; ++k) dL_dc[k] += g_dc[g_idx][k];
+                }
+
+                Scalar pen = 0.0;
+                std::vector<Scalar> g_scaled(K, 0.0);
+                Scalar sum_g_scaled = 0.0;
+                for (size_t k = 0; k < K; ++k) {
+                    Scalar gs_k = cr[k] * dL_dc[k];
+                    if (log_ridge_penalty > 0.0) {
+                        Scalar c_safe = std::max<Scalar>(cr[k], 1e-5);
+                        Scalar lc = std::log(c_safe);
+                        pen += 0.5 * log_ridge_penalty * lc * lc;
+                        if (cr[k] > 1e-5) {
+                            gs_k -= log_ridge_penalty * lc;
+                        }
+                    }
+                    g_scaled[k] = gs_k;
+                    sum_g_scaled += gs_k;
+                }
+
+                Scalar pen_ll = raw_ll - pen;
+                if (!std::isfinite(pen_ll)) {
+                    grad.setZero();
+                    return 1e30;
+                }
+                if (pen_ll > best_pen_ll) {
+                    best_pen_ll = pen_ll;
+                    best_raw_ll = raw_ll;
+                    best_x = v;
+                }
+
+                for (size_t i = 0; i < n_fc; ++i) {
+                    size_t m = free_classes[i];
+                    if (norm == MSSNormalization::NeutralRef) {
+                        grad(static_cast<Eigen::Index>(i)) = -g_scaled[m];
+                    } else {
+                        grad(static_cast<Eigen::Index>(i)) = -(g_scaled[m] - weights_w[m] * cr[m] * sum_g_scaled);
+                    }
+                }
+                {
+                    Eigen::Index off = static_cast<Eigen::Index>(n_fc);
+                    for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                        if (!fix_scaler) grad(off++) = -(gs[g_idx] * g_ds[g_idx]);
+                        if (!fix_omega) grad(off++) = -(go[g_idx] * g_dw[g_idx]);
+                    }
+                }
+                return -pen_ll;
+            }
+        } obj{
+            genes, caches, gene_ws, K, G, ref_k, norm, weights_w, free_classes,
+            fix_omega, fix_scaler, log_ridge_penalty, gene_scalers, gene_omegas,
+            n_threads_g, best_x, best_pen_ll, best_raw_ll
+        };
+
+        LBFGSpp::LBFGSBParam<Scalar> param;
+        param.m = std::min<int>(8, std::max<int>(3, static_cast<int>(dim)));
+        param.epsilon = (max_cycles <= 1) ? 1e-4 : 1e-5;
+        param.epsilon_rel = (max_cycles <= 1) ? 1e-6 : 1e-7;
+        param.max_iterations = std::clamp(max_cycles * 8, 12, 80);
+
+        LBFGSpp::LBFGSBSolver<Scalar> solver(param);
+        Scalar fx = -best_pen_ll;
+        try {
+            solver.minimize(obj, x, fx, lb, ub);
+        } catch (...) {}
+
+        std::vector<Scalar> opt_cr, opt_gs, opt_go;
+        decode_x(best_x, opt_cr, opt_gs, opt_go);
+        normalize_class_rates(opt_cr, norm, part.neutral_class_id, class_flux);
+
+        Scalar norm_ll = 0.0;
+        for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+            gene_ws[0].update_eigen(caches[g_idx], opt_cr, opt_go[g_idx], false);
+            norm_ll += gene_ws[0].eval_log_l_only(genes[g_idx], caches[g_idx], opt_gs[g_idx]);
+        }
+
+        // Single-gene 1D scaler polish if needed when !fix_omega && !fix_scaler
+        if (G == 1 && !fix_omega && !fix_scaler && max_cycles >= 3) {
+            Scalar best_s = opt_gs[0];
+            auto [cand_s, cand_nll] = Brent1D::minimize([&](Scalar sc) {
+                return -gene_ws[0].eval_log_l_only(genes[0], caches[0], sc);
+            }, 1e-3, best_s, 1000.0, 1e-4, 25);
+            if (-cand_nll > norm_ll && std::isfinite(-cand_nll)) {
+                opt_gs[0] = cand_s;
+                norm_ll = -cand_nll;
             }
         }
 
-        return prev_ll;
+        class_rates = std::move(opt_cr);
+        gene_scalers = std::move(opt_gs);
+        gene_omegas = std::move(opt_go);
+        return norm_ll;
     }
 
     // Fast K-class Partition Selector via 1D Profile-Curvature Dynamic Programming + Local Swap Polish + Akaike Model Averaging
@@ -1107,45 +1804,78 @@ public:
         for (const auto& g : genes) baseline_ll += g.mg94_log_l;
         sel.null_mg94_ic = compute_ic(baseline_ll, 0);
 
-        // Step 1: Fit SynREVCodon (68 pair rates) with 1 cycle of coordinate-wise Brent + curvature estimation
+        // Step 1: Fit SynREVCodon (68 pair rates) with parallel 1D profile Brent + curvature estimation
         MSSPartition codon_part = MSSPartition::build("SynREVCodon", *code);
         size_t P = codon_part.num_pairs();
         std::vector<Scalar> pair_flux = compute_pair_flux_weights(codon_part);
 
+        const GeneticCode& gcode = *(code ? code : GeneticCode::universal());
+        const size_t G = genes.size();
+        std::vector<GeneEvalCache> codon_caches(G);
+        for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+            codon_caches[g_idx] = GeneEvalCache::build(genes[g_idx], codon_part, gcode);
+        }
+
         std::vector<Scalar> pair_mles(P, 1.0);
         std::vector<Scalar> pair_curv(P, 1.0);
-        std::vector<Scalar> g_scalers(genes.size(), 1.0);
-        std::vector<Scalar> g_omegas(genes.size());
-        for (size_t g = 0; g < genes.size(); ++g) g_omegas[g] = genes[g].mg94_omega;
+        std::vector<Scalar> g_scalers(G, 1.0);
+        std::vector<Scalar> g_omegas(G);
+        for (size_t g = 0; g < G; ++g) g_omegas[g] = genes[g].mg94_omega;
 
-        // Fast per-pair 1D profile scan around 1.0 to get both MLE alpha_p and quadratic curvature w_p = -d^2 lnL / d(alpha_p)^2
-        for (size_t p = 0; p < P; ++p) {
-            if (pair_flux[p] <= 1e-12) {
-                pair_mles[p] = 1.0;
-                pair_curv[p] = 1e-4;
-                continue;
-            }
-            auto obj_p = [&](Scalar r_val) -> Scalar {
-                std::vector<Scalar> cand = pair_mles;
-                cand[p] = r_val;
-                return -evaluate_composite_log_l(codon_part, cand, &g_scalers, &g_omegas);
+        // Fast per-pair parallel 1D profile scan around 1.0 to get MLE alpha_p and curvature w_p = -d^2 lnL / d(alpha_p)^2
+        int n_threads_p = LikelihoodEngine::optimal_omp_threads(P, 2, 8);
+        (void)n_threads_p;
+        #pragma omp parallel num_threads(n_threads_p) if(P > 1 && n_threads_p > 1)
+        {
+            std::vector<GeneEigenWorkspace> thr_ws(G);
+            std::vector<Scalar> cand(P, 1.0);
+
+            auto eval_cand = [&]() -> Scalar {
+                Scalar tot = 0.0;
+                for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                    thr_ws[g_idx].update_eigen(codon_caches[g_idx], cand, g_omegas[g_idx], false);
+                    tot += thr_ws[g_idx].eval_log_l_only(genes[g_idx], codon_caches[g_idx], g_scalers[g_idx]);
+                }
+                return tot;
             };
-            auto [best_r, best_nll] = Brent1D::minimize(obj_p, 0.05, 1.0, 5.0, 2e-3, 12);
-            pair_mles[p] = best_r;
 
-            // Estimate local quadratic curvature via 3-point finite difference
-            Scalar h = std::max(0.05, 0.15 * best_r);
-            Scalar r_lo = std::max(0.01, best_r - h);
-            Scalar r_hi = best_r + h;
-            Scalar ll_mid = -best_nll;
-            Scalar ll_lo = -obj_p(r_lo);
-            Scalar ll_hi = -obj_p(r_hi);
-            Scalar d2 = (ll_hi - 2.0 * ll_mid + ll_lo) / (h * h);
-            pair_curv[p] = std::max(1e-3, -d2);
+            #pragma omp for schedule(dynamic)
+            for (size_t p = 0; p < P; ++p) {
+                if (pair_flux[p] <= 1e-12) {
+                    pair_mles[p] = 1.0;
+                    pair_curv[p] = 1e-4;
+                    continue;
+                }
+                cand[p] = 1.0;
+                auto obj_p = [&](Scalar r_val) -> Scalar {
+                    cand[p] = r_val;
+                    return -eval_cand();
+                };
+                auto [best_r, best_nll] = Brent1D::minimize(obj_p, 0.05, 1.0, 5.0, 2e-3, 12);
+                pair_mles[p] = best_r;
+
+                Scalar h = std::max(0.05, 0.15 * best_r);
+                Scalar r_lo = std::max(0.01, best_r - h);
+                Scalar r_hi = best_r + h;
+                Scalar ll_mid = -best_nll;
+                Scalar ll_lo = -obj_p(r_lo);
+                Scalar ll_hi = -obj_p(r_hi);
+                Scalar d2 = (ll_hi - 2.0 * ll_mid + ll_lo) / (h * h);
+                pair_curv[p] = std::max(1e-3, -d2);
+                cand[p] = 1.0;
+            }
         }
 
         normalize_class_rates(pair_mles, MSSNormalization::Flux, -1, pair_flux);
-        sel.synrev_codon_log_l = evaluate_composite_log_l(codon_part, pair_mles, &g_scalers, &g_omegas);
+        {
+            std::vector<GeneEigenWorkspace> thr_ws(G);
+            Scalar synrev_ll = 0.0;
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                thr_ws[g_idx].update_eigen(codon_caches[g_idx], pair_mles, g_omegas[g_idx], false);
+                synrev_ll += thr_ws[g_idx].eval_log_l_only(genes[g_idx], codon_caches[g_idx], g_scalers[g_idx]);
+            }
+            sel.synrev_codon_log_l = synrev_ll;
+        }
         sel.synrev_codon_ic = compute_ic(sel.synrev_codon_log_l, P - 1);
 
         // Sort the P pairs by MLE rate: alpha_{(0)} <= alpha_{(1)} <= ... <= alpha_{(P-1)}
@@ -1163,8 +1893,33 @@ public:
             std::vector<Scalar> class_rates;
         };
         std::vector<ArchivedModel> archive;
+        std::unordered_map<std::string, ArchivedModel> eval_cache;
 
         auto evaluate_and_archive = [&](const std::vector<int>& assign, size_t K_cur, int cycles = 1) -> ArchivedModel {
+            // Canonicalize raw class labels (up to permutation) for exact deduplication
+            std::vector<int> relabel(K_cur, -1);
+            int next_id = 0;
+            std::string key;
+            key.reserve(P * 3 + 8);
+            key = std::to_string(cycles) + "|";
+            for (size_t p = 0; p < P; ++p) {
+                int c = assign[p];
+                if (relabel[c] < 0) relabel[c] = next_id++;
+                key += std::to_string(relabel[c]);
+                key.push_back(',');
+            }
+            auto it_hit = eval_cache.find(key);
+            if (it_hit != eval_cache.end()) {
+                return it_hit->second;
+            }
+            if (cycles == 1) {
+                std::string key2 = "2|" + key.substr(key.find('|') + 1);
+                auto it_hit2 = eval_cache.find(key2);
+                if (it_hit2 != eval_cache.end()) {
+                    return it_hit2->second;
+                }
+            }
+
             MSSPartition cand_part = codon_part;
             cand_part.class_names.resize(K_cur);
             for (size_t k = 0; k < K_cur; ++k) cand_part.class_names[k] = "CLASS_" + std::to_string(k);
@@ -1212,6 +1967,7 @@ public:
             am.ic = compute_ic(ll, K_cur - 1 + (settings.fix_omega ? 0 : genes.size()));
             am.class_rates = std::move(sorted_rates);
             archive.push_back(am);
+            eval_cache.emplace(key, am);
             sel.models_evaluated++;
             return am;
         };
@@ -1508,143 +2264,183 @@ public:
             }
         }
 
-        // Build per-class rate estimates, profile CIs, and LRTs (alpha_k == 1)
+        // Build cached gene evaluators once for profile likelihoods and summaries
+        const GeneticCode& gcode_run = *(code ? code : GeneticCode::universal());
+        const size_t G_run = genes.size();
+        std::vector<GeneEvalCache> run_caches(G_run);
+        for (size_t g_idx = 0; g_idx < G_run; ++g_idx) {
+            run_caches[g_idx] = GeneEvalCache::build(genes[g_idx], res.partition, gcode_run);
+        }
+
+        // Build per-class rate estimates, profile CIs, and LRTs (alpha_k == 1) in parallel across classes
         res.rates.resize(K);
-        std::vector<Scalar> raw_p_vals;
-        std::vector<size_t> tested_indices;
+        std::vector<Scalar> per_k_p_vals(K, 1.0);
+        std::vector<char> per_k_tested(K, 0);
 
-        for (size_t k = 0; k < K; ++k) {
-            MSSRateEstimate est;
-            est.class_name = res.partition.class_names[k];
-            est.rate = class_rates[k];
-            est.num_pairs = class_pair_counts[k];
-            est.equilibrium_flux_share = class_flux[k];
-            est.is_reference = (norm == MSSNormalization::NeutralRef && static_cast<int>(k) == res.partition.neutral_class_id);
+        int n_threads_k = LikelihoodEngine::optimal_omp_threads(K, 1, 8);
+        (void)n_threads_k;
+        #pragma omp parallel num_threads(n_threads_k) if(K > 1 && n_threads_k > 1)
+        {
+            std::vector<GeneEigenWorkspace> thr_ws(G_run);
+            std::vector<Scalar> cand(K);
+            std::vector<Scalar> local_scalers(G_run);
+            std::vector<Scalar> local_omegas(G_run);
 
-            if (est.is_reference || res.partition.is_empirical_fixed || K <= 1 || class_flux[k] <= 1e-12) {
-                est.ci_low = est.rate;
-                est.ci_high = est.rate;
-                est.std_error = 0.0;
-                est.lrt_vs_one = 0.0;
-                est.p_value_uncorrected = 1.0;
-                est.p_value_holm = 1.0;
-            } else {
-                // Evaluate profile log-likelihood at target_r (with per-gene scalers & omegas re-optimized, F-027)
-                auto eval_profile_at = [&](Scalar target_r) -> Scalar {
-                    std::vector<Scalar> cand = class_rates;
-                    if (norm == MSSNormalization::NeutralRef) {
-                        cand[k] = target_r;
-                    } else {
-                        // Scale remaining classes proportionally to maintain mean = 1
-                        cand[k] = target_r;
-                        Scalar w_k = (norm == MSSNormalization::Unweighted)
-                                         ? (1.0 / static_cast<Scalar>(K))
-                                         : class_flux[k];
-                        Scalar rem_target = std::max(1e-4, 1.0 - w_k * target_r);
-                        Scalar rem_cur = 0.0;
-                        for (size_t j = 0; j < K; ++j) {
-                            if (j == k) continue;
-                            Scalar w_j = (norm == MSSNormalization::Unweighted)
+            #pragma omp for schedule(dynamic)
+            for (size_t k = 0; k < K; ++k) {
+                MSSRateEstimate est;
+                est.class_name = res.partition.class_names[k];
+                est.rate = class_rates[k];
+                est.num_pairs = class_pair_counts[k];
+                est.equilibrium_flux_share = class_flux[k];
+                est.is_reference = (norm == MSSNormalization::NeutralRef && static_cast<int>(k) == res.partition.neutral_class_id);
+
+                if (est.is_reference || res.partition.is_empirical_fixed || K <= 1 || class_flux[k] <= 1e-12) {
+                    est.ci_low = est.rate;
+                    est.ci_high = est.rate;
+                    est.std_error = 0.0;
+                    est.lrt_vs_one = 0.0;
+                    est.p_value_uncorrected = 1.0;
+                    est.p_value_holm = 1.0;
+                } else {
+                    // Evaluate profile log-likelihood at target_r (with per-gene scalers & omegas re-optimized, F-027)
+                    auto eval_profile_at = [&](Scalar target_r) -> Scalar {
+                        cand = class_rates;
+                        if (norm == MSSNormalization::NeutralRef) {
+                            cand[k] = target_r;
+                        } else {
+                            cand[k] = target_r;
+                            Scalar w_k = (norm == MSSNormalization::Unweighted)
                                              ? (1.0 / static_cast<Scalar>(K))
-                                             : class_flux[j];
-                            rem_cur += w_j * cand[j];
-                        }
-                        if (rem_cur > 1e-9) {
-                            Scalar factor = rem_target / rem_cur;
+                                             : class_flux[k];
+                            Scalar rem_target = std::max(1e-4, 1.0 - w_k * target_r);
+                            Scalar rem_cur = 0.0;
                             for (size_t j = 0; j < K; ++j) {
-                                if (j != k) cand[j] *= factor;
+                                if (j == k) continue;
+                                Scalar w_j = (norm == MSSNormalization::Unweighted)
+                                                 ? (1.0 / static_cast<Scalar>(K))
+                                                 : class_flux[j];
+                                rem_cur += w_j * cand[j];
+                            }
+                            if (rem_cur > 1e-9) {
+                                Scalar factor = rem_target / rem_cur;
+                                for (size_t j = 0; j < K; ++j) {
+                                    if (j != k) cand[j] *= factor;
+                                }
                             }
                         }
-                    }
 
-                    std::vector<Scalar> local_scalers = gene_scalers;
-                    std::vector<Scalar> local_omegas = gene_omegas;
-                    int S_local = code->num_sense_codons;
-                    std::vector<Scalar> syn_mat_local = res.partition.expand_to_matrix(S_local, cand);
-                    size_t G_local = genes.size();
-                    for (size_t g_idx = 0; g_idx < G_local; ++g_idx) {
-                        const auto& g = genes[g_idx];
-                        if (in_settings.fix_omega) {
-                            MG94Parameters p = g.mg94_params;
-                            p.alpha = 1.0;
-                            p.beta = local_omegas[g_idx];
-                            p.syn_pair_rates = &syn_mat_local;
-                            MG94Matrix m;
-                            m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                            auto [best_s, _] = Brent1D::minimize([&](Scalar sc) {
-                                return -evaluate_gene_log_l(g, m, sc, S_local);
-                            }, 1e-3, local_scalers[g_idx], 1000.0, 1e-4, 25);
-                            local_scalers[g_idx] = best_s;
-                        } else {
-                            auto opt2 = NelderMead2D::minimize([&](Scalar w, Scalar sc) {
-                                if (w < 1e-5 || w > 50.0 || sc < 1e-3 || sc > 1000.0) return 1e20;
-                                MG94Parameters p = g.mg94_params;
-                                p.alpha = 1.0;
-                                p.beta = w;
-                                p.syn_pair_rates = &syn_mat_local;
-                                MG94Matrix m;
-                                m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-                                return -evaluate_gene_log_l(g, m, sc, S_local);
-                            }, local_omegas[g_idx], local_scalers[g_idx], 1e-5, 1000.0, 1e-4, 25);
-                            local_omegas[g_idx] = std::clamp(opt2.a, 1e-5, 50.0);
-                            local_scalers[g_idx] = std::clamp(opt2.b, 1e-3, 1000.0);
+                        local_scalers = gene_scalers;
+                        local_omegas = gene_omegas;
+                        Scalar tot_ll = 0.0;
+                        for (size_t g_idx = 0; g_idx < G_run; ++g_idx) {
+                            tot_ll += optimize_gene_1d_or_2d(
+                                genes[g_idx], run_caches[g_idx], thr_ws[g_idx], cand,
+                                false, in_settings.fix_omega, false,
+                                local_scalers[g_idx], local_omegas[g_idx], 20
+                            );
                         }
+                        return tot_ll;
+                    };
+
+                    // Illinois / Anderson-Bjorck bracketed secant root finder for target_ll
+                    auto solve_profile_root = [&](Scalar a, Scalar fa, Scalar b, Scalar fb, Scalar target_ll) -> Scalar {
+                        Scalar ya = fa - target_ll;
+                        Scalar yb = fb - target_ll;
+                        Scalar side_a = 0.0, side_b = 0.0;
+                        for (int it = 0; it < 12; ++it) {
+                            Scalar width = std::abs(b - a);
+                            if (width <= 1e-3 * std::max<Scalar>(1.0, std::max(a, b))) break;
+                            Scalar x_new;
+                            if (ya != yb) {
+                                x_new = (a * yb - b * ya) / (yb - ya);
+                                // Safeguard against tiny or out-of-bracket steps
+                                Scalar lo = std::min(a, b), hi = std::max(a, b);
+                                Scalar margin = 0.05 * (hi - lo);
+                                if (!(x_new > lo + margin && x_new < hi - margin)) {
+                                    x_new = 0.5 * (a + b);
+                                }
+                            } else {
+                                x_new = 0.5 * (a + b);
+                            }
+                            Scalar y_new = eval_profile_at(x_new) - target_ll;
+                            if (std::abs(y_new) < 1e-4) return x_new;
+                            if (y_new * ya > 0.0) {
+                                a = x_new;
+                                ya = y_new;
+                                if (side_b > 0.0) yb *= 0.5;
+                                side_b += 1.0;
+                                side_a = 0.0;
+                            } else {
+                                b = x_new;
+                                yb = y_new;
+                                if (side_a > 0.0) ya *= 0.5;
+                                side_a += 1.0;
+                                side_b = 0.0;
+                            }
+                        }
+                        return 0.5 * (a + b);
+                    };
+
+                    // Local quadratic curvature for SE and 95% profile CI
+                    Scalar h = std::max(0.03, 0.10 * est.rate);
+                    Scalar r_lo = std::max(1e-3, est.rate - h);
+                    Scalar r_hi = est.rate + h;
+                    Scalar ll_lo = eval_profile_at(r_lo);
+                    Scalar ll_hi = eval_profile_at(r_hi);
+                    Scalar d2 = (ll_hi - 2.0 * res.mss_log_l + ll_lo) / (h * h);
+                    Scalar info = std::max(1e-2, -d2);
+                    est.std_error = 1.0 / std::sqrt(info);
+
+                    if (in_settings.compute_ci) {
+                        Scalar target_ll = res.mss_log_l - 1.920729;
+                        Scalar lo_bracket = std::max(1e-4, est.rate - 2.5 * est.std_error);
+                        Scalar f_lo = eval_profile_at(lo_bracket);
+                        if (f_lo > target_ll) {
+                            lo_bracket = std::max(1e-4, est.rate * 0.1);
+                            f_lo = eval_profile_at(lo_bracket);
+                        }
+                        if (f_lo < target_ll && res.mss_log_l >= target_ll) {
+                            est.ci_low = solve_profile_root(lo_bracket, f_lo, est.rate, res.mss_log_l, target_ll);
+                        } else {
+                            est.ci_low = lo_bracket;
+                        }
+
+                        Scalar hi_bracket = est.rate + 2.5 * est.std_error;
+                        Scalar f_hi = eval_profile_at(hi_bracket);
+                        if (f_hi > target_ll) {
+                            hi_bracket = std::max(est.rate + 1.0, est.rate * 3.0);
+                            f_hi = eval_profile_at(hi_bracket);
+                        }
+                        if (f_hi < target_ll && res.mss_log_l >= target_ll) {
+                            est.ci_high = solve_profile_root(est.rate, res.mss_log_l, hi_bracket, f_hi, target_ll);
+                        } else {
+                            est.ci_high = hi_bracket;
+                        }
+                    } else {
+                        est.ci_low = std::max(0.0, est.rate - 1.96 * est.std_error);
+                        est.ci_high = est.rate + 1.96 * est.std_error;
                     }
 
-                    return evaluate_composite_log_l(res.partition, cand, &local_scalers, &local_omegas);
-                };
-
-                // Local quadratic curvature for SE and 95% profile CI
-                Scalar h = std::max(0.03, 0.10 * est.rate);
-                Scalar r_lo = std::max(1e-3, est.rate - h);
-                Scalar r_hi = est.rate + h;
-                Scalar ll_lo = eval_profile_at(r_lo);
-                Scalar ll_hi = eval_profile_at(r_hi);
-                Scalar d2 = (ll_hi - 2.0 * res.mss_log_l + ll_lo) / (h * h);
-                Scalar info = std::max(1e-2, -d2);
-                est.std_error = 1.0 / std::sqrt(info);
-
-                if (in_settings.compute_ci) {
-                    // 95% profile likelihood CI (delta lnL = 1.9207) via secant/bisection bracketed by Wald estimate
-                    Scalar target_ll = res.mss_log_l - 1.920729;
-                    Scalar lo_bracket = std::max(1e-4, est.rate - 2.5 * est.std_error);
-                    if (eval_profile_at(lo_bracket) > target_ll) {
-                        lo_bracket = std::max(1e-4, est.rate * 0.1);
+                    if (in_settings.compute_lrt) {
+                        Scalar ll_one = eval_profile_at(1.0);
+                        est.lrt_vs_one = std::max(0.0, 2.0 * (res.mss_log_l - ll_one));
+                        est.p_value_uncorrected = stats::chi2_p_value(est.lrt_vs_one, 1.0);
+                        per_k_p_vals[k] = est.p_value_uncorrected;
+                        per_k_tested[k] = 1;
                     }
-                    Scalar a = lo_bracket, b = est.rate;
-                    for (int it = 0; it < 10; ++it) {
-                        Scalar mid = 0.5 * (a + b);
-                        if (eval_profile_at(mid) < target_ll) a = mid;
-                        else b = mid;
-                    }
-                    est.ci_low = 0.5 * (a + b);
-
-                    Scalar hi_bracket = est.rate + 2.5 * est.std_error;
-                    if (eval_profile_at(hi_bracket) > target_ll) {
-                        hi_bracket = std::max(est.rate + 1.0, est.rate * 3.0);
-                    }
-                    a = est.rate;
-                    b = hi_bracket;
-                    for (int it = 0; it < 10; ++it) {
-                        Scalar mid = 0.5 * (a + b);
-                        if (eval_profile_at(mid) > target_ll) a = mid;
-                        else b = mid;
-                    }
-                    est.ci_high = 0.5 * (a + b);
-                } else {
-                    est.ci_low = std::max(0.0, est.rate - 1.96 * est.std_error);
-                    est.ci_high = est.rate + 1.96 * est.std_error;
                 }
-
-                if (in_settings.compute_lrt) {
-                    Scalar ll_one = eval_profile_at(1.0);
-                    est.lrt_vs_one = std::max(0.0, 2.0 * (res.mss_log_l - ll_one));
-                    est.p_value_uncorrected = stats::chi2_p_value(est.lrt_vs_one, 1.0);
-                    raw_p_vals.push_back(est.p_value_uncorrected);
-                    tested_indices.push_back(k);
-                }
+                res.rates[k] = std::move(est);
             }
-            res.rates[k] = std::move(est);
+        }
+
+        std::vector<Scalar> raw_p_vals;
+        std::vector<size_t> tested_indices;
+        for (size_t k = 0; k < K; ++k) {
+            if (per_k_tested[k]) {
+                raw_p_vals.push_back(per_k_p_vals[k]);
+                tested_indices.push_back(k);
+            }
         }
 
         if (!raw_p_vals.empty()) {
@@ -1654,12 +2450,12 @@ public:
             }
         }
 
-        // Populate per-gene summaries (including synonymous and nonsynonymous component tree lengths)
-        int S = code->num_sense_codons;
-        std::vector<Scalar> syn_mat = res.partition.expand_to_matrix(S, class_rates);
-        res.genes.resize(genes.size());
-        for (size_t g_idx = 0; g_idx < genes.size(); ++g_idx) {
+        // Populate per-gene summaries using cached structures (including synonymous and nonsynonymous component tree lengths)
+        res.genes.resize(G_run);
+        GeneEigenWorkspace sum_ws;
+        for (size_t g_idx = 0; g_idx < G_run; ++g_idx) {
             const auto& g = genes[g_idx];
+            const auto& c = run_caches[g_idx];
             MSSGeneFitSummary gs;
             gs.filepath = g.filepath;
             gs.num_taxa = g.aln.num_taxa;
@@ -1669,22 +2465,18 @@ public:
             gs.mss_omega = gene_omegas[g_idx];
             gs.tree_scaler = gene_scalers[g_idx];
 
-            MG94Parameters p = g.mg94_params;
-            p.alpha = 1.0;
-            p.beta = gene_omegas[g_idx];
-            p.syn_pair_rates = &syn_mat;
-            MG94Matrix m;
-            m.update(p, g.aln.pos_nuc_frequencies, g.aln.codon_frequencies_f3x4, *code);
-
-            // Compute synonymous vs nonsynonymous flux fractions at equilibrium
+            // Compute synonymous vs nonsynonymous flux fractions at equilibrium in O(|E_1|)
             Scalar syn_flux = 0.0, nonsyn_flux = 0.0;
-            for (int u = 0; u < S; ++u) {
-                for (int v = 0; v < S; ++v) {
-                    if (u == v) continue;
-                    Scalar f = m.pi(u) * m.Q(u, v);
-                    if (code->diff_matrix[u][v].synonymous) syn_flux += f;
-                    else nonsyn_flux += f;
-                }
+            for (const auto& e : c.syn_edges) {
+                Scalar r = res.partition.is_empirical_fixed
+                               ? e.fixed_rate
+                               : ((e.class_id >= 0 && static_cast<size_t>(e.class_id) < class_rates.size())
+                                      ? class_rates[e.class_id]
+                                      : 1.0);
+                syn_flux += c.pi(e.u) * (r * e.q_uv) + c.pi(e.v) * (r * e.q_vu);
+            }
+            for (const auto& e : c.ns_edges) {
+                nonsyn_flux += c.pi(e.u) * (gs.mss_omega * e.q_uv);
             }
             Scalar tot_flux = syn_flux + nonsyn_flux;
             Scalar syn_frac = (tot_flux > 0.0) ? (syn_flux / tot_flux) : 0.0;
@@ -1695,13 +2487,14 @@ public:
                 if (node.id != g.tree.root_id) {
                     base_T += node.branch_length;
                     Scalar tau_scaled = g.branch_tau[node.id] * gs.tree_scaler;
-                    mss_T += tau_scaled * (m.scale_factor / 3.0);
+                    mss_T += tau_scaled * (tot_flux / 3.0);
                 }
             }
             gs.baseline_tree_length = base_T;
             gs.synonymous_tree_length = mss_T * syn_frac;
             gs.nonsynonymous_tree_length = mss_T * ns_frac;
-            gs.mss_log_l = evaluate_gene_log_l(g, m, gs.tree_scaler, S);
+            sum_ws.update_eigen(c, class_rates, gs.mss_omega, res.partition.is_empirical_fixed);
+            gs.mss_log_l = sum_ws.eval_log_l_only(g, c, gs.tree_scaler);
             res.genes[g_idx] = std::move(gs);
         }
 

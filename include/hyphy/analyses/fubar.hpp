@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <algorithm>
+#include <unordered_map>
 #include <memory>
 #include <random>
 #include <chrono>
@@ -351,68 +352,191 @@ public:
 
         auto leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
-        // 2. Phase 2: Compute conditional site likelihoods on the grid
-        auto start_grid = std::chrono::high_resolution_clock::now();
-        if (progress_cb) progress_cb("Phase 2: Computing Site Likelihoods on Rate Grid", 0.20);
+        // Build spectral equivalence groups across the 2D (alpha, beta) grid so points
+        // sharing omega = beta / alpha (plus (0,0), (0,beta>0), (alpha>0,0)) reuse one eigendecomposition.
+        struct GridOmegaGroup {
+            int kind = 3; // 0=(0,0), 1=(0,b>0), 2=(a>0,0), 3=(a>0,b>0)
+            Scalar omega_ref = 1.0;
+            std::vector<size_t> members;
+        };
+        std::vector<GridOmegaGroup> grid_groups;
+        std::unordered_map<int64_t, std::vector<size_t>> ratio_buckets;
+        size_t idx_zero_zero = static_cast<size_t>(-1);
+        size_t idx_zero_alpha = static_cast<size_t>(-1);
+        size_t idx_zero_beta = static_cast<size_t>(-1);
 
-        // Matrix of site log-likelihoods: [G x num_sites]
-        std::vector<std::vector<Scalar>> site_log_l(G, std::vector<Scalar>(num_sites, -1e20));
-        std::vector<Scalar> total_log_l_grid(G, 0.0);
-
-        std::unique_ptr<ProgressBar> pbar_grid;
-        if (verbose && ProgressBar::is_terminal()) {
-            pbar_grid = std::make_unique<ProgressBar>(
-                G, "[FUBAR] Rate Grid", "pts", false, ProgressBar::Style::SmoothBlocks
-            );
-        }
-
-        #pragma omp parallel for schedule(dynamic)
         for (size_t g = 0; g < G; ++g) {
             Scalar a = grid[g].first;
             Scalar b = grid[g].second;
-
-            MG94Parameters params = base_params;
-            params.alpha = a;
-            params.beta = b;
-
-            MG94Matrix mg;
-            mg.update(params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-
-            std::vector<Matrix> P_branches(num_nodes);
-            for (const auto& node : tree.nodes) {
-                if (node.id != tree.root_id) {
-                    P_branches[node.id] = mg.transition_matrix(node.branch_length);
+            if (a <= 0.0 && b <= 0.0) {
+                if (idx_zero_zero == static_cast<size_t>(-1)) {
+                    idx_zero_zero = grid_groups.size();
+                    grid_groups.push_back({0, 0.0, {g}});
+                } else {
+                    grid_groups[idx_zero_zero].members.push_back(g);
+                }
+            } else if (a <= 0.0) {
+                if (idx_zero_alpha == static_cast<size_t>(-1)) {
+                    idx_zero_alpha = grid_groups.size();
+                    grid_groups.push_back({1, 1.0, {g}});
+                } else {
+                    grid_groups[idx_zero_alpha].members.push_back(g);
+                }
+            } else if (b <= 0.0) {
+                if (idx_zero_beta == static_cast<size_t>(-1)) {
+                    idx_zero_beta = grid_groups.size();
+                    grid_groups.push_back({2, 0.0, {g}});
+                } else {
+                    grid_groups[idx_zero_beta].members.push_back(g);
+                }
+            } else {
+                Scalar omega = b / a;
+                int64_t bucket = static_cast<int64_t>(std::llround(omega * 1e12));
+                size_t matched = static_cast<size_t>(-1);
+                auto it = ratio_buckets.find(bucket);
+                if (it != ratio_buckets.end()) {
+                    for (size_t gid : it->second) {
+                        Scalar ref_w = grid_groups[gid].omega_ref;
+                        if (std::abs(omega - ref_w) <= 1e-11 * std::max<Scalar>(1.0, ref_w)) {
+                            matched = gid;
+                            break;
+                        }
+                    }
+                }
+                if (matched == static_cast<size_t>(-1)) {
+                    matched = grid_groups.size();
+                    grid_groups.push_back({3, omega, {g}});
+                    ratio_buckets[bucket].push_back(matched);
+                } else {
+                    grid_groups[matched].members.push_back(g);
                 }
             }
-
-            std::vector<Vector> thread_node_L(num_nodes, Vector::Zero(S_codons));
-            std::vector<double> thread_node_scale(num_nodes, 0.0);
-
-            std::vector<Scalar> pattern_lnl(num_patterns, -1e20);
-            Scalar total_ll = 0.0;
-
-            for (size_t p = 0; p < num_patterns; ++p) {
-                Scalar lnl = compute_pattern_log_likelihood(
-                    tree, aln, gcode, aln.patterns[p], leaf_to_taxon, mg, P_branches, thread_node_L, thread_node_scale, S_codons
-                );
-                pattern_lnl[p] = lnl;
-                total_ll += aln.patterns[p].weight * lnl;
-            }
-
-            total_log_l_grid[g] = total_ll;
-
-            // Map pattern log-likelihoods to individual sites
-            for (size_t s = 0; s < num_sites; ++s) {
-                size_t p_idx = aln.site_to_pattern[s];
-                site_log_l[g][s] = pattern_lnl[p_idx];
-            }
-
-            #pragma omp critical
-            {
-                if (pbar_grid) pbar_grid->tick();
-            }
         }
-        if (pbar_grid) pbar_grid->finish();
+        const size_t num_groups = grid_groups.size();
+
+        auto evaluate_grid_log_l = [&](
+            const Tree& cur_tree,
+            Matrix& pat_log_l_grid,
+            std::vector<Scalar>* out_total_ll,
+            ProgressBar* pbar
+        ) {
+            pat_log_l_grid.resize(static_cast<Eigen::Index>(G), static_cast<Eigen::Index>(num_patterns));
+            if (out_total_ll) out_total_ll->assign(G, 0.0);
+
+            const bool has_bridges = !cur_tree.bridges.empty();
+            const size_t tile_size = 64;
+            int n_threads_grid = LikelihoodEngine::optimal_omp_threads(num_groups, 2, 8);
+            (void)n_threads_grid;
+
+            #pragma omp parallel num_threads(n_threads_grid) if(num_groups > 1 && n_threads_grid > 1)
+            {
+                MG94Matrix mg;
+                std::vector<Matrix> P_branches(num_nodes);
+                std::vector<std::array<Matrix, 3>> P_bridges(cur_tree.bridges.size());
+                LikelihoodEngine::BatchedInsideWorkspace ws_in;
+
+                #pragma omp for schedule(dynamic)
+                for (size_t gi = 0; gi < num_groups; ++gi) {
+                    const auto& grp = grid_groups[gi];
+                    const Vector* pi_ptr = &aln.codon_frequencies_f3x4;
+                    const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = has_bridges ? &P_bridges : nullptr;
+
+                    if (grp.kind == 0) {
+                        for (const auto& node : cur_tree.nodes) {
+                            if (node.id != cur_tree.root_id && node.parent_id != INVALID_INDEX) {
+                                P_branches[node.id] = Matrix::Identity(S_codons, S_codons);
+                            }
+                        }
+                        if (has_bridges) {
+                            for (size_t k = 0; k < cur_tree.bridges.size(); ++k) {
+                                for (int r = 0; r < 3; ++r) {
+                                    P_bridges[k][r] = Matrix::Identity(S_codons, S_codons);
+                                }
+                            }
+                        }
+                    } else {
+                        MG94Parameters params = base_params;
+                        if (grp.kind == 1) {
+                            params.alpha = 0.0;
+                            params.beta = 1.0;
+                        } else if (grp.kind == 2) {
+                            params.alpha = 1.0;
+                            params.beta = 0.0;
+                        } else {
+                            params.alpha = 1.0;
+                            params.beta = grp.omega_ref;
+                        }
+                        mg.update(params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                        pi_ptr = &mg.pi;
+                    }
+
+                    for (size_t g : grp.members) {
+                        if (grp.kind != 0) {
+                            Scalar branch_mult = (grp.kind == 1) ? grid[g].second : grid[g].first;
+                            for (const auto& node : cur_tree.nodes) {
+                                if (node.id != cur_tree.root_id && node.parent_id != INVALID_INDEX) {
+                                    mg.transition_matrix_into(node.branch_length * branch_mult, P_branches[node.id]);
+                                }
+                            }
+                            if (has_bridges) {
+                                for (size_t k = 0; k < cur_tree.bridges.size(); ++k) {
+                                    const auto& wb = cur_tree.bridges[k];
+                                    for (int r = 0; r < 3; ++r) {
+                                        if (wb.weights[r] > 0.0 || r == 0) {
+                                            mg.transition_matrix_into(wb.branch_lengths[r] * branch_mult, P_bridges[k][r]);
+                                        } else {
+                                            P_bridges[k][r] = Matrix::Identity(S_codons, S_codons);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Scalar total_ll = 0.0;
+                        const Eigen::Index g_row = static_cast<Eigen::Index>(g);
+                        for (size_t p_start = 0; p_start < num_patterns; p_start += tile_size) {
+                            size_t p_end = std::min(num_patterns, p_start + tile_size);
+                            LikelihoodEngine::compute_inside_batch_in_place(
+                                cur_tree, aln, p_start, p_end, leaf_to_taxon,
+                                P_branches, *pi_ptr, S_codons, ws_in, p_bridges_ptr
+                            );
+                            for (size_t p = p_start; p < p_end; ++p) {
+                                Scalar lnl = ws_in.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                                pat_log_l_grid(g_row, static_cast<Eigen::Index>(p)) = lnl;
+                                total_ll += aln.patterns[p].weight * lnl;
+                            }
+                        }
+                        if (out_total_ll) {
+                            (*out_total_ll)[g] = total_ll;
+                        }
+                    }
+
+                    if (pbar) {
+                        #pragma omp critical
+                        {
+                            pbar->tick();
+                        }
+                    }
+                }
+            }
+        };
+
+        // 2. Phase 2: Compute conditional pattern likelihoods on the grid
+        auto start_grid = std::chrono::high_resolution_clock::now();
+        if (progress_cb) progress_cb("Phase 2: Computing Site Likelihoods on Rate Grid", 0.20);
+
+        Matrix pat_log_l_grid;
+        std::vector<Scalar> total_log_l_grid;
+        {
+            std::unique_ptr<ProgressBar> pbar_grid;
+            if (verbose && ProgressBar::is_terminal()) {
+                pbar_grid = std::make_unique<ProgressBar>(
+                    num_groups, "[FUBAR] Rate Grid", "grps", false, ProgressBar::Style::SmoothBlocks
+                );
+            }
+            evaluate_grid_log_l(tree, pat_log_l_grid, &total_log_l_grid, pbar_grid.get());
+            if (pbar_grid) pbar_grid->finish();
+        }
 
         // Check best scaling on the grid
         size_t best_grid_idx = 0;
@@ -433,7 +557,7 @@ public:
 
         if (needs_rescaling) {
             if (progress_cb) progress_cb("Phase 2b: Re-evaluating Grid with Optimal Tree Scaling", 0.40);
-            
+
             MG94Matrix base_mg;
             base_mg.update(base_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
 
@@ -458,84 +582,32 @@ public:
             std::unique_ptr<ProgressBar> pbar_rescale;
             if (verbose && ProgressBar::is_terminal()) {
                 pbar_rescale = std::make_unique<ProgressBar>(
-                    G, "[FUBAR] Rescaling Grid", "pts", false, ProgressBar::Style::SmoothBlocks
+                    num_groups, "[FUBAR] Rescaling Grid", "grps", false, ProgressBar::Style::SmoothBlocks
                 );
             }
-
-            #pragma omp parallel for schedule(dynamic)
-            for (size_t g = 0; g < G; ++g) {
-                Scalar a = grid[g].first;
-                Scalar b = grid[g].second;
-
-                MG94Parameters params = base_params;
-                params.alpha = a;
-                params.beta = b;
-
-                MG94Matrix mg;
-                mg.update(params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-
-                std::vector<Matrix> P_branches(num_nodes);
-                for (const auto& node : tree.nodes) {
-                    if (node.id != tree.root_id) {
-                        P_branches[node.id] = mg.transition_matrix(node.branch_length);
-                    }
-                }
-
-                std::vector<Vector> thread_node_L(num_nodes, Vector::Zero(S_codons));
-                std::vector<double> thread_node_scale(num_nodes, 0.0);
-
-                std::vector<Scalar> pattern_lnl(num_patterns, -1e20);
-
-                for (size_t p = 0; p < num_patterns; ++p) {
-                    Scalar lnl = compute_pattern_log_likelihood(
-                        tree, aln, gcode, aln.patterns[p], leaf_to_taxon, mg, P_branches, thread_node_L, thread_node_scale, S_codons
-                    );
-                    pattern_lnl[p] = lnl;
-                }
-
-                for (size_t s = 0; s < num_sites; ++s) {
-                    size_t p_idx = aln.site_to_pattern[s];
-                    site_log_l[g][s] = pattern_lnl[p_idx];
-                }
-
-                #pragma omp critical
-                {
-                    if (pbar_rescale) pbar_rescale->tick();
-                }
-            }
+            evaluate_grid_log_l(tree, pat_log_l_grid, nullptr, pbar_rescale.get());
             if (pbar_rescale) pbar_rescale->finish();
         }
 
         auto end_grid = std::chrono::high_resolution_clock::now();
         res.time_grid_sec = std::chrono::duration<double>(end_grid - start_grid).count();
 
-        // Convert site log-likelihoods into normalized conditionals C (G x num_sites)
-        // matching HyPhy 2.5 ConvertToConditionals
-        Matrix C(G, num_sites);
-        std::vector<Scalar> site_scalers(num_sites, 0.0);
-
-        for (size_t s = 0; s < num_sites; ++s) {
-            Scalar max_ll = site_log_l[0][s];
-            for (size_t g = 1; g < G; ++g) {
-                if (site_log_l[g][s] > max_ll) {
-                    max_ll = site_log_l[g][s];
-                }
-            }
-
+        // Convert pattern log-likelihoods into normalized conditionals C_pat (G x num_patterns)
+        // matching HyPhy 2.5 ConvertToConditionals, deduplicated by unique site pattern
+        Matrix C_pat(G, num_patterns);
+        Vector pat_weights(num_patterns);
+        for (size_t p = 0; p < num_patterns; ++p) {
+            pat_weights(static_cast<Eigen::Index>(p)) = static_cast<Scalar>(aln.patterns[p].weight);
+            Scalar max_ll = pat_log_l_grid.col(static_cast<Eigen::Index>(p)).maxCoeff();
             Scalar norm_sum = 0.0;
             for (size_t g = 0; g < G; ++g) {
-                Scalar diff = site_log_l[g][s] - max_ll;
+                Scalar diff = pat_log_l_grid(static_cast<Eigen::Index>(g), static_cast<Eigen::Index>(p)) - max_ll;
                 Scalar w = (diff > -700.0) ? std::exp(diff) : 0.0;
-                C(g, s) = w;
+                C_pat(static_cast<Eigen::Index>(g), static_cast<Eigen::Index>(p)) = w;
                 norm_sum += w;
             }
-
             Scalar inv_norm = (norm_sum > 0.0) ? (1.0 / norm_sum) : 1.0;
-            for (size_t g = 0; g < G; ++g) {
-                C(g, s) *= inv_norm;
-            }
-
-            site_scalers[s] = max_ll + std::log(std::max(norm_sum, 1e-300));
+            C_pat.col(static_cast<Eigen::Index>(p)) *= inv_norm;
         }
 
         // 3. Phase 3: Posterior estimation over the rate grid
@@ -547,8 +619,8 @@ public:
         std::vector<std::vector<Vector>> chains_samples;
 
         if (settings.method == FUBARMethod::VariationalBayes) {
-            posterior_grid_weights = run_variational_bayes(
-                C, settings.concentration, settings.vb_tolerance, settings.vb_max_steps
+            posterior_grid_weights = run_variational_bayes_weighted(
+                C_pat, pat_weights, settings.concentration, settings.vb_tolerance, settings.vb_max_steps
             );
         } else {
             int num_chains = std::max(1, settings.mcmc_chains);
@@ -556,19 +628,25 @@ public:
             Vector total_w_sum = Vector::Zero(G);
             size_t total_draws = 0;
 
+            int n_ch_threads = LikelihoodEngine::optimal_omp_threads(static_cast<size_t>(num_chains), 1, 8);
+            (void)n_ch_threads;
+            #pragma omp parallel for schedule(static) num_threads(n_ch_threads) if(num_chains > 1 && n_ch_threads > 1)
             for (int c = 0; c < num_chains; ++c) {
                 uint64_t seed = 42ULL + static_cast<uint64_t>(c) * 1337ULL;
                 if (settings.method == FUBARMethod::CollapsedGibbs) {
-                    run_collapsed_gibbs_chain(
-                        C, settings.concentration, settings.mcmc_chain_length,
+                    run_collapsed_gibbs_chain_weighted(
+                        C_pat, pat_weights, settings.concentration, settings.mcmc_chain_length,
                         settings.mcmc_burn_in, settings.mcmc_samples, seed, chains_samples[c]
                     );
                 } else {
-                    run_metropolis_hastings_chain(
-                        C, settings.concentration, settings.mcmc_chain_length,
+                    run_metropolis_hastings_chain_weighted(
+                        C_pat, pat_weights, settings.concentration, settings.mcmc_chain_length,
                         settings.mcmc_burn_in, settings.mcmc_samples, seed, chains_samples[c]
                     );
                 }
+            }
+
+            for (int c = 0; c < num_chains; ++c) {
                 for (const auto& w_draw : chains_samples[c]) {
                     total_w_sum += w_draw;
                     total_draws++;
@@ -597,39 +675,41 @@ public:
         }
         res.weight_non_positive = weight_non_pos;
 
-        // 4. Phase 4: Site-level inference & tabulation
+        // 4. Phase 4: Pattern-deduplicated inference & site tabulation
         if (progress_cb) progress_cb("Phase 4: Tabulating Site-Level Results", 0.90);
         res.site_results.resize(num_sites);
+        std::vector<FUBARSiteResult> pat_results(num_patterns);
 
-        std::vector<Scalar> p_err_positive;
+        Vector pos_mask(G);
+        for (size_t g = 0; g < G; ++g) {
+            pos_mask(static_cast<Eigen::Index>(g)) = (grid[g].first < grid[g].second) ? 1.0 : 0.0;
+        }
+
+        int n_threads_p4 = LikelihoodEngine::optimal_omp_threads(num_patterns, 8, 8);
+        (void)n_threads_p4;
 
         if (chains_samples.empty()) {
-            // Variational Bayes point estimate of posterior grid weights
-            for (size_t s = 0; s < num_sites; ++s) {
-                FUBARSiteResult& site_res = res.site_results[s];
-                site_res.site = s + 1;
-                site_res.posterior_weights.resize(G);
+            // Variational Bayes point estimate over unique site patterns
+            Vector post_w_vec(G);
+            for (size_t g = 0; g < G; ++g) {
+                post_w_vec(static_cast<Eigen::Index>(g)) = posterior_grid_weights[g];
+            }
 
-                Scalar denom = 0.0;
+            #pragma omp parallel for schedule(static) num_threads(n_threads_p4) if(num_patterns > 1 && n_threads_p4 > 1)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                FUBARSiteResult& pr = pat_results[p];
+                pr.posterior_weights.resize(G);
+
+                Scalar denom = post_w_vec.dot(C_pat.col(static_cast<Eigen::Index>(p)));
+                Scalar inv_denom = (denom > 0.0) ? (1.0 / denom) : (1.0 / static_cast<Scalar>(G));
+
+                Scalar mean_a = 0.0, mean_b = 0.0, p_neg = 0.0, p_pos = 0.0;
                 for (size_t g = 0; g < G; ++g) {
-                    Scalar unnorm = posterior_grid_weights[g] * C(g, s);
-                    site_res.posterior_weights[g] = unnorm;
-                    denom += unnorm;
-                }
-
-                Scalar inv_denom = (denom > 0.0) ? (1.0 / denom) : (1.0 / G);
-                Scalar mean_a = 0.0;
-                Scalar mean_b = 0.0;
-                Scalar p_neg = 0.0;
-                Scalar p_pos = 0.0;
-
-                for (size_t g = 0; g < G; ++g) {
-                    Scalar pp = site_res.posterior_weights[g] * inv_denom;
-                    site_res.posterior_weights[g] = pp;
-
+                    Scalar pp = post_w_vec(static_cast<Eigen::Index>(g)) *
+                                C_pat(static_cast<Eigen::Index>(g), static_cast<Eigen::Index>(p)) * inv_denom;
+                    pr.posterior_weights[g] = pp;
                     mean_a += grid[g].first * pp;
                     mean_b += grid[g].second * pp;
-
                     if (grid[g].first > grid[g].second) {
                         p_neg += pp;
                     } else if (grid[g].first < grid[g].second) {
@@ -637,89 +717,119 @@ public:
                     }
                 }
 
-                site_res.alpha = mean_a;
-                site_res.beta = mean_b;
-                site_res.beta_minus_alpha = mean_b - mean_a;
-                site_res.prob_neg = p_neg;
-                site_res.prob_pos = p_pos;
-                site_res.psrf = 1.0;
-                site_res.neff = 0.0;
+                pr.alpha = mean_a;
+                pr.beta = mean_b;
+                pr.beta_minus_alpha = mean_b - mean_a;
+                pr.prob_neg = p_neg;
+                pr.prob_pos = p_pos;
+                pr.psrf = 1.0;
+                pr.neff = 0.0;
             }
         } else {
-            // Full MCMC per-sample site posterior averaging + Gelman-Rubin PSRF & N_eff (F-037, F-071)
+            // Full MCMC per-sample posterior averaging + Gelman-Rubin PSRF & N_eff over unique patterns
             size_t num_chains = chains_samples.size();
-            for (size_t s = 0; s < num_sites; ++s) {
-                FUBARSiteResult& site_res = res.site_results[s];
-                site_res.site = s + 1;
-                site_res.posterior_weights.assign(G, 0.0);
+            size_t total_draws = 0;
+            for (size_t c = 0; c < num_chains; ++c) total_draws += chains_samples[c].size();
 
-                Scalar sum_a = 0.0;
-                Scalar sum_b = 0.0;
-                Scalar sum_p_neg = 0.0;
-                Scalar sum_p_pos = 0.0;
-                size_t total_draws = 0;
+            Matrix W_draws(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(G));
+            {
+                Eigen::Index row = 0;
+                for (size_t c = 0; c < num_chains; ++c) {
+                    for (const auto& w_draw : chains_samples[c]) {
+                        W_draws.row(row++) = w_draw.transpose();
+                    }
+                }
+            }
+            const Scalar fallback_pos = pos_mask.sum() / static_cast<Scalar>(G);
 
+            #pragma omp parallel num_threads(n_threads_p4) if(num_patterns > 1 && n_threads_p4 > 1)
+            {
+                Vector denom_vec(total_draws);
+                Vector inv_denom_vec(total_draws);
+                Vector c_pos_p(G);
+                Vector pos_num_vec(total_draws);
+                Vector mean_mult(G);
                 std::vector<std::vector<Scalar>> chain_trace(num_chains);
                 for (size_t c = 0; c < num_chains; ++c) {
-                    chain_trace[c].reserve(chains_samples[c].size());
-                    for (const auto& w_draw : chains_samples[c]) {
-                        Scalar denom = 0.0;
-                        for (size_t g = 0; g < G; ++g) {
-                            denom += w_draw(g) * C(g, s);
+                    chain_trace[c].resize(chains_samples[c].size());
+                }
+
+                #pragma omp for schedule(dynamic)
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    FUBARSiteResult& pr = pat_results[p];
+                    pr.posterior_weights.assign(G, 0.0);
+
+                    if (total_draws > 0) {
+                        const auto col_p = C_pat.col(static_cast<Eigen::Index>(p));
+                        denom_vec.noalias() = W_draws * col_p;
+                        if (settings.method == FUBARMethod::MetropolisHastings) {
+                            c_pos_p.array() = col_p.array() * pos_mask.array();
+                            pos_num_vec.noalias() = W_draws * c_pos_p;
                         }
-                        Scalar inv_denom = (denom > 0.0) ? (1.0 / denom) : (1.0 / static_cast<Scalar>(G));
 
-                        Scalar draw_a = 0.0;
-                        Scalar draw_b = 0.0;
-                        Scalar draw_neg = 0.0;
-                        Scalar draw_pos = 0.0;
+                        Scalar zero_draw_share = 0.0;
+                        Eigen::Index d_idx = 0;
+                        const Scalar inv_draws = 1.0 / static_cast<Scalar>(total_draws);
 
-                        for (size_t g = 0; g < G; ++g) {
-                            Scalar pp = (denom > 0.0) ? (w_draw(g) * C(g, s) * inv_denom) : inv_denom;
-                            site_res.posterior_weights[g] += pp;
-                            draw_a += grid[g].first * pp;
-                            draw_b += grid[g].second * pp;
-                            if (grid[g].first > grid[g].second) {
-                                draw_neg += pp;
-                            } else if (grid[g].first < grid[g].second) {
-                                draw_pos += pp;
+                        for (size_t c = 0; c < num_chains; ++c) {
+                            size_t n_c = chains_samples[c].size();
+                            for (size_t m = 0; m < n_c; ++m, ++d_idx) {
+                                Scalar den = denom_vec(d_idx);
+                                if (den > 0.0) {
+                                    inv_denom_vec(d_idx) = inv_draws / den;
+                                    if (settings.method == FUBARMethod::MetropolisHastings) {
+                                        chain_trace[c][m] = pos_num_vec(d_idx) / den;
+                                    }
+                                } else {
+                                    inv_denom_vec(d_idx) = 0.0;
+                                    zero_draw_share += inv_draws / static_cast<Scalar>(G);
+                                    if (settings.method == FUBARMethod::MetropolisHastings) {
+                                        chain_trace[c][m] = fallback_pos;
+                                    }
+                                }
                             }
                         }
 
-                        sum_a += draw_a;
-                        sum_b += draw_b;
-                        sum_p_neg += draw_neg;
-                        sum_p_pos += draw_pos;
-                        chain_trace[c].push_back(draw_pos);
-                        total_draws++;
-                    }
-                }
+                        mean_mult.noalias() = W_draws.transpose() * inv_denom_vec;
 
-                if (total_draws > 0) {
-                    Scalar inv_draws = 1.0 / static_cast<Scalar>(total_draws);
-                    for (size_t g = 0; g < G; ++g) {
-                        site_res.posterior_weights[g] *= inv_draws;
-                    }
-                    site_res.alpha = sum_a * inv_draws;
-                    site_res.beta = sum_b * inv_draws;
-                    site_res.beta_minus_alpha = site_res.beta - site_res.alpha;
-                    site_res.prob_neg = sum_p_neg * inv_draws;
-                    site_res.prob_pos = sum_p_pos * inv_draws;
-                }
+                        Scalar mean_a = 0.0, mean_b = 0.0, p_neg = 0.0, p_pos = 0.0;
+                        for (size_t g = 0; g < G; ++g) {
+                            Scalar pp = col_p(static_cast<Eigen::Index>(g)) * mean_mult(static_cast<Eigen::Index>(g)) + zero_draw_share;
+                            pr.posterior_weights[g] = pp;
+                            mean_a += grid[g].first * pp;
+                            mean_b += grid[g].second * pp;
+                            if (grid[g].first > grid[g].second) {
+                                p_neg += pp;
+                            } else if (grid[g].first < grid[g].second) {
+                                p_pos += pp;
+                            }
+                        }
 
-                if (settings.method == FUBARMethod::MetropolisHastings) {
-                    auto [psrf_val, neff_val] = compute_psrf_and_neff(chain_trace);
-                    site_res.psrf = psrf_val;
-                    site_res.neff = neff_val;
-                } else {
-                    site_res.psrf = 0.0;
-                    site_res.neff = 0.0;
+                        pr.alpha = mean_a;
+                        pr.beta = mean_b;
+                        pr.beta_minus_alpha = mean_b - mean_a;
+                        pr.prob_neg = p_neg;
+                        pr.prob_pos = p_pos;
+                    }
+
+                    if (settings.method == FUBARMethod::MetropolisHastings) {
+                        auto [psrf_val, neff_val] = compute_psrf_and_neff(chain_trace);
+                        pr.psrf = psrf_val;
+                        pr.neff = neff_val;
+                    } else {
+                        pr.psrf = 0.0;
+                        pr.neff = 0.0;
+                    }
                 }
             }
         }
 
+        std::vector<Scalar> p_err_positive;
         for (size_t s = 0; s < num_sites; ++s) {
             FUBARSiteResult& site_res = res.site_results[s];
+            site_res = pat_results[aln.site_to_pattern[s]];
+            site_res.site = s + 1;
+
             Scalar p_pos = site_res.prob_pos;
             Scalar p_neg = site_res.prob_neg;
 
@@ -818,44 +928,38 @@ public:
         return {psrf, neff};
     }
 
-    // 0-th order Variational Bayes procedure
-    static std::vector<Scalar> run_variational_bayes(
-        const Matrix& C,
+    // 0-th order Variational Bayes procedure (pattern-weighted)
+    static std::vector<Scalar> run_variational_bayes_weighted(
+        const Matrix& C_pat,
+        const Vector& pat_weights,
         Scalar concentration,
         Scalar tolerance = 1e-8,
         int max_steps = 100000,
         std::function<void(int, Scalar)> progress_cb = nullptr
     ) {
-        size_t G = C.rows();
-        size_t S = C.cols();
+        size_t G = C_pat.rows();
+        size_t P = C_pat.cols();
 
-        // Initial loading: row sums of conditionals
-        Vector grid_weights = C.rowwise().sum();
+        Vector grid_weights = C_pat * pat_weights;
+        Vector last_grid_weights(G);
+        Vector norm(P);
+        Vector inv_norm(P);
+        Vector tmp_g(G);
 
         for (int step = 1; step <= max_steps; ++step) {
-            Vector last_grid_weights = grid_weights;
+            last_grid_weights = grid_weights;
 
-            // Site normalizations: norm(s) = sum_g last_weights(g) * C(g, s)
-            Vector norm = Vector::Zero(S);
-            for (size_t s = 0; s < S; ++s) {
-                Scalar sum_s = 0.0;
-                for (size_t g = 0; g < G; ++g) {
-                    sum_s += last_grid_weights(g) * C(g, s);
-                }
-                norm(s) = sum_s;
+            norm.noalias() = C_pat.transpose() * last_grid_weights;
+            for (size_t p = 0; p < P; ++p) {
+                Scalar n_p = norm(static_cast<Eigen::Index>(p));
+                inv_norm(static_cast<Eigen::Index>(p)) = (n_p > 1e-300) ? (pat_weights(static_cast<Eigen::Index>(p)) / n_p) : 0.0;
             }
 
-            // Update weights: grid_weights(g) = sum_s (last_weights(g) * C(g, s) / norm(s)) + concentration
-            grid_weights.setConstant(concentration);
-            for (size_t s = 0; s < S; ++s) {
-                Scalar inv_norm = (norm(s) > 1e-300) ? (1.0 / norm(s)) : 0.0;
-                for (size_t g = 0; g < G; ++g) {
-                    grid_weights(g) += (last_grid_weights(g) * C(g, s)) * inv_norm;
-                }
-            }
+            tmp_g.noalias() = C_pat * inv_norm;
+            grid_weights.array() = concentration + last_grid_weights.array() * tmp_g.array();
 
             Scalar total_weight = grid_weights.sum();
-            grid_weights /= total_weight;
+            if (total_weight > 0.0) grid_weights /= total_weight;
 
             Scalar err = (grid_weights - last_grid_weights).cwiseAbs().sum();
             if (progress_cb && (step % 10 == 0 || err < tolerance)) {
@@ -873,9 +977,21 @@ public:
         return result;
     }
 
-    // Single-chain Collapsed Gibbs sampler collecting individual retained weight draws
-    static void run_collapsed_gibbs_chain(
+    static std::vector<Scalar> run_variational_bayes(
         const Matrix& C,
+        Scalar concentration,
+        Scalar tolerance = 1e-8,
+        int max_steps = 100000,
+        std::function<void(int, Scalar)> progress_cb = nullptr
+    ) {
+        Vector ones = Vector::Ones(C.cols());
+        return run_variational_bayes_weighted(C, ones, concentration, tolerance, max_steps, std::move(progress_cb));
+    }
+
+    // Single-chain Collapsed Gibbs sampler (pattern-weighted, zero heap allocations per iteration)
+    static void run_collapsed_gibbs_chain_weighted(
+        const Matrix& C_pat,
+        const Vector& pat_weights,
         Scalar concentration,
         int64_t chain_length,
         int64_t burn_in,
@@ -884,8 +1000,8 @@ public:
         std::vector<Vector>& out_samples,
         std::function<void(int64_t, int64_t)> progress_cb = nullptr
     ) {
-        size_t G = C.rows();
-        size_t S = C.cols();
+        size_t G = C_pat.rows();
+        size_t P = C_pat.cols();
 
         std::mt19937_64 rng(seed);
         Vector current_weights(G);
@@ -900,23 +1016,19 @@ public:
         if (samples > 0) out_samples.reserve(static_cast<size_t>(samples));
         int64_t samples_drawn = 0;
 
+        Vector norm(P);
+        Vector inv_norm(P);
+        Vector dir_params(G);
+
         for (int64_t step = 1; step <= chain_length; ++step) {
-            Vector norm = Vector::Zero(S);
-            for (size_t s = 0; s < S; ++s) {
-                Scalar sum_s = 0.0;
-                for (size_t g = 0; g < G; ++g) {
-                    sum_s += current_weights(g) * C(g, s);
-                }
-                norm(s) = sum_s;
+            norm.noalias() = C_pat.transpose() * current_weights;
+            for (size_t p = 0; p < P; ++p) {
+                Scalar n_p = norm(static_cast<Eigen::Index>(p));
+                inv_norm(static_cast<Eigen::Index>(p)) = (n_p > 1e-300) ? (pat_weights(static_cast<Eigen::Index>(p)) / n_p) : 0.0;
             }
 
-            Vector dir_params = Vector::Constant(G, concentration);
-            for (size_t s = 0; s < S; ++s) {
-                Scalar inv_norm = (norm(s) > 1e-300) ? (1.0 / norm(s)) : 0.0;
-                for (size_t g = 0; g < G; ++g) {
-                    dir_params(g) += (current_weights(g) * C(g, s)) * inv_norm;
-                }
-            }
+            dir_params.noalias() = C_pat * inv_norm;
+            dir_params.array() = concentration + current_weights.array() * dir_params.array();
 
             for (size_t g = 0; g < G; ++g) {
                 current_weights(g) = portable_gamma(rng, std::max<Scalar>(1e-4, dir_params(g)));
@@ -934,6 +1046,20 @@ public:
         if (out_samples.empty()) {
             out_samples.push_back(current_weights);
         }
+    }
+
+    static void run_collapsed_gibbs_chain(
+        const Matrix& C,
+        Scalar concentration,
+        int64_t chain_length,
+        int64_t burn_in,
+        int64_t samples,
+        uint64_t seed,
+        std::vector<Vector>& out_samples,
+        std::function<void(int64_t, int64_t)> progress_cb = nullptr
+    ) {
+        Vector ones = Vector::Ones(C.cols());
+        run_collapsed_gibbs_chain_weighted(C, ones, concentration, chain_length, burn_in, samples, seed, out_samples, std::move(progress_cb));
     }
 
     // Collapsed Gibbs sampler (returns mean weight vector for API compatibility)
@@ -956,9 +1082,10 @@ public:
         return result;
     }
 
-    // Single-chain Metropolis-Hastings MCMC collecting individual retained weight draws
-    static void run_metropolis_hastings_chain(
-        const Matrix& C,
+    // Single-chain Metropolis-Hastings MCMC (pattern-weighted, contiguous columns, zero per-step allocs)
+    static void run_metropolis_hastings_chain_weighted(
+        const Matrix& C_pat,
+        const Vector& pat_weights,
         Scalar concentration,
         int64_t chain_length,
         int64_t burn_in,
@@ -967,13 +1094,14 @@ public:
         std::vector<Vector>& out_samples,
         std::function<void(int64_t, int64_t)> progress_cb = nullptr
     ) {
-        size_t G = C.rows();
-        size_t S = C.cols();
+        size_t G = C_pat.rows();
+        size_t P = C_pat.cols();
+        const Scalar total_sites = std::max<Scalar>(1.0, pat_weights.sum());
 
         std::mt19937_64 rng(seed);
 
-        // Initial loading from row sums jiggled by +/- 20%
-        Vector sum_by_site = C.rowwise().sum();
+        // Initial loading from site-weighted row sums jiggled by +/- 20%
+        Vector sum_by_site = C_pat * pat_weights;
         Vector weights(G);
         for (size_t g = 0; g < G; ++g) {
             Scalar jitter = 0.8 + 0.4 * portable_uniform01(rng);
@@ -985,9 +1113,17 @@ public:
         std::vector<Scalar> sorted_w(weights.data(), weights.data() + G);
         std::sort(sorted_w.begin(), sorted_w.end());
         Scalar median_initial_weight = (G > 0) ? sorted_w[G / 2] : (1.0 / static_cast<Scalar>(std::max<size_t>(1, G)));
-        Scalar baseline_step = std::max<Scalar>(std::min<Scalar>(0.001, 1.0 / static_cast<Scalar>(std::max<size_t>(1, S))), median_initial_weight);
+        Scalar baseline_step = std::max<Scalar>(std::min<Scalar>(0.001, 1.0 / total_sites), median_initial_weight);
 
-        Vector current_site_likelihoods = weights.transpose() * C;
+        // Contiguous P x G layout for unit-stride column access in inner proposal loop
+        Matrix C_pat_T = C_pat.transpose();
+        Vector current_pat_lik = C_pat_T * weights;
+        Vector cur_log_lik(P);
+        for (size_t p = 0; p < P; ++p) {
+            cur_log_lik(static_cast<Eigen::Index>(p)) = std::log(std::max<Scalar>(current_pat_lik(static_cast<Eigen::Index>(p)), 1e-300));
+        }
+        Vector prop_lik(P);
+        Vector prop_log_lik(P);
 
         int64_t sample_interval = std::max<int64_t>(1, (chain_length - burn_in) / std::max<int64_t>(1, samples));
         out_samples.clear();
@@ -1003,7 +1139,6 @@ public:
                 idx2 = portable_uniform_int(rng, G);
             }
 
-            // Match grid_compute.ibf:150 contracting = 50 * total_steps while keeping kernel stationary after burn_in (F-039)
             if (step < burn_in && step % contracting_interval == 0) {
                 Scalar acc_rate = static_cast<Scalar>(accepted_steps) / static_cast<Scalar>(step);
                 if (acc_rate < 0.25) baseline_step /= 1.6;
@@ -1012,11 +1147,16 @@ public:
 
             Scalar change = portable_uniform01(rng) * baseline_step;
             if (weights(idx1) > change) {
+                const auto col1 = C_pat_T.col(static_cast<Eigen::Index>(idx1));
+                const auto col2 = C_pat_T.col(static_cast<Eigen::Index>(idx2));
                 Scalar logLDiff = 0.0;
-                for (size_t s = 0; s < S; ++s) {
-                    Scalar diff_s = (C(idx2, s) - C(idx1, s)) * change;
-                    Scalar new_lik = current_site_likelihoods(s) + diff_s;
-                    logLDiff += std::log(std::max(new_lik, 1e-300)) - std::log(std::max(current_site_likelihoods(s), 1e-300));
+                for (size_t p = 0; p < P; ++p) {
+                    const Eigen::Index pi = static_cast<Eigen::Index>(p);
+                    Scalar new_lik = current_pat_lik(pi) + (col2(pi) - col1(pi)) * change;
+                    prop_lik(pi) = new_lik;
+                    Scalar nlog = std::log(std::max<Scalar>(new_lik, 1e-300));
+                    prop_log_lik(pi) = nlog;
+                    logLDiff += pat_weights(pi) * (nlog - cur_log_lik(pi));
                 }
 
                 Scalar diffPrior = (concentration - 1.0) * (
@@ -1026,9 +1166,8 @@ public:
 
                 Scalar costOfMove = logLDiff + diffPrior;
                 if (costOfMove >= 0.0 || portable_uniform01(rng) <= std::exp(costOfMove)) {
-                    for (size_t s = 0; s < S; ++s) {
-                        current_site_likelihoods(s) += (C(idx2, s) - C(idx1, s)) * change;
-                    }
+                    current_pat_lik.swap(prop_lik);
+                    cur_log_lik.swap(prop_log_lik);
                     weights(idx1) -= change;
                     weights(idx2) += change;
                     accepted_steps++;
@@ -1045,6 +1184,20 @@ public:
         if (out_samples.empty()) {
             out_samples.push_back(weights);
         }
+    }
+
+    static void run_metropolis_hastings_chain(
+        const Matrix& C,
+        Scalar concentration,
+        int64_t chain_length,
+        int64_t burn_in,
+        int64_t samples,
+        uint64_t seed,
+        std::vector<Vector>& out_samples,
+        std::function<void(int64_t, int64_t)> progress_cb = nullptr
+    ) {
+        Vector ones = Vector::Ones(C.cols());
+        run_metropolis_hastings_chain_weighted(C, ones, concentration, chain_length, burn_in, samples, seed, out_samples, std::move(progress_cb));
     }
 
     // Full Metropolis-Hastings MCMC (returns mean weight vector for API compatibility)
@@ -1068,25 +1221,29 @@ public:
     }
 
     // Expected Number of False Positives 95% Confidence Interval
-    // Convolves Bernoulli probabilities matching HyPhy 2.5 fubar.ComputeENFP_CI
+    // Convolves Bernoulli probabilities matching HyPhy 2.5 fubar.ComputeENFP_CI (double-buffered)
     static std::pair<int, int> compute_enfp_ci(const std::vector<Scalar>& p_err, Scalar sig_level = 0.05) {
         size_t N = p_err.size();
         if (N == 0) return {0, 0};
 
-        std::vector<Scalar> pdf = {1.0 - p_err[0], p_err[0]};
+        std::vector<Scalar> pdf(N + 1, 0.0);
+        std::vector<Scalar> next_pdf(N + 1, 0.0);
+        pdf[0] = 1.0 - p_err[0];
+        pdf[1] = p_err[0];
         for (size_t i = 1; i < N; ++i) {
-            std::vector<Scalar> next_pdf(i + 2, 0.0);
-            next_pdf[0] = pdf[0] * (1.0 - p_err[i]);
+            const Scalar pe = p_err[i];
+            const Scalar q = 1.0 - pe;
+            next_pdf[0] = pdf[0] * q;
             for (size_t x = 1; x <= i; ++x) {
-                next_pdf[x] = pdf[x] * (1.0 - p_err[i]) + pdf[x - 1] * p_err[i];
+                next_pdf[x] = pdf[x] * q + pdf[x - 1] * pe;
             }
-            next_pdf[i + 1] = pdf[i] * p_err[i];
-            pdf = std::move(next_pdf);
+            next_pdf[i + 1] = pdf[i] * pe;
+            std::swap(pdf, next_pdf);
         }
 
         Scalar sum = 0.0;
         int lb = 0;
-        for (size_t idx = 0; idx < pdf.size(); ++idx) {
+        for (size_t idx = 0; idx <= N; ++idx) {
             sum += pdf[idx];
             if (sum >= sig_level / 2.0) {
                 lb = static_cast<int>(idx);
@@ -1095,8 +1252,8 @@ public:
         }
 
         sum = 0.0;
-        int ub = static_cast<int>(pdf.size() - 1);
-        for (size_t idx = 0; idx < pdf.size(); ++idx) {
+        int ub = static_cast<int>(N);
+        for (size_t idx = 0; idx <= N; ++idx) {
             sum += pdf[idx];
             if (sum >= 1.0 - sig_level / 2.0) {
                 ub = static_cast<int>(idx);

@@ -164,6 +164,53 @@ inline std::vector<int8_t> resolve_codon_to_sense(char c1, char c2, char c3, con
     return candidates;
 }
 
+inline uint8_t decode_iupac_nuc_bits(char c) {
+    switch (std::toupper(static_cast<unsigned char>(c))) {
+        case 'A': return 0b0001;
+        case 'C': return 0b0010;
+        case 'G': return 0b0100;
+        case 'T': case 'U': return 0b1000;
+        case 'R': return 0b0101;
+        case 'Y': return 0b1010;
+        case 'S': return 0b0110;
+        case 'W': return 0b1001;
+        case 'K': return 0b1100;
+        case 'M': return 0b0011;
+        case 'B': return 0b1110;
+        case 'D': return 0b1101;
+        case 'H': return 0b1011;
+        case 'V': return 0b0111;
+        case 'N': case '?': case '.': return 0b1111;
+        default: return 0; // gap '-' or invalid
+    }
+}
+
+inline int slac_popcount64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int cnt = 0;
+    while (x) {
+        x &= (x - 1);
+        ++cnt;
+    }
+    return cnt;
+#endif
+}
+
+inline int slac_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int idx = 0;
+    while ((x & 1ULL) == 0ULL) {
+        x >>= 1;
+        ++idx;
+    }
+    return idx;
+#endif
+}
+
 /**
  * Precomputed SLAC codon metrics:
  * Expected site potentials (SS, NS) and pairwise distance/potential matrices (EPS, EPN, OPS, OPN).
@@ -305,8 +352,9 @@ struct SLACCodonMetric {
                 for (int path = 0; path < 6; ++path) {
                     int curr_codon[3] = {n1[0], n1[1], n1[2]};
                     char curr_aa = aa1;
-                    std::vector<int> codon_seq;
-                    codon_seq.push_back(c64_1);
+                    int codon_seq[4];
+                    int path_len = 0;
+                    codon_seq[path_len++] = c64_1;
 
                     int ps = 0;
                     int pn = 0;
@@ -321,7 +369,7 @@ struct SLACCodonMetric {
                                 break; // invalid path through stop codon
                             }
                             char next_aa = code.codon_aa[curr_codon[0]][curr_codon[1]][curr_codon[2]];
-                            codon_seq.push_back(next_c64);
+                            codon_seq[path_len++] = next_c64;
                             if (curr_aa == next_aa) {
                                 ps += 1;
                             } else {
@@ -333,10 +381,10 @@ struct SLACCodonMetric {
 
                     if (step == 3) {
                         path_count += 1;
-                        size_t path_len = codon_seq.size();
                         Scalar pes = 0.0;
                         Scalar pns = 0.0;
-                        for (int c : codon_seq) {
+                        for (int ci = 0; ci < path_len; ++ci) {
+                            int c = codon_seq[ci];
                             pes += m.SS_64[c];
                             pns += m.NS_64[c];
                         }
@@ -670,73 +718,83 @@ public:
     }
 
     /**
-     * Joint ML Ancestral State Reconstruction for a single pattern
+     * Joint ML Ancestral State Reconstruction for a single pattern (workspace-reusing)
      */
-    std::vector<int8_t> reconstruct_joint_ml_pattern(size_t p) const {
+    void reconstruct_joint_ml_pattern_into(
+        size_t p,
+        const std::vector<Matrix>& P_T,
+        Matrix& M_flat,
+        std::vector<int8_t>& ptr_flat,
+        Vector& val,
+        std::vector<int32_t>& stack,
+        std::vector<int8_t>& out_states
+    ) const {
         const auto& code = *(aln.code ? aln.code : GeneticCode::universal());
-        int S = code.num_sense_codons;
-        size_t num_nodes = tree.num_nodes();
+        const int S = code.num_sense_codons;
+        const size_t num_nodes = tree.num_nodes();
         const auto& pattern = aln.patterns[p];
 
-        std::vector<std::vector<Scalar>> M(num_nodes, std::vector<Scalar>(S, 1.0));
-        std::vector<std::vector<int8_t>> ptr(num_nodes, std::vector<int8_t>(S, 0));
+        M_flat.setOnes(S, static_cast<Eigen::Index>(num_nodes));
+        ptr_flat.assign(num_nodes * static_cast<size_t>(S), 0);
+        if (val.size() != S) val.resize(S);
 
-        // Bottom-up pass
+        // Bottom-up pass with contiguous reads on P_T[nid].col(p_state) and M_flat.col(nid)
         for (int32_t node_id : tree.post_order) {
             const auto& node = tree.nodes[node_id];
+            Scalar* M_node = M_flat.data() + static_cast<size_t>(node_id) * static_cast<size_t>(S);
+
             if (node.is_leaf) {
                 size_t t_idx = leaf_to_taxon[node_id];
                 int8_t st = (t_idx != static_cast<size_t>(-1)) ? pattern.states[t_idx] : -1;
                 if (st >= 0 && st < S) {
-                    for (int c = 0; c < S; ++c) {
-                        M[node_id][c] = (c == st) ? 1.0 : 0.0;
-                    }
+                    std::fill(M_node, M_node + S, 0.0);
+                    M_node[st] = 1.0;
                 } else {
-                    for (int c = 0; c < S; ++c) {
-                        M[node_id][c] = 1.0;
-                    }
+                    std::fill(M_node, M_node + S, 1.0);
                 }
             }
 
             if (node_id != tree.root_id) {
-                const Matrix& P = branch_transition_matrices[node_id];
+                const Matrix& PT = P_T[node_id];
+                Scalar* val_ptr = val.data();
+                int8_t* ptr_node = ptr_flat.data() + static_cast<size_t>(node_id) * static_cast<size_t>(S);
                 Scalar max_val = 0.0;
-                std::vector<Scalar> val(S, 0.0);
 
                 for (int p_state = 0; p_state < S; ++p_state) {
+                    const Scalar* PT_col = PT.data() + static_cast<size_t>(p_state) * static_cast<size_t>(S);
                     Scalar best_score = -1.0;
                     int8_t best_c = 0;
                     for (int c = 0; c < S; ++c) {
-                        Scalar score = P(p_state, c) * M[node_id][c];
+                        Scalar score = PT_col[c] * M_node[c];
                         if (score > best_score) {
                             best_score = score;
                             best_c = static_cast<int8_t>(c);
                         }
                     }
-                    ptr[node_id][p_state] = best_c;
-                    val[p_state] = std::max(best_score, 0.0);
-                    if (val[p_state] > max_val) {
-                        max_val = val[p_state];
-                    }
+                    ptr_node[p_state] = best_c;
+                    Scalar v = (best_score > 0.0) ? best_score : 0.0;
+                    val_ptr[p_state] = v;
+                    if (v > max_val) max_val = v;
                 }
 
                 if (max_val > 0.0) {
                     Scalar scale = 1.0 / max_val;
                     for (int p_state = 0; p_state < S; ++p_state) {
-                        val[p_state] *= scale;
+                        val_ptr[p_state] *= scale;
                     }
                 }
 
                 int32_t parent_id = node.parent_id;
+                Scalar* M_parent = M_flat.data() + static_cast<size_t>(parent_id) * static_cast<size_t>(S);
                 Scalar p_max = 0.0;
                 for (int p_state = 0; p_state < S; ++p_state) {
-                    M[parent_id][p_state] *= val[p_state];
-                    if (M[parent_id][p_state] > p_max) p_max = M[parent_id][p_state];
+                    M_parent[p_state] *= val_ptr[p_state];
+                    if (M_parent[p_state] > p_max) p_max = M_parent[p_state];
                 }
                 if (p_max > 0.0 && p_max < 1e-100) {
                     Scalar p_scale = 1.0 / p_max;
                     for (int p_state = 0; p_state < S; ++p_state) {
-                        M[parent_id][p_state] *= p_scale;
+                        M_parent[p_state] *= p_scale;
                     }
                 }
             }
@@ -745,8 +803,9 @@ public:
         // Root selection
         int8_t root_state = 0;
         Scalar best_root_score = -1.0;
+        const Scalar* M_root = M_flat.data() + static_cast<size_t>(tree.root_id) * static_cast<size_t>(S);
         for (int c = 0; c < S; ++c) {
-            Scalar score = base_mg94_matrix.pi(c) * M[tree.root_id][c];
+            Scalar score = base_mg94_matrix.pi(c) * M_root[c];
             if (score > best_root_score) {
                 best_root_score = score;
                 root_state = static_cast<int8_t>(c);
@@ -754,23 +813,43 @@ public:
         }
 
         // Top-down traceback
-        std::vector<int8_t> states(num_nodes, -1);
-        states[tree.root_id] = root_state;
+        out_states.assign(num_nodes, -1);
+        out_states[tree.root_id] = root_state;
 
-        std::vector<int32_t> stack;
+        stack.clear();
         stack.push_back(tree.root_id);
         while (!stack.empty()) {
             int32_t curr = stack.back();
             stack.pop_back();
+            const int8_t parent_st = out_states[curr];
 
             for (int32_t child_id : tree.nodes[curr].children) {
-                int8_t parent_st = states[curr];
-                states[child_id] = ptr[child_id][parent_st];
+                out_states[child_id] = ptr_flat[static_cast<size_t>(child_id) * static_cast<size_t>(S) + static_cast<size_t>(parent_st)];
                 stack.push_back(child_id);
             }
         }
+    }
 
-        return states;
+    /**
+     * Joint ML Ancestral State Reconstruction for a single pattern
+     */
+    std::vector<int8_t> reconstruct_joint_ml_pattern(size_t p) const {
+        const auto& code = *(aln.code ? aln.code : GeneticCode::universal());
+        int S = code.num_sense_codons;
+        size_t num_nodes = tree.num_nodes();
+        std::vector<Matrix> P_T(num_nodes);
+        for (const auto& node : tree.nodes) {
+            if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                P_T[node.id] = branch_transition_matrices[node.id].transpose();
+            }
+        }
+        Matrix M_flat(S, static_cast<Eigen::Index>(num_nodes));
+        std::vector<int8_t> ptr_flat(num_nodes * static_cast<size_t>(S));
+        Vector val(S);
+        std::vector<int32_t> stack;
+        std::vector<int8_t> out_states(num_nodes, -1);
+        reconstruct_joint_ml_pattern_into(p, P_T, M_flat, ptr_flat, val, stack, out_states);
+        return out_states;
     }
 
     /**
@@ -822,68 +901,216 @@ public:
         if (progress_cb) progress_cb("Precomputing codon pairwise difference and potential matrices", 0.35);
         SLACCodonMetric metric = SLACCodonMetric::compute(code, aln.nuc_frequencies, gtr_rates);
 
-        // 2. Joint ML Ancestral State Reconstruction for each pattern
+        // 2. Joint ML Ancestral State Reconstruction for each pattern (parallelized, flat workspace, transposed P)
         if (progress_cb) progress_cb("Performing joint maximum likelihood ancestral state reconstruction", 0.45);
         size_t num_patterns = aln.patterns.size();
+        std::vector<Matrix> P_T(num_nodes);
+        for (const auto& node : tree.nodes) {
+            if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                P_T[node.id] = branch_transition_matrices[node.id].transpose();
+            }
+        }
         std::vector<std::vector<int8_t>> pattern_ancestors(num_patterns);
 
-        #pragma omp parallel for schedule(dynamic)
-        for (size_t p = 0; p < num_patterns; ++p) {
-            pattern_ancestors[p] = reconstruct_joint_ml_pattern(p);
+        int n_threads_asr = LikelihoodEngine::optimal_omp_threads(num_patterns, 4, 8);
+        (void)n_threads_asr;
+        #pragma omp parallel num_threads(n_threads_asr) if(num_patterns > 1 && n_threads_asr > 1)
+        {
+            Matrix M_flat(S, static_cast<Eigen::Index>(num_nodes));
+            std::vector<int8_t> ptr_flat(num_nodes * static_cast<size_t>(S), 0);
+            Vector val(S);
+            std::vector<int32_t> stack;
+
+            #pragma omp for schedule(dynamic)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                reconstruct_joint_ml_pattern_into(
+                    p, P_T, M_flat, ptr_flat, val, stack, pattern_ancestors[p]
+                );
+            }
         }
 
-        // Map reconstructed states to sites
-        std::vector<std::vector<int8_t>> site_ancestors(num_sites);
-        for (size_t s = 0; s < num_sites; ++s) {
-            site_ancestors[s] = pattern_ancestors[aln.site_to_pattern[s]];
-        }
-
-        // 3. Substitution counting on tested branches
+        // 3. Substitution counting on tested branches (bitmask tip encoding + deduplicated SLAC columns)
         if (progress_cb) progress_cb("Counting substitutions and evaluating binomial selection tests", 0.6);
-
-        // Accumulators for by-site (RESOLVED and AVERAGED)
-        // 0: ES, 1: EN, 2: S, 3: N, 4: scaler
-        std::vector<std::array<Scalar, 5>> site_acc_res(num_sites, {0.0, 0.0, 0.0, 0.0, total_tested_length});
-        std::vector<std::array<Scalar, 5>> site_acc_avg(num_sites, {0.0, 0.0, 0.0, 0.0, total_tested_length});
-
-        // Accumulators for by-branch (RESOLVED and AVERAGED)
-        std::vector<std::array<Scalar, 4>> branch_acc_res(num_tested, {0.0, 0.0, 0.0, 0.0});
-        std::vector<std::array<Scalar, 4>> branch_acc_avg(num_tested, {0.0, 0.0, 0.0, 0.0});
-        std::vector<Scalar> branch_tested_lengths(num_tested, 0.0);
 
         // Map node_id -> tested branch index (or -1)
         std::vector<int> node_to_tested_idx(num_nodes, -1);
+        std::vector<Scalar> branch_tested_lengths(num_tested, 0.0);
         size_t t_cnt = 0;
         for (size_t i = 0; i < num_nodes; ++i) {
             if (i != static_cast<size_t>(tree.root_id) && is_test_branch[i]) {
-                node_to_tested_idx[i] = t_cnt;
+                node_to_tested_idx[i] = static_cast<int>(t_cnt);
                 branch_tested_lengths[t_cnt] = tree.nodes[i].branch_length;
                 t_cnt++;
             }
         }
 
-        // Pre-resolve tip states for every site
-        // [taxon_idx][site] -> candidates
-        std::vector<std::vector<std::vector<int8_t>>> tip_candidates(aln.num_taxa, std::vector<std::vector<int8_t>>(num_sites));
-        for (size_t t = 0; t < aln.num_taxa; ++t) {
-            const auto& raw_seq = aln.sequences[t].raw_seq;
-            for (size_t s = 0; s < num_sites; ++s) {
-                tip_candidates[t][s] = resolve_codon_to_sense(raw_seq[3 * s], raw_seq[3 * s + 1], raw_seq[3 * s + 2], code);
-            }
-        }
+        const size_t num_taxa = aln.num_taxa;
+        const bool use_bitmask_tips = (S <= 64);
 
-        // Counts of observed codons across taxa at each site
-        std::vector<std::vector<int>> site_codon_counts(num_sites, std::vector<int>(S, 0));
-        for (size_t s = 0; s < num_sites; ++s) {
-            for (size_t t = 0; t < aln.num_taxa; ++t) {
-                if (tip_candidates[t][s].size() == 1) {
-                    site_codon_counts[s][tip_candidates[t][s][0]]++;
+        // Prebuild O(1) 16x16x16 -> uint64_t codon mask lookup table when S <= 64
+        std::vector<uint64_t> mask_lut;
+        std::vector<uint64_t> tip_masks; // column-major by site: tip_masks[s * num_taxa + t]
+        std::vector<std::vector<std::vector<int8_t>>> fallback_tip_candidates;
+
+        if (use_bitmask_tips) {
+            mask_lut.assign(4096, 0ULL);
+            for (int m1 = 0; m1 < 16; ++m1) {
+                if (m1 == 0) continue;
+                for (int m2 = 0; m2 < 16; ++m2) {
+                    if (m2 == 0) continue;
+                    for (int m3 = 0; m3 < 16; ++m3) {
+                        if (m3 == 0) continue;
+                        uint64_t mask = 0ULL;
+                        for (int n1 = 0; n1 < 4; ++n1) {
+                            if ((m1 & (1 << n1)) == 0) continue;
+                            for (int n2 = 0; n2 < 4; ++n2) {
+                                if ((m2 & (1 << n2)) == 0) continue;
+                                for (int n3 = 0; n3 < 4; ++n3) {
+                                    if ((m3 & (1 << n3)) == 0) continue;
+                                    int8_t s_cod = code.codon_lookup[n1][n2][n3];
+                                    if (s_cod >= 0) {
+                                        mask |= (1ULL << s_cod);
+                                    }
+                                }
+                            }
+                        }
+                        mask_lut[(m1 << 8) | (m2 << 4) | m3] = mask;
+                    }
+                }
+            }
+
+            tip_masks.resize(num_sites * num_taxa, 0ULL);
+            int n_threads_tips = LikelihoodEngine::optimal_omp_threads(num_taxa, 4, 8);
+            (void)n_threads_tips;
+            #pragma omp parallel for schedule(static) num_threads(n_threads_tips) if(num_taxa > 1 && n_threads_tips > 1)
+            for (size_t t = 0; t < num_taxa; ++t) {
+                const auto& raw_seq = aln.sequences[t].raw_seq;
+                for (size_t s = 0; s < num_sites; ++s) {
+                    uint8_t m1 = decode_iupac_nuc_bits(raw_seq[3 * s]);
+                    uint8_t m2 = decode_iupac_nuc_bits(raw_seq[3 * s + 1]);
+                    uint8_t m3 = decode_iupac_nuc_bits(raw_seq[3 * s + 2]);
+                    tip_masks[s * num_taxa + t] = (m1 && m2 && m3) ? mask_lut[(m1 << 8) | (m2 << 4) | m3] : 0ULL;
+                }
+            }
+        } else {
+            fallback_tip_candidates.assign(num_taxa, std::vector<std::vector<int8_t>>(num_sites));
+            for (size_t t = 0; t < num_taxa; ++t) {
+                const auto& raw_seq = aln.sequences[t].raw_seq;
+                for (size_t s = 0; s < num_sites; ++s) {
+                    fallback_tip_candidates[t][s] = resolve_codon_to_sense(raw_seq[3 * s], raw_seq[3 * s + 1], raw_seq[3 * s + 2], code);
                 }
             }
         }
 
-        // Substitution mapper structures for branch attributes
+        // Deduplicate sites by (aln.site_to_pattern[s], tip column masks/candidates) into unique SLAC columns
+        std::vector<size_t> site_to_slac_pat(num_sites, 0);
+        std::vector<size_t> slac_pat_orig_pat;
+        std::vector<std::vector<size_t>> slac_pat_sites;
+        if (use_bitmask_tips) {
+            std::unordered_map<uint64_t, std::vector<size_t>> bucket_map;
+            bucket_map.reserve(num_sites);
+            for (size_t s = 0; s < num_sites; ++s) {
+                size_t orig_p = aln.site_to_pattern[s];
+                const uint64_t* col_s = tip_masks.data() + s * num_taxa;
+                uint64_t h = static_cast<uint64_t>(orig_p) * 1099511628211ULL ^ 14695981039346656037ULL;
+                for (size_t t = 0; t < num_taxa; ++t) {
+                    h ^= col_s[t] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                auto& cand_ids = bucket_map[h];
+                size_t matched = static_cast<size_t>(-1);
+                for (size_t u : cand_ids) {
+                    if (slac_pat_orig_pat[u] == orig_p) {
+                        size_t r_site = slac_pat_sites[u][0];
+                        if (std::equal(col_s, col_s + num_taxa, tip_masks.data() + r_site * num_taxa)) {
+                            matched = u;
+                            break;
+                        }
+                    }
+                }
+                if (matched == static_cast<size_t>(-1)) {
+                    matched = slac_pat_sites.size();
+                    slac_pat_orig_pat.push_back(orig_p);
+                    slac_pat_sites.push_back({s});
+                    cand_ids.push_back(matched);
+                } else {
+                    slac_pat_sites[matched].push_back(s);
+                }
+                site_to_slac_pat[s] = matched;
+            }
+        } else {
+            slac_pat_sites.resize(num_sites);
+            slac_pat_orig_pat.resize(num_sites);
+            for (size_t s = 0; s < num_sites; ++s) {
+                slac_pat_sites[s] = {s};
+                slac_pat_orig_pat[s] = aln.site_to_pattern[s];
+                site_to_slac_pat[s] = s;
+            }
+        }
+
+        const size_t num_slac_pats = slac_pat_sites.size();
+        std::vector<uint64_t> slac_pat_full_masks;
+        std::vector<uint64_t> slac_pat_res_masks;
+
+        if (use_bitmask_tips) {
+            slac_pat_full_masks.resize(num_slac_pats * num_taxa, 0ULL);
+            slac_pat_res_masks.resize(num_slac_pats * num_taxa, 0ULL);
+            int n_threads_res = LikelihoodEngine::optimal_omp_threads(num_slac_pats, 8, 8);
+            (void)n_threads_res;
+            #pragma omp parallel num_threads(n_threads_res) if(num_slac_pats > 1 && n_threads_res > 1)
+            {
+                std::vector<int> counts(S, 0);
+                #pragma omp for schedule(static)
+                for (size_t u = 0; u < num_slac_pats; ++u) {
+                    size_t rep_s = slac_pat_sites[u][0];
+                    const uint64_t* src = tip_masks.data() + rep_s * num_taxa;
+                    uint64_t* dst_full = slac_pat_full_masks.data() + u * num_taxa;
+                    uint64_t* dst_res = slac_pat_res_masks.data() + u * num_taxa;
+                    std::fill(counts.begin(), counts.end(), 0);
+                    for (size_t t = 0; t < num_taxa; ++t) {
+                        uint64_t m = src[t];
+                        dst_full[t] = m;
+                        if (slac_popcount64(m) == 1) {
+                            counts[slac_ctz64(m)]++;
+                        }
+                    }
+                    for (size_t t = 0; t < num_taxa; ++t) {
+                        uint64_t m = dst_full[t];
+                        if (slac_popcount64(m) <= 1) {
+                            dst_res[t] = m;
+                        } else {
+                            int max_cnt = 0;
+                            uint64_t tmp = m;
+                            while (tmp) {
+                                int c = slac_ctz64(tmp);
+                                tmp &= (tmp - 1);
+                                if (counts[c] > max_cnt) max_cnt = counts[c];
+                            }
+                            if (max_cnt > 0) {
+                                uint64_t rmask = 0ULL;
+                                tmp = m;
+                                while (tmp) {
+                                    int c = slac_ctz64(tmp);
+                                    tmp &= (tmp - 1);
+                                    if (counts[c] == max_cnt) rmask |= (1ULL << c);
+                                }
+                                dst_res[t] = rmask;
+                            } else {
+                                dst_res[t] = m;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<std::array<Scalar, 5>> pat_acc_res(num_slac_pats, {0.0, 0.0, 0.0, 0.0, total_tested_length});
+        std::vector<std::array<Scalar, 5>> pat_acc_avg(num_slac_pats, {0.0, 0.0, 0.0, 0.0, total_tested_length});
+        std::vector<std::array<Scalar, 4>> branch_acc_res(num_tested, {0.0, 0.0, 0.0, 0.0});
+        std::vector<std::array<Scalar, 4>> branch_acc_avg(num_tested, {0.0, 0.0, 0.0, 0.0});
+
+        // Pre-insert all branch attribute maps so parallel workers write only disjoint site slots
         std::unordered_map<std::string, SLACBranchSiteAttributes> branch_attrs;
+        std::vector<SLACBranchSiteAttributes*> node_bsa_ptrs(num_nodes, nullptr);
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id) {
                 SLACBranchSiteAttributes bsa;
@@ -891,185 +1118,313 @@ public:
                 bsa.amino_acids.resize(num_sites, "-");
                 bsa.syn_subs.resize(num_sites, 0.0);
                 bsa.nonsyn_subs.resize(num_sites, 0.0);
-                branch_attrs[node.name] = std::move(bsa);
+                auto [it, inserted] = branch_attrs.emplace(node.name, std::move(bsa));
+                (void)inserted;
+                node_bsa_ptrs[node.id] = &it->second;
             }
         }
 
-        // Main substitution counting loop
-        for (size_t node_id = 0; node_id < num_nodes; ++node_id) {
-            if (node_id == static_cast<size_t>(tree.root_id)) continue;
-            const auto& node = tree.nodes[node_id];
-            int32_t parent_id = node.parent_id;
-            if (parent_id < 0) continue;
-            bool is_tested = is_test_branch[node_id];
-            int t_idx = node_to_tested_idx[node_id];
-            Scalar bl = node.branch_length;
-            Scalar rel_bl = bl / total_tested_length;
-            auto& bsa = branch_attrs[node.name];
+        // Main substitution counting loop parallelized over deduplicated SLAC columns
+        int n_threads_cnt = LikelihoodEngine::optimal_omp_threads(num_slac_pats, 4, 8);
+        (void)n_threads_cnt;
+        #pragma omp parallel num_threads(n_threads_cnt) if(num_slac_pats > 1 && n_threads_cnt > 1)
+        {
+            std::vector<std::array<Scalar, 4>> local_br_res(num_tested, {0.0, 0.0, 0.0, 0.0});
+            std::vector<std::array<Scalar, 4>> local_br_avg(num_tested, {0.0, 0.0, 0.0, 0.0});
+            std::vector<int> fallback_counts;
+            if (!use_bitmask_tips) fallback_counts.resize(S, 0);
 
-            for (size_t s = 0; s < num_sites; ++s) {
-                int8_t parent_st = site_ancestors[s][parent_id];
-                if (parent_st < 0 || parent_st >= S) continue;
+            #pragma omp for schedule(static)
+            for (size_t u = 0; u < num_slac_pats; ++u) {
+                const size_t orig_p = slac_pat_orig_pat[u];
+                const auto& anc_vec = pattern_ancestors[orig_p];
+                const auto& pat_sites = slac_pat_sites[u];
+                const size_t rep_s = pat_sites[0];
+                const Scalar mult = static_cast<Scalar>(pat_sites.size());
 
-                int8_t child_st = -1;
-                std::vector<int8_t> cand;
-
-                if (node.is_leaf) {
-                    size_t taxon_idx = leaf_to_taxon[node_id];
-                    if (taxon_idx != static_cast<size_t>(-1)) {
-                        cand = tip_candidates[taxon_idx][s];
-                    }
-                    if (cand.size() == 1) {
-                        child_st = cand[0];
-                    } else if (cand.empty()) {
-                        child_st = -1; // missing/gap
-                    } else {
-                        child_st = -2; // ambiguous
-                    }
-                } else {
-                    child_st = site_ancestors[s][node_id];
-                }
-
-                // Record branch attributes (codons, amino-acids, subs)
-                if (child_st >= 0 && child_st < S) {
-                    bsa.codons[s] = code.sense_codons[child_st];
-                    bsa.amino_acids[s] = std::string(1, code.sense_codon_aa[child_st]);
-                    bsa.syn_subs[s] = metric.OPS(parent_st, child_st);
-                    bsa.nonsyn_subs[s] = metric.OPN(parent_st, child_st);
-                } else if (child_st == -2 && !cand.empty()) {
-                    bsa.codons[s] = code.sense_codons[cand[0]];
-                    std::string aa_set;
-                    for (int8_t c : cand) {
-                        char a = code.sense_codon_aa[c];
-                        if (aa_set.find(a) == std::string::npos) aa_set += a;
-                    }
-                    bsa.amino_acids[s] = aa_set;
-                    Scalar s_sum = 0.0, n_sum = 0.0;
-                    for (int8_t c : cand) {
-                        s_sum += metric.OPS(parent_st, c);
-                        n_sum += metric.OPN(parent_st, c);
-                    }
-                    bsa.syn_subs[s] = s_sum / cand.size();
-                    bsa.nonsyn_subs[s] = n_sum / cand.size();
-                } else {
-                    bsa.codons[s] = "---";
-                    bsa.amino_acids[s] = "-";
-                    bsa.syn_subs[s] = 0.0;
-                    bsa.nonsyn_subs[s] = 0.0;
-                }
-
-                // Now evaluate SLAC site and branch counts
-                if (!is_tested) continue;
-
-                if (child_st >= 0 && child_st < S) {
-                    // Fully resolved
-                    Scalar eps = metric.EPS(parent_st, child_st);
-                    Scalar epn = metric.EPN(parent_st, child_st);
-                    Scalar ops = metric.OPS(parent_st, child_st);
-                    Scalar opn = metric.OPN(parent_st, child_st);
-
-                    Scalar es_site = eps * rel_bl;
-                    Scalar en_site = epn * rel_bl;
-
-                    site_acc_res[s][0] += es_site;
-                    site_acc_res[s][1] += en_site;
-                    site_acc_res[s][2] += ops;
-                    site_acc_res[s][3] += opn;
-
-                    site_acc_avg[s][0] += es_site;
-                    site_acc_avg[s][1] += en_site;
-                    site_acc_avg[s][2] += ops;
-                    site_acc_avg[s][3] += opn;
-
-                    branch_acc_res[t_idx][0] += eps;
-                    branch_acc_res[t_idx][1] += epn;
-                    branch_acc_res[t_idx][2] += ops;
-                    branch_acc_res[t_idx][3] += opn;
-
-                    branch_acc_avg[t_idx][0] += eps;
-                    branch_acc_avg[t_idx][1] += epn;
-                    branch_acc_avg[t_idx][2] += ops;
-                    branch_acc_avg[t_idx][3] += opn;
-                } else if (child_st == -1) {
-                    // Missing / gap: child missing, reduce site scaler by branch length
-                    site_acc_res[s][4] -= bl;
-                    site_acc_avg[s][4] -= bl;
-
-                    // Branch still accumulates self potentials
-                    Scalar eps = metric.EPS(parent_st, parent_st);
-                    Scalar epn = metric.EPN(parent_st, parent_st);
-                    branch_acc_res[t_idx][0] += eps;
-                    branch_acc_res[t_idx][1] += epn;
-                    branch_acc_avg[t_idx][0] += eps;
-                    branch_acc_avg[t_idx][1] += epn;
-                } else if (child_st == -2 && !cand.empty()) {
-                    // Ambiguous character: AVERAGED
-                    Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
-                    for (int8_t c : cand) {
-                        eps_avg += metric.EPS(parent_st, c);
-                        epn_avg += metric.EPN(parent_st, c);
-                        ops_avg += metric.OPS(parent_st, c);
-                        opn_avg += metric.OPN(parent_st, c);
-                    }
-                    Scalar k_cand = static_cast<Scalar>(cand.size());
-                    eps_avg /= k_cand;
-                    epn_avg /= k_cand;
-                    ops_avg /= k_cand;
-                    opn_avg /= k_cand;
-
-                    site_acc_avg[s][0] += eps_avg * rel_bl;
-                    site_acc_avg[s][1] += epn_avg * rel_bl;
-                    site_acc_avg[s][2] += ops_avg;
-                    site_acc_avg[s][3] += opn_avg;
-
-                    branch_acc_avg[t_idx][0] += eps_avg;
-                    branch_acc_avg[t_idx][1] += epn_avg;
-                    branch_acc_avg[t_idx][2] += ops_avg;
-                    branch_acc_avg[t_idx][3] += opn_avg;
-
-                    // RESOLVED: filter to most frequent character at this site
-                    int max_cnt = 0;
-                    for (int8_t c : cand) {
-                        if (site_codon_counts[s][c] > max_cnt) {
-                            max_cnt = site_codon_counts[s][c];
+                if (!use_bitmask_tips) {
+                    std::fill(fallback_counts.begin(), fallback_counts.end(), 0);
+                    for (size_t t = 0; t < num_taxa; ++t) {
+                        if (fallback_tip_candidates[t][rep_s].size() == 1) {
+                            fallback_counts[fallback_tip_candidates[t][rep_s][0]]++;
                         }
                     }
+                }
 
-                    std::vector<int8_t> resolved_cand;
-                    if (max_cnt > 0) {
-                        for (int8_t c : cand) {
-                            if (site_codon_counts[s][c] == max_cnt) {
-                                resolved_cand.push_back(c);
+                for (size_t node_id = 0; node_id < num_nodes; ++node_id) {
+                    if (node_id == static_cast<size_t>(tree.root_id)) continue;
+                    const auto& node = tree.nodes[node_id];
+                    int32_t parent_id = node.parent_id;
+                    if (parent_id < 0) continue;
+
+                    int8_t parent_st = anc_vec[parent_id];
+                    if (parent_st < 0 || parent_st >= S) continue;
+
+                    bool is_tested = is_test_branch[node_id];
+                    int t_idx = node_to_tested_idx[node_id];
+                    Scalar bl = node.branch_length;
+                    Scalar rel_bl = bl / total_tested_length;
+                    SLACBranchSiteAttributes* bsa_ptr = node_bsa_ptrs[node_id];
+
+                    int8_t child_st = -1;
+                    uint64_t full_mask = 0ULL;
+                    uint64_t res_mask = 0ULL;
+                    const std::vector<int8_t>* cand_ptr = nullptr;
+                    std::vector<int8_t> resolved_cand_fb;
+
+                    if (node.is_leaf) {
+                        size_t taxon_idx = leaf_to_taxon[node_id];
+                        if (use_bitmask_tips) {
+                            if (taxon_idx != static_cast<size_t>(-1)) {
+                                full_mask = slac_pat_full_masks[u * num_taxa + taxon_idx];
+                                res_mask = slac_pat_res_masks[u * num_taxa + taxon_idx];
+                            }
+                            int pc = slac_popcount64(full_mask);
+                            if (pc == 1) {
+                                child_st = static_cast<int8_t>(slac_ctz64(full_mask));
+                            } else if (pc == 0) {
+                                child_st = -1;
+                            } else {
+                                child_st = -2;
+                            }
+                        } else {
+                            if (taxon_idx != static_cast<size_t>(-1)) {
+                                cand_ptr = &fallback_tip_candidates[taxon_idx][rep_s];
+                            }
+                            if (cand_ptr && cand_ptr->size() == 1) {
+                                child_st = (*cand_ptr)[0];
+                            } else if (!cand_ptr || cand_ptr->empty()) {
+                                child_st = -1;
+                            } else {
+                                child_st = -2;
                             }
                         }
                     } else {
-                        resolved_cand = cand;
+                        child_st = anc_vec[node_id];
                     }
 
-                    Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
-                    for (int8_t c : resolved_cand) {
-                        eps_res += metric.EPS(parent_st, c);
-                        epn_res += metric.EPN(parent_st, c);
-                        ops_res += metric.OPS(parent_st, c);
-                        opn_res += metric.OPN(parent_st, c);
+                    // Format branch attributes once per unique SLAC column and write to disjoint site slots
+                    if (bsa_ptr) {
+                        std::string bsa_codon = "---";
+                        std::string bsa_aa = "-";
+                        Scalar bsa_syn = 0.0;
+                        Scalar bsa_nsyn = 0.0;
+
+                        if (child_st >= 0 && child_st < S) {
+                            bsa_codon = code.sense_codons[child_st];
+                            bsa_aa = std::string(1, code.sense_codon_aa[child_st]);
+                            bsa_syn = metric.OPS(parent_st, child_st);
+                            bsa_nsyn = metric.OPN(parent_st, child_st);
+                        } else if (child_st == -2 && ((use_bitmask_tips && full_mask != 0ULL) || (!use_bitmask_tips && cand_ptr && !cand_ptr->empty()))) {
+                            if (use_bitmask_tips) {
+                                int first_c = slac_ctz64(full_mask);
+                                bsa_codon = code.sense_codons[first_c];
+                                std::string aa_set;
+                                Scalar s_sum = 0.0, n_sum = 0.0;
+                                uint64_t tmp = full_mask;
+                                int k_cand = 0;
+                                while (tmp) {
+                                    int c = slac_ctz64(tmp);
+                                    tmp &= (tmp - 1);
+                                    char a = code.sense_codon_aa[c];
+                                    if (aa_set.find(a) == std::string::npos) aa_set += a;
+                                    s_sum += metric.OPS(parent_st, c);
+                                    n_sum += metric.OPN(parent_st, c);
+                                    ++k_cand;
+                                }
+                                bsa_aa = std::move(aa_set);
+                                bsa_syn = s_sum / static_cast<Scalar>(k_cand);
+                                bsa_nsyn = n_sum / static_cast<Scalar>(k_cand);
+                            } else {
+                                bsa_codon = code.sense_codons[(*cand_ptr)[0]];
+                                std::string aa_set;
+                                Scalar s_sum = 0.0, n_sum = 0.0;
+                                for (int8_t c : *cand_ptr) {
+                                    char a = code.sense_codon_aa[c];
+                                    if (aa_set.find(a) == std::string::npos) aa_set += a;
+                                    s_sum += metric.OPS(parent_st, c);
+                                    n_sum += metric.OPN(parent_st, c);
+                                }
+                                bsa_aa = std::move(aa_set);
+                                bsa_syn = s_sum / static_cast<Scalar>(cand_ptr->size());
+                                bsa_nsyn = n_sum / static_cast<Scalar>(cand_ptr->size());
+                            }
+                        }
+
+                        if (pat_sites.size() == 1) {
+                            bsa_ptr->codons[rep_s] = std::move(bsa_codon);
+                            bsa_ptr->amino_acids[rep_s] = std::move(bsa_aa);
+                            bsa_ptr->syn_subs[rep_s] = bsa_syn;
+                            bsa_ptr->nonsyn_subs[rep_s] = bsa_nsyn;
+                        } else {
+                            for (size_t s : pat_sites) {
+                                bsa_ptr->codons[s] = bsa_codon;
+                                bsa_ptr->amino_acids[s] = bsa_aa;
+                                bsa_ptr->syn_subs[s] = bsa_syn;
+                                bsa_ptr->nonsyn_subs[s] = bsa_nsyn;
+                            }
+                        }
                     }
-                    Scalar k_res = static_cast<Scalar>(resolved_cand.size());
-                    eps_res /= k_res;
-                    epn_res /= k_res;
-                    ops_res /= k_res;
-                    opn_res /= k_res;
 
-                    site_acc_res[s][0] += eps_res * rel_bl;
-                    site_acc_res[s][1] += epn_res * rel_bl;
-                    site_acc_res[s][2] += ops_res;
-                    site_acc_res[s][3] += opn_res;
+                    if (!is_tested) continue;
 
-                    branch_acc_res[t_idx][0] += eps_res;
-                    branch_acc_res[t_idx][1] += epn_res;
-                    branch_acc_res[t_idx][2] += ops_res;
-                    branch_acc_res[t_idx][3] += opn_res;
+                    if (child_st >= 0 && child_st < S) {
+                        Scalar eps = metric.EPS(parent_st, child_st);
+                        Scalar epn = metric.EPN(parent_st, child_st);
+                        Scalar ops = metric.OPS(parent_st, child_st);
+                        Scalar opn = metric.OPN(parent_st, child_st);
+
+                        Scalar es_site = eps * rel_bl;
+                        Scalar en_site = epn * rel_bl;
+
+                        pat_acc_res[u][0] += es_site;
+                        pat_acc_res[u][1] += en_site;
+                        pat_acc_res[u][2] += ops;
+                        pat_acc_res[u][3] += opn;
+
+                        pat_acc_avg[u][0] += es_site;
+                        pat_acc_avg[u][1] += en_site;
+                        pat_acc_avg[u][2] += ops;
+                        pat_acc_avg[u][3] += opn;
+
+                        local_br_res[t_idx][0] += mult * eps;
+                        local_br_res[t_idx][1] += mult * epn;
+                        local_br_res[t_idx][2] += mult * ops;
+                        local_br_res[t_idx][3] += mult * opn;
+
+                        local_br_avg[t_idx][0] += mult * eps;
+                        local_br_avg[t_idx][1] += mult * epn;
+                        local_br_avg[t_idx][2] += mult * ops;
+                        local_br_avg[t_idx][3] += mult * opn;
+                    } else if (child_st == -1) {
+                        pat_acc_res[u][4] -= bl;
+                        pat_acc_avg[u][4] -= bl;
+
+                        Scalar eps = metric.EPS(parent_st, parent_st);
+                        Scalar epn = metric.EPN(parent_st, parent_st);
+                        local_br_res[t_idx][0] += mult * eps;
+                        local_br_res[t_idx][1] += mult * epn;
+                        local_br_avg[t_idx][0] += mult * eps;
+                        local_br_avg[t_idx][1] += mult * epn;
+                    } else if (child_st == -2) {
+                        Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
+                        Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
+
+                        if (use_bitmask_tips && full_mask != 0ULL) {
+                            int k_cand = 0;
+                            uint64_t tmp = full_mask;
+                            while (tmp) {
+                                int c = slac_ctz64(tmp);
+                                tmp &= (tmp - 1);
+                                eps_avg += metric.EPS(parent_st, c);
+                                epn_avg += metric.EPN(parent_st, c);
+                                ops_avg += metric.OPS(parent_st, c);
+                                opn_avg += metric.OPN(parent_st, c);
+                                ++k_cand;
+                            }
+                            Scalar inv_k = 1.0 / static_cast<Scalar>(k_cand);
+                            eps_avg *= inv_k;
+                            epn_avg *= inv_k;
+                            ops_avg *= inv_k;
+                            opn_avg *= inv_k;
+
+                            int k_res = 0;
+                            tmp = res_mask;
+                            while (tmp) {
+                                int c = slac_ctz64(tmp);
+                                tmp &= (tmp - 1);
+                                eps_res += metric.EPS(parent_st, c);
+                                epn_res += metric.EPN(parent_st, c);
+                                ops_res += metric.OPS(parent_st, c);
+                                opn_res += metric.OPN(parent_st, c);
+                                ++k_res;
+                            }
+                            Scalar inv_kr = 1.0 / static_cast<Scalar>(k_res);
+                            eps_res *= inv_kr;
+                            epn_res *= inv_kr;
+                            ops_res *= inv_kr;
+                            opn_res *= inv_kr;
+                        } else if (cand_ptr && !cand_ptr->empty()) {
+                            for (int8_t c : *cand_ptr) {
+                                eps_avg += metric.EPS(parent_st, c);
+                                epn_avg += metric.EPN(parent_st, c);
+                                ops_avg += metric.OPS(parent_st, c);
+                                opn_avg += metric.OPN(parent_st, c);
+                            }
+                            Scalar inv_k = 1.0 / static_cast<Scalar>(cand_ptr->size());
+                            eps_avg *= inv_k;
+                            epn_avg *= inv_k;
+                            ops_avg *= inv_k;
+                            opn_avg *= inv_k;
+
+                            int max_cnt = 0;
+                            for (int8_t c : *cand_ptr) {
+                                if (fallback_counts[c] > max_cnt) max_cnt = fallback_counts[c];
+                            }
+                            resolved_cand_fb.clear();
+                            if (max_cnt > 0) {
+                                for (int8_t c : *cand_ptr) {
+                                    if (fallback_counts[c] == max_cnt) resolved_cand_fb.push_back(c);
+                                }
+                            } else {
+                                resolved_cand_fb = *cand_ptr;
+                            }
+                            for (int8_t c : resolved_cand_fb) {
+                                eps_res += metric.EPS(parent_st, c);
+                                epn_res += metric.EPN(parent_st, c);
+                                ops_res += metric.OPS(parent_st, c);
+                                opn_res += metric.OPN(parent_st, c);
+                            }
+                            Scalar inv_kr = 1.0 / static_cast<Scalar>(resolved_cand_fb.size());
+                            eps_res *= inv_kr;
+                            epn_res *= inv_kr;
+                            ops_res *= inv_kr;
+                            opn_res *= inv_kr;
+                        } else {
+                            continue;
+                        }
+
+                        pat_acc_avg[u][0] += eps_avg * rel_bl;
+                        pat_acc_avg[u][1] += epn_avg * rel_bl;
+                        pat_acc_avg[u][2] += ops_avg;
+                        pat_acc_avg[u][3] += opn_avg;
+
+                        local_br_avg[t_idx][0] += mult * eps_avg;
+                        local_br_avg[t_idx][1] += mult * epn_avg;
+                        local_br_avg[t_idx][2] += mult * ops_avg;
+                        local_br_avg[t_idx][3] += mult * opn_avg;
+
+                        pat_acc_res[u][0] += eps_res * rel_bl;
+                        pat_acc_res[u][1] += epn_res * rel_bl;
+                        pat_acc_res[u][2] += ops_res;
+                        pat_acc_res[u][3] += opn_res;
+
+                        local_br_res[t_idx][0] += mult * eps_res;
+                        local_br_res[t_idx][1] += mult * epn_res;
+                        local_br_res[t_idx][2] += mult * ops_res;
+                        local_br_res[t_idx][3] += mult * opn_res;
+                    }
                 }
             }
+
+            #pragma omp critical
+            {
+                for (size_t b = 0; b < num_tested; ++b) {
+                    for (int m = 0; m < 4; ++m) {
+                        branch_acc_res[b][m] += local_br_res[b][m];
+                        branch_acc_avg[b][m] += local_br_avg[b][m];
+                    }
+                }
+            }
+        }
+
+        // Expand deduplicated SLAC column accumulators back to sites
+        std::vector<std::array<Scalar, 5>> site_acc_res(num_sites);
+        std::vector<std::array<Scalar, 5>> site_acc_avg(num_sites);
+        for (size_t s = 0; s < num_sites; ++s) {
+            size_t u = site_to_slac_pat[s];
+            site_acc_res[s] = pat_acc_res[u];
+            site_acc_avg[s] = pat_acc_avg[u];
         }
 
         // 4. Normalize and finalize site-level statistics
@@ -1232,119 +1587,123 @@ public:
         if (settings.samples > 0) {
             if (progress_cb) progress_cb("Generating ancestral sequence samples for confidence intervals", 0.75);
 
-            // Precompute conditional likelihood prunings L_node for all patterns
-            // L_node[p][node_id][c] = P(subtree under node_id | node_id = c)
-            std::vector<std::vector<std::vector<Scalar>>> pattern_L(num_patterns, std::vector<std::vector<Scalar>>(num_nodes, std::vector<Scalar>(S, 1.0)));
+            const size_t n_samp = settings.samples;
 
-            for (size_t p = 0; p < num_patterns; ++p) {
-                const auto& pattern = aln.patterns[p];
-                for (int32_t node_id : tree.post_order) {
-                    const auto& node = tree.nodes[node_id];
-                    if (node.is_leaf) {
-                        size_t t_idx = leaf_to_taxon[node_id];
-                        int8_t st = (t_idx != static_cast<size_t>(-1)) ? pattern.states[t_idx] : -1;
-                        if (st >= 0 && st < S) {
-                            for (int c = 0; c < S; ++c) {
-                                pattern_L[p][node_id][c] = (c == st) ? 1.0 : 0.0;
-                            }
-                        } else {
-                            for (int c = 0; c < S; ++c) {
-                                pattern_L[p][node_id][c] = 1.0;
-                            }
-                        }
-                    }
-
-                    if (node_id != tree.root_id) {
-                        const Matrix& P = branch_transition_matrices[node_id];
-                        std::vector<Scalar> val(S, 0.0);
-                        Scalar max_v = 0.0;
-
-                        for (int p_state = 0; p_state < S; ++p_state) {
-                            Scalar sum = 0.0;
-                            for (int c = 0; c < S; ++c) {
-                                sum += P(p_state, c) * pattern_L[p][node_id][c];
-                            }
-                            val[p_state] = sum;
-                            if (sum > max_v) max_v = sum;
-                        }
-
-                        if (max_v > 0.0) {
-                            Scalar scale = 1.0 / max_v;
-                            for (int p_state = 0; p_state < S; ++p_state) {
-                                val[p_state] *= scale;
+            // Precompute conditional likelihood prunings pattern_L[p](c, node_id) in parallel using Eigen BLAS GEMV
+            std::vector<Matrix> pattern_L(num_patterns, Matrix::Ones(S, static_cast<Eigen::Index>(num_nodes)));
+            int n_threads_pl = LikelihoodEngine::optimal_omp_threads(num_patterns, 4, 8);
+            (void)n_threads_pl;
+            #pragma omp parallel num_threads(n_threads_pl) if(num_patterns > 1 && n_threads_pl > 1)
+            {
+                Vector val(S);
+                #pragma omp for schedule(dynamic)
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    const auto& pattern = aln.patterns[p];
+                    Matrix& L_mat = pattern_L[p];
+                    for (int32_t node_id : tree.post_order) {
+                        const auto& node = tree.nodes[node_id];
+                        if (node.is_leaf) {
+                            size_t t_idx = leaf_to_taxon[node_id];
+                            int8_t st = (t_idx != static_cast<size_t>(-1)) ? pattern.states[t_idx] : -1;
+                            Scalar* col_ptr = L_mat.col(node_id).data();
+                            if (st >= 0 && st < S) {
+                                std::fill(col_ptr, col_ptr + S, 0.0);
+                                col_ptr[st] = 1.0;
+                            } else {
+                                std::fill(col_ptr, col_ptr + S, 1.0);
                             }
                         }
 
-                        int32_t parent_id = node.parent_id;
-                        Scalar p_max = 0.0;
-                        for (int p_state = 0; p_state < S; ++p_state) {
-                            pattern_L[p][parent_id][p_state] *= val[p_state];
-                            if (pattern_L[p][parent_id][p_state] > p_max) p_max = pattern_L[p][parent_id][p_state];
-                        }
-                        if (p_max > 0.0 && p_max < 1e-100) {
-                            Scalar p_scale = 1.0 / p_max;
-                            for (int p_state = 0; p_state < S; ++p_state) {
-                                pattern_L[p][parent_id][p_state] *= p_scale;
+                        if (node_id != tree.root_id) {
+                            val.noalias() = branch_transition_matrices[node_id] * L_mat.col(node_id);
+                            Scalar max_v = val.maxCoeff();
+                            if (max_v > 0.0) {
+                                val /= max_v;
+                            }
+
+                            int32_t parent_id = node.parent_id;
+                            L_mat.col(parent_id).array() *= val.array();
+                            Scalar p_max = L_mat.col(parent_id).maxCoeff();
+                            if (p_max > 0.0 && p_max < 1e-100) {
+                                L_mat.col(parent_id) /= p_max;
                             }
                         }
                     }
                 }
             }
 
-            // Storage for sampled values across all replicates:
-            // [site][column] -> vector of sampled values (size = samples)
-            std::vector<std::vector<std::vector<Scalar>>> sample_vals_res(num_sites, std::vector<std::vector<Scalar>>(11, std::vector<Scalar>(settings.samples, 0.0)));
-            std::vector<std::vector<std::vector<Scalar>>> sample_vals_avg(num_sites, std::vector<std::vector<Scalar>>(11, std::vector<Scalar>(settings.samples, 0.0)));
+            // Contiguous storage for sampled values across deduplicated SLAC columns:
+            // index: (u * 11 + col) * n_samp + rep
+            std::vector<Scalar> sample_vals_res(num_slac_pats * 11 * n_samp, 0.0);
+            std::vector<Scalar> sample_vals_avg(num_slac_pats * 11 * n_samp, 0.0);
 
-            #pragma omp parallel
+            auto sample_from_cdf = [](const Scalar* weights, int len, std::mt19937_64& rng, std::vector<Scalar>& cdf) -> int8_t {
+                Scalar tot = 0.0;
+                for (int c = 0; c < len; ++c) {
+                    Scalar w = (weights[c] > 0.0) ? weights[c] : 0.0;
+                    tot += w;
+                    cdf[static_cast<size_t>(c)] = tot;
+                }
+                if (tot <= 0.0) return 0;
+                Scalar r = static_cast<Scalar>(rng() >> 11) * (1.0 / 9007199254740992.0) * tot;
+                auto it = std::upper_bound(cdf.begin(), cdf.begin() + len, r);
+                int idx = static_cast<int>(it - cdf.begin());
+                if (idx >= len) idx = len - 1;
+                return static_cast<int8_t>(idx);
+            };
+
+            int n_threads_rep = LikelihoodEngine::optimal_omp_threads(n_samp, 1, 8);
+            (void)n_threads_rep;
+            #pragma omp parallel num_threads(n_threads_rep) if(n_samp > 1 && n_threads_rep > 1)
             {
+                std::vector<int8_t> sampled_states_pattern(num_patterns * num_nodes, -1);
+                std::vector<int32_t> stack;
+                stack.reserve(num_nodes);
+                Vector weights_vec(S);
+                std::vector<Scalar> cdf(static_cast<size_t>(S), 0.0);
+                std::vector<std::array<Scalar, 5>> s_acc_res(num_slac_pats);
+                std::vector<std::array<Scalar, 5>> s_acc_avg(num_slac_pats);
+                std::vector<int> fallback_counts;
+                std::vector<int8_t> resolved_cand_fb;
+                if (!use_bitmask_tips) fallback_counts.resize(static_cast<size_t>(S), 0);
+
                 #pragma omp for schedule(dynamic)
-                for (size_t rep = 0; rep < settings.samples; ++rep) {
+                for (size_t rep = 0; rep < n_samp; ++rep) {
                     std::mt19937_64 rng(settings.random_seed + static_cast<uint64_t>(rep) * 1000003ULL + 1ULL);
-                    // Sample states for all patterns
-                    std::vector<std::vector<int8_t>> sampled_states_pattern(num_patterns, std::vector<int8_t>(num_nodes, -1));
 
                     for (size_t p = 0; p < num_patterns; ++p) {
-                        // Sample root
-                        std::vector<Scalar> root_weights(S);
-                        for (int c = 0; c < S; ++c) {
-                            root_weights[c] = base_mg94_matrix.pi(c) * pattern_L[p][tree.root_id][c];
-                        }
-                        std::discrete_distribution<int> root_dist(root_weights.begin(), root_weights.end());
-                        sampled_states_pattern[p][tree.root_id] = static_cast<int8_t>(root_dist(rng));
+                        int8_t* p_states = sampled_states_pattern.data() + p * num_nodes;
+                        const Matrix& L_mat = pattern_L[p];
 
-                        // Top-down sample for children
-                        std::vector<int32_t> stack;
+                        weights_vec.array() = base_mg94_matrix.pi.array() * L_mat.col(tree.root_id).array();
+                        p_states[tree.root_id] = sample_from_cdf(weights_vec.data(), S, rng, cdf);
+
+                        stack.clear();
                         stack.push_back(tree.root_id);
                         while (!stack.empty()) {
                             int32_t curr = stack.back();
                             stack.pop_back();
+                            int8_t parent_st = p_states[curr];
 
                             for (int32_t child_id : tree.nodes[curr].children) {
                                 const auto& child_node = tree.nodes[child_id];
-                                int8_t parent_st = sampled_states_pattern[p][curr];
-
                                 if (child_node.is_leaf) {
                                     size_t t_idx = leaf_to_taxon[child_id];
-                                    int8_t st = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
-                                    sampled_states_pattern[p][child_id] = st;
+                                    p_states[child_id] = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
                                 } else {
-                                    const Matrix& P = branch_transition_matrices[child_id];
-                                    std::vector<Scalar> child_weights(S);
-                                    for (int c = 0; c < S; ++c) {
-                                        child_weights[c] = P(parent_st, c) * pattern_L[p][child_id][c];
-                                    }
-                                    std::discrete_distribution<int> child_dist(child_weights.begin(), child_weights.end());
-                                    sampled_states_pattern[p][child_id] = static_cast<int8_t>(child_dist(rng));
+                                    weights_vec.array() = P_T[child_id].col(parent_st).array() * L_mat.col(child_id).array();
+                                    p_states[child_id] = sample_from_cdf(weights_vec.data(), S, rng, cdf);
                                     stack.push_back(child_id);
                                 }
                             }
                         }
                     }
 
-                    // Count substitution events for this sample
-                    std::vector<std::array<Scalar, 5>> s_acc_res(num_sites, {0.0, 0.0, 0.0, 0.0, total_tested_length});
-                    std::vector<std::array<Scalar, 5>> s_acc_avg(num_sites, {0.0, 0.0, 0.0, 0.0, total_tested_length});
+                    // Count substitution events across deduplicated SLAC columns
+                    for (size_t u = 0; u < num_slac_pats; ++u) {
+                        s_acc_res[u] = {0.0, 0.0, 0.0, 0.0, total_tested_length};
+                        s_acc_avg[u] = {0.0, 0.0, 0.0, 0.0, total_tested_length};
+                    }
 
                     for (size_t node_id = 0; node_id < num_nodes; ++node_id) {
                         if (node_id == static_cast<size_t>(tree.root_id) || !is_test_branch[node_id]) continue;
@@ -1353,178 +1712,236 @@ public:
                         if (parent_id < 0) continue;
                         Scalar bl = node.branch_length;
                         Scalar rel_bl = bl / total_tested_length;
+                        const bool is_leaf = node.is_leaf;
+                        size_t t_idx = is_leaf ? leaf_to_taxon[node_id] : static_cast<size_t>(-1);
 
-                        for (size_t s = 0; s < num_sites; ++s) {
-                            size_t p = aln.site_to_pattern[s];
-                            int8_t parent_st = sampled_states_pattern[p][parent_id];
-                            int8_t child_st = sampled_states_pattern[p][node_id];
-
+                        for (size_t u = 0; u < num_slac_pats; ++u) {
+                            const int8_t* p_states = sampled_states_pattern.data() + slac_pat_orig_pat[u] * num_nodes;
+                            int8_t parent_st = p_states[parent_id];
                             if (parent_st < 0 || parent_st >= S) continue;
 
-                            if (node.is_leaf) {
-                                size_t t_idx = leaf_to_taxon[node_id];
-                                const auto& cand = (t_idx != static_cast<size_t>(-1)) ? tip_candidates[t_idx][s] : std::vector<int8_t>{};
-                                if (cand.empty()) {
-                                    child_st = -1;
-                                } else if (cand.size() == 1) {
-                                    child_st = cand[0];
-                                } else {
-                                    child_st = -2;
-                                }
+                            if (is_leaf) {
+                                int8_t child_st = -1;
+                                if (use_bitmask_tips) {
+                                    uint64_t full_mask = (t_idx != static_cast<size_t>(-1)) ? slac_pat_full_masks[u * num_taxa + t_idx] : 0ULL;
+                                    int pc = slac_popcount64(full_mask);
+                                    if (pc == 0) {
+                                        s_acc_res[u][4] -= bl;
+                                        s_acc_avg[u][4] -= bl;
+                                    } else if (pc == 1) {
+                                        child_st = static_cast<int8_t>(slac_ctz64(full_mask));
+                                        Scalar eps = metric.EPS(parent_st, child_st);
+                                        Scalar epn = metric.EPN(parent_st, child_st);
+                                        Scalar ops = metric.OPS(parent_st, child_st);
+                                        Scalar opn = metric.OPN(parent_st, child_st);
 
-                                if (child_st >= 0 && child_st < S) {
-                                    Scalar eps = metric.EPS(parent_st, child_st);
-                                    Scalar epn = metric.EPN(parent_st, child_st);
-                                    Scalar ops = metric.OPS(parent_st, child_st);
-                                    Scalar opn = metric.OPN(parent_st, child_st);
+                                        s_acc_res[u][0] += eps * rel_bl;
+                                        s_acc_res[u][1] += epn * rel_bl;
+                                        s_acc_res[u][2] += ops;
+                                        s_acc_res[u][3] += opn;
 
-                                    s_acc_res[s][0] += eps * rel_bl;
-                                    s_acc_res[s][1] += epn * rel_bl;
-                                    s_acc_res[s][2] += ops;
-                                    s_acc_res[s][3] += opn;
-
-                                    s_acc_avg[s][0] += eps * rel_bl;
-                                    s_acc_avg[s][1] += epn * rel_bl;
-                                    s_acc_avg[s][2] += ops;
-                                    s_acc_avg[s][3] += opn;
-                                } else if (child_st == -1) {
-                                    s_acc_res[s][4] -= bl;
-                                    s_acc_avg[s][4] -= bl;
-                                } else {
-                                    // Ambiguous tip in sample
-                                    Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
-                                    int max_cnt = 0;
-                                    for (int8_t c : cand) {
-                                        eps_avg += metric.EPS(parent_st, c);
-                                        epn_avg += metric.EPN(parent_st, c);
-                                        ops_avg += metric.OPS(parent_st, c);
-                                        opn_avg += metric.OPN(parent_st, c);
-                                        if (site_codon_counts[s][c] > max_cnt) {
-                                            max_cnt = site_codon_counts[s][c];
+                                        s_acc_avg[u][0] += eps * rel_bl;
+                                        s_acc_avg[u][1] += epn * rel_bl;
+                                        s_acc_avg[u][2] += ops;
+                                        s_acc_avg[u][3] += opn;
+                                    } else {
+                                        Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
+                                        uint64_t tmp = full_mask;
+                                        while (tmp) {
+                                            int c = slac_ctz64(tmp);
+                                            tmp &= (tmp - 1);
+                                            eps_avg += metric.EPS(parent_st, c);
+                                            epn_avg += metric.EPN(parent_st, c);
+                                            ops_avg += metric.OPS(parent_st, c);
+                                            opn_avg += metric.OPN(parent_st, c);
                                         }
+                                        Scalar inv_k = 1.0 / static_cast<Scalar>(pc);
+                                        s_acc_avg[u][0] += (eps_avg * inv_k) * rel_bl;
+                                        s_acc_avg[u][1] += (epn_avg * inv_k) * rel_bl;
+                                        s_acc_avg[u][2] += ops_avg * inv_k;
+                                        s_acc_avg[u][3] += opn_avg * inv_k;
+
+                                        uint64_t res_mask = slac_pat_res_masks[u * num_taxa + t_idx];
+                                        int kr = slac_popcount64(res_mask);
+                                        Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
+                                        tmp = res_mask;
+                                        while (tmp) {
+                                            int c = slac_ctz64(tmp);
+                                            tmp &= (tmp - 1);
+                                            eps_res += metric.EPS(parent_st, c);
+                                            epn_res += metric.EPN(parent_st, c);
+                                            ops_res += metric.OPS(parent_st, c);
+                                            opn_res += metric.OPN(parent_st, c);
+                                        }
+                                        Scalar inv_kr = 1.0 / static_cast<Scalar>(kr);
+                                        s_acc_res[u][0] += (eps_res * inv_kr) * rel_bl;
+                                        s_acc_res[u][1] += (epn_res * inv_kr) * rel_bl;
+                                        s_acc_res[u][2] += ops_res * inv_kr;
+                                        s_acc_res[u][3] += opn_res * inv_kr;
                                     }
-                                    eps_avg /= cand.size();
-                                    epn_avg /= cand.size();
-                                    ops_avg /= cand.size();
-                                    opn_avg /= cand.size();
+                                } else {
+                                    size_t rep_s = slac_pat_sites[u][0];
+                                    const auto& cand = (t_idx != static_cast<size_t>(-1)) ? fallback_tip_candidates[t_idx][rep_s] : std::vector<int8_t>{};
+                                    if (cand.empty()) {
+                                        s_acc_res[u][4] -= bl;
+                                        s_acc_avg[u][4] -= bl;
+                                    } else if (cand.size() == 1) {
+                                        child_st = cand[0];
+                                        Scalar eps = metric.EPS(parent_st, child_st);
+                                        Scalar epn = metric.EPN(parent_st, child_st);
+                                        Scalar ops = metric.OPS(parent_st, child_st);
+                                        Scalar opn = metric.OPN(parent_st, child_st);
 
-                                    s_acc_avg[s][0] += eps_avg * rel_bl;
-                                    s_acc_avg[s][1] += epn_avg * rel_bl;
-                                    s_acc_avg[s][2] += ops_avg;
-                                    s_acc_avg[s][3] += opn_avg;
+                                        s_acc_res[u][0] += eps * rel_bl;
+                                        s_acc_res[u][1] += epn * rel_bl;
+                                        s_acc_res[u][2] += ops;
+                                        s_acc_res[u][3] += opn;
 
-                                    std::vector<int8_t> resolved_cand;
-                                    if (max_cnt > 0) {
-                                        for (int8_t c : cand) {
-                                            if (site_codon_counts[s][c] == max_cnt) {
-                                                resolved_cand.push_back(c);
+                                        s_acc_avg[u][0] += eps * rel_bl;
+                                        s_acc_avg[u][1] += epn * rel_bl;
+                                        s_acc_avg[u][2] += ops;
+                                        s_acc_avg[u][3] += opn;
+                                    } else {
+                                        std::fill(fallback_counts.begin(), fallback_counts.end(), 0);
+                                        for (size_t tt = 0; tt < num_taxa; ++tt) {
+                                            if (fallback_tip_candidates[tt][rep_s].size() == 1) {
+                                                fallback_counts[fallback_tip_candidates[tt][rep_s][0]]++;
                                             }
                                         }
-                                    } else {
-                                        resolved_cand = cand;
-                                    }
+                                        Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
+                                        int max_cnt = 0;
+                                        for (int8_t c : cand) {
+                                            eps_avg += metric.EPS(parent_st, c);
+                                            epn_avg += metric.EPN(parent_st, c);
+                                            ops_avg += metric.OPS(parent_st, c);
+                                            opn_avg += metric.OPN(parent_st, c);
+                                            if (fallback_counts[c] > max_cnt) max_cnt = fallback_counts[c];
+                                        }
+                                        Scalar inv_k = 1.0 / static_cast<Scalar>(cand.size());
+                                        s_acc_avg[u][0] += (eps_avg * inv_k) * rel_bl;
+                                        s_acc_avg[u][1] += (epn_avg * inv_k) * rel_bl;
+                                        s_acc_avg[u][2] += ops_avg * inv_k;
+                                        s_acc_avg[u][3] += opn_avg * inv_k;
 
-                                    Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
-                                    for (int8_t c : resolved_cand) {
-                                        eps_res += metric.EPS(parent_st, c);
-                                        epn_res += metric.EPN(parent_st, c);
-                                        ops_res += metric.OPS(parent_st, c);
-                                        opn_res += metric.OPN(parent_st, c);
+                                        resolved_cand_fb.clear();
+                                        if (max_cnt > 0) {
+                                            for (int8_t c : cand) {
+                                                if (fallback_counts[c] == max_cnt) resolved_cand_fb.push_back(c);
+                                            }
+                                        } else {
+                                            resolved_cand_fb = cand;
+                                        }
+                                        Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
+                                        for (int8_t c : resolved_cand_fb) {
+                                            eps_res += metric.EPS(parent_st, c);
+                                            epn_res += metric.EPN(parent_st, c);
+                                            ops_res += metric.OPS(parent_st, c);
+                                            opn_res += metric.OPN(parent_st, c);
+                                        }
+                                        Scalar inv_kr = 1.0 / static_cast<Scalar>(resolved_cand_fb.size());
+                                        s_acc_res[u][0] += (eps_res * inv_kr) * rel_bl;
+                                        s_acc_res[u][1] += (epn_res * inv_kr) * rel_bl;
+                                        s_acc_res[u][2] += ops_res * inv_kr;
+                                        s_acc_res[u][3] += opn_res * inv_kr;
                                     }
-                                    Scalar k_res = static_cast<Scalar>(resolved_cand.size());
-                                    eps_res /= k_res;
-                                    epn_res /= k_res;
-                                    ops_res /= k_res;
-                                    opn_res /= k_res;
-
-                                    s_acc_res[s][0] += eps_res * rel_bl;
-                                    s_acc_res[s][1] += epn_res * rel_bl;
-                                    s_acc_res[s][2] += ops_res;
-                                    s_acc_res[s][3] += opn_res;
                                 }
                             } else {
+                                int8_t child_st = p_states[node_id];
                                 if (child_st >= 0 && child_st < S) {
                                     Scalar eps = metric.EPS(parent_st, child_st);
                                     Scalar epn = metric.EPN(parent_st, child_st);
                                     Scalar ops = metric.OPS(parent_st, child_st);
                                     Scalar opn = metric.OPN(parent_st, child_st);
 
-                                    s_acc_res[s][0] += eps * rel_bl;
-                                    s_acc_res[s][1] += epn * rel_bl;
-                                    s_acc_res[s][2] += ops;
-                                    s_acc_res[s][3] += opn;
+                                    s_acc_res[u][0] += eps * rel_bl;
+                                    s_acc_res[u][1] += epn * rel_bl;
+                                    s_acc_res[u][2] += ops;
+                                    s_acc_res[u][3] += opn;
 
-                                    s_acc_avg[s][0] += eps * rel_bl;
-                                    s_acc_avg[s][1] += epn * rel_bl;
-                                    s_acc_avg[s][2] += ops;
-                                    s_acc_avg[s][3] += opn;
+                                    s_acc_avg[u][0] += eps * rel_bl;
+                                    s_acc_avg[u][1] += epn * rel_bl;
+                                    s_acc_avg[u][2] += ops;
+                                    s_acc_avg[u][3] += opn;
                                 }
                             }
                         }
                     }
 
-                    // Evaluate statistics for this sample
-                    for (size_t s = 0; s < num_sites; ++s) {
-                        auto r_res = finalize_site_stats(s_acc_res[s], s);
-                        auto r_avg = finalize_site_stats(s_acc_avg[s], s);
+                    // Store statistics per deduplicated SLAC column for this replicate
+                    for (size_t u = 0; u < num_slac_pats; ++u) {
+                        auto r_res = finalize_site_stats(s_acc_res[u], 0);
+                        auto r_avg = finalize_site_stats(s_acc_avg[u], 0);
+                        const size_t base = u * 11 * n_samp + rep;
 
-                        sample_vals_res[s][0][rep] = r_res.ES;
-                        sample_vals_res[s][1][rep] = r_res.EN;
-                        sample_vals_res[s][2][rep] = r_res.S;
-                        sample_vals_res[s][3][rep] = r_res.N;
-                        sample_vals_res[s][4][rep] = r_res.P_S;
-                        sample_vals_res[s][5][rep] = r_res.dS;
-                        sample_vals_res[s][6][rep] = r_res.dN;
-                        sample_vals_res[s][7][rep] = r_res.dN_minus_dS;
-                        sample_vals_res[s][8][rep] = r_res.p_positive;
-                        sample_vals_res[s][9][rep] = r_res.p_negative;
-                        sample_vals_res[s][10][rep] = r_res.total_branch_length;
+                        sample_vals_res[base + 0 * n_samp] = r_res.ES;
+                        sample_vals_res[base + 1 * n_samp] = r_res.EN;
+                        sample_vals_res[base + 2 * n_samp] = r_res.S;
+                        sample_vals_res[base + 3 * n_samp] = r_res.N;
+                        sample_vals_res[base + 4 * n_samp] = r_res.P_S;
+                        sample_vals_res[base + 5 * n_samp] = r_res.dS;
+                        sample_vals_res[base + 6 * n_samp] = r_res.dN;
+                        sample_vals_res[base + 7 * n_samp] = r_res.dN_minus_dS;
+                        sample_vals_res[base + 8 * n_samp] = r_res.p_positive;
+                        sample_vals_res[base + 9 * n_samp] = r_res.p_negative;
+                        sample_vals_res[base + 10 * n_samp] = r_res.total_branch_length;
 
-                        sample_vals_avg[s][0][rep] = r_avg.ES;
-                        sample_vals_avg[s][1][rep] = r_avg.EN;
-                        sample_vals_avg[s][2][rep] = r_avg.S;
-                        sample_vals_avg[s][3][rep] = r_avg.N;
-                        sample_vals_avg[s][4][rep] = r_avg.P_S;
-                        sample_vals_avg[s][5][rep] = r_avg.dS;
-                        sample_vals_avg[s][6][rep] = r_avg.dN;
-                        sample_vals_avg[s][7][rep] = r_avg.dN_minus_dS;
-                        sample_vals_avg[s][8][rep] = r_avg.p_positive;
-                        sample_vals_avg[s][9][rep] = r_avg.p_negative;
-                        sample_vals_avg[s][10][rep] = r_avg.total_branch_length;
+                        sample_vals_avg[base + 0 * n_samp] = r_avg.ES;
+                        sample_vals_avg[base + 1 * n_samp] = r_avg.EN;
+                        sample_vals_avg[base + 2 * n_samp] = r_avg.S;
+                        sample_vals_avg[base + 3 * n_samp] = r_avg.N;
+                        sample_vals_avg[base + 4 * n_samp] = r_avg.P_S;
+                        sample_vals_avg[base + 5 * n_samp] = r_avg.dS;
+                        sample_vals_avg[base + 6 * n_samp] = r_avg.dN;
+                        sample_vals_avg[base + 7 * n_samp] = r_avg.dN_minus_dS;
+                        sample_vals_avg[base + 8 * n_samp] = r_avg.p_positive;
+                        sample_vals_avg[base + 9 * n_samp] = r_avg.p_negative;
+                        sample_vals_avg[base + 10 * n_samp] = r_avg.total_branch_length;
                     }
                 }
             }
 
-            // Continuous quantile calculation (Type 7 / HyPhy stats.Quantile)
-            auto calc_quantile = [](std::vector<Scalar>& v, double q) -> Scalar {
-                if (v.empty()) return 0.0;
-                std::sort(v.begin(), v.end());
-                if (v.size() == 1) return v[0];
-                double idx = q * (v.size() - 1);
+            // Parallel quantile computation over deduplicated SLAC columns
+            auto calc_sorted_quantile = [](const Scalar* v, size_t len, double q) -> Scalar {
+                if (len == 0) return 0.0;
+                if (len == 1) return v[0];
+                double idx = q * static_cast<double>(len - 1);
                 size_t lo = static_cast<size_t>(std::floor(idx));
                 size_t hi = static_cast<size_t>(std::ceil(idx));
-                double w = idx - lo;
+                double w = idx - static_cast<double>(lo);
                 return (1.0 - w) * v[lo] + w * v[hi];
             };
 
-            for (size_t s = 0; s < num_sites; ++s) {
-                res.resolved_sites[s].quantiles_2_5.resize(11);
-                res.resolved_sites[s].quantiles_median.resize(11);
-                res.resolved_sites[s].quantiles_97_5.resize(11);
+            std::vector<std::array<Scalar, 11>> pat_q25_res(num_slac_pats), pat_qmed_res(num_slac_pats), pat_q975_res(num_slac_pats);
+            std::vector<std::array<Scalar, 11>> pat_q25_avg(num_slac_pats), pat_qmed_avg(num_slac_pats), pat_q975_avg(num_slac_pats);
 
-                res.averaged_sites[s].quantiles_2_5.resize(11);
-                res.averaged_sites[s].quantiles_median.resize(11);
-                res.averaged_sites[s].quantiles_97_5.resize(11);
-
+            int n_threads_q = LikelihoodEngine::optimal_omp_threads(num_slac_pats, 4, 8);
+            (void)n_threads_q;
+            #pragma omp parallel for schedule(static) num_threads(n_threads_q) if(num_slac_pats > 1 && n_threads_q > 1)
+            for (size_t u = 0; u < num_slac_pats; ++u) {
                 for (size_t col = 0; col < 11; ++col) {
-                    res.resolved_sites[s].quantiles_2_5[col] = calc_quantile(sample_vals_res[s][col], 0.025);
-                    res.resolved_sites[s].quantiles_median[col] = calc_quantile(sample_vals_res[s][col], 0.50);
-                    res.resolved_sites[s].quantiles_97_5[col] = calc_quantile(sample_vals_res[s][col], 0.975);
+                    Scalar* r_ptr = sample_vals_res.data() + (u * 11 + col) * n_samp;
+                    std::sort(r_ptr, r_ptr + n_samp);
+                    pat_q25_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.025);
+                    pat_qmed_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.50);
+                    pat_q975_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.975);
 
-                    res.averaged_sites[s].quantiles_2_5[col] = calc_quantile(sample_vals_avg[s][col], 0.025);
-                    res.averaged_sites[s].quantiles_median[col] = calc_quantile(sample_vals_avg[s][col], 0.50);
-                    res.averaged_sites[s].quantiles_97_5[col] = calc_quantile(sample_vals_avg[s][col], 0.975);
+                    Scalar* a_ptr = sample_vals_avg.data() + (u * 11 + col) * n_samp;
+                    std::sort(a_ptr, a_ptr + n_samp);
+                    pat_q25_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.025);
+                    pat_qmed_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.50);
+                    pat_q975_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.975);
                 }
+            }
+
+            for (size_t s = 0; s < num_sites; ++s) {
+                size_t u = site_to_slac_pat[s];
+                res.resolved_sites[s].quantiles_2_5.assign(pat_q25_res[u].begin(), pat_q25_res[u].end());
+                res.resolved_sites[s].quantiles_median.assign(pat_qmed_res[u].begin(), pat_qmed_res[u].end());
+                res.resolved_sites[s].quantiles_97_5.assign(pat_q975_res[u].begin(), pat_q975_res[u].end());
+
+                res.averaged_sites[s].quantiles_2_5.assign(pat_q25_avg[u].begin(), pat_q25_avg[u].end());
+                res.averaged_sites[s].quantiles_median.assign(pat_qmed_avg[u].begin(), pat_qmed_avg[u].end());
+                res.averaged_sites[s].quantiles_97_5.assign(pat_q975_avg[u].begin(), pat_q975_avg[u].end());
             }
         }
 

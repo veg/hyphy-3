@@ -180,7 +180,8 @@ public:
         MG94Parameters params = MG94Parameters{},
         ContrastFELSettings s = ContrastFELSettings{},
         std::vector<Scalar> grp_om = {},
-        Scalar bg_om = -1.0
+        Scalar bg_om = -1.0,
+        bool init_matrices = true
     )
         : tree(std::move(t)), aln(std::move(a)), base_params(params), settings(std::move(s)),
           group_omegas(std::move(grp_om)), background_omega(bg_om) {
@@ -188,7 +189,9 @@ public:
         q_value_threshold = settings.q_value_threshold;
         shrinkage_lambda = settings.shrinkage_lambda;
         prepare_branch_partitions();
-        prepare_branch_lengths();
+        if (init_matrices) {
+            prepare_branch_lengths();
+        }
     }
 
     void prepare_branch_partitions() {
@@ -502,7 +505,7 @@ public:
         base_p.theta_GT = gtr_res.params.theta_GT;
 
         // Partition branches beforehand so Phase 2 MG94 fits partitioned group omegas
-        ContrastFELAnalyzer part_probe(gtr_res.tree, aln, base_p, settings);
+        ContrastFELAnalyzer part_probe(gtr_res.tree, aln, base_p, settings, {}, -1.0, false);
         std::vector<bool> is_group0(gtr_res.tree.num_nodes(), false);
         bool has_group0 = false, has_other = false;
         for (const auto& node : gtr_res.tree.nodes) {
@@ -592,8 +595,64 @@ public:
         }
     }
 
+    struct ContrastFELThreadWorkspace {
+        std::vector<Vector> node_L;
+        std::vector<double> node_scale;
+        std::vector<int8_t> exact_st;
+        Vector spec_tmp;
+        Vector spec_msg;
+        std::vector<Matrix> P_branches;
+        std::vector<std::array<Matrix, 3>> P_bridges;
+        std::vector<MG94Matrix> mg_slots;
+        std::vector<Scalar> cached_a;
+        std::vector<Scalar> cached_b;
+        std::vector<uint8_t> has_cached;
+        std::vector<int> slot_map;
+        std::vector<Scalar> target_a;
+        std::vector<Scalar> target_b;
+        std::vector<Scalar> b_rates;
+
+        void init(size_t num_nodes, size_t num_bridges, int S, size_t K, bool has_bg) {
+            const size_t num_slots = K + (has_bg ? 1 : 0);
+            if (node_L.size() != num_nodes || (num_nodes > 0 && node_L[0].size() != S)) {
+                node_L.assign(num_nodes, Vector::Zero(S));
+                node_scale.assign(num_nodes, 0.0);
+                exact_st.assign(num_nodes, -1);
+                spec_tmp.resize(S);
+                spec_msg.resize(S);
+                P_branches.resize(num_nodes);
+            }
+            if (P_bridges.size() != num_bridges) {
+                P_bridges.resize(num_bridges);
+            }
+            if (mg_slots.size() != num_slots) {
+                mg_slots.resize(num_slots);
+                cached_a.assign(num_slots, -1.0);
+                cached_b.assign(num_slots, -1.0);
+                has_cached.assign(num_slots, 0);
+                slot_map.assign(num_slots, 0);
+                target_a.assign(num_slots, 0.0);
+                target_b.assign(num_slots, 0.0);
+            }
+            if (b_rates.size() != K) {
+                b_rates.assign(K, 0.0);
+            }
+        }
+    };
+
     // Single site optimization with Empirical Bayes Ridge Shrinkage
     ContrastSiteResult analyze_pattern(size_t p_idx, const std::vector<size_t>& leaf_to_taxon) const {
+        ContrastFELThreadWorkspace local_ws;
+        const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+        local_ws.init(tree.num_nodes(), tree.bridges.size(), gcode.num_sense_codons, testable_groups.size(), has_background);
+        return analyze_pattern(p_idx, leaf_to_taxon, local_ws);
+    }
+
+    ContrastSiteResult analyze_pattern(
+        size_t p_idx,
+        const std::vector<size_t>& leaf_to_taxon,
+        ContrastFELThreadWorkspace& ws
+    ) const {
         const auto& pattern = aln.patterns[p_idx];
         const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
         int S = gcode.num_sense_codons;
@@ -632,63 +691,103 @@ public:
             return res;
         }
 
-        std::vector<Vector> thread_node_L(tree.num_nodes(), Vector::Zero(S));
-        std::vector<double> thread_node_scale(tree.num_nodes(), 0.0);
-        std::vector<Matrix> P_branches(tree.num_nodes());
-        std::vector<std::array<Matrix, 3>> P_bridges(tree.bridges.size());
-
-        // Pre-allocate matrices per group
-        std::vector<MG94Matrix> mg_groups(K);
-        MG94Matrix mg_bg;
+        ws.init(tree.num_nodes(), tree.bridges.size(), S, K, has_background);
+        const size_t num_active = K + (has_background ? 1 : 0);
 
         auto eval_pattern_lnl = [&](Scalar a, const std::vector<Scalar>& b_rates, Scalar b_bg) -> Scalar {
+            Scalar max_b = has_background ? b_bg : Scalar(0.0);
             for (size_t k = 0; k < K; ++k) {
-                MG94Parameters p_k = base_params;
-                p_k.alpha = a;
-                p_k.beta = b_rates[k];
-                mg_groups[k].update(p_k, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                if (b_rates[k] > max_b) max_b = b_rates[k];
             }
+            // Only factor out alpha when alpha is well-conditioned away from 0.0 lower bound
+            const bool use_omega_scale = (a >= std::max<Scalar>(1e-4, 1e-6 * max_b));
+            const Scalar bl_mult = use_omega_scale ? a : Scalar(1.0);
 
+            for (size_t k = 0; k < K; ++k) {
+                ws.target_a[k] = use_omega_scale ? Scalar(1.0) : a;
+                ws.target_b[k] = use_omega_scale ? (b_rates[k] / a) : b_rates[k];
+            }
             if (has_background) {
-                MG94Parameters p_bg = base_params;
-                p_bg.alpha = a;
-                p_bg.beta = b_bg;
-                mg_bg.update(p_bg, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                ws.target_a[K] = use_omega_scale ? Scalar(1.0) : a;
+                ws.target_b[K] = use_omega_scale ? (b_bg / a) : b_bg;
             }
 
-            auto model_for_node = [&](int32_t nid) -> const MG94Matrix& {
+            // Deduplicate identical (alpha, beta) rates across groups (Overall Null, Grid, Pairwise Ties)
+            // and skip MG94Matrix::update whenever the slot already holds that pair
+            for (size_t k = 0; k < num_active; ++k) {
+                int dup_slot = -1;
+                for (size_t j = 0; j < k; ++j) {
+                    if (std::abs(ws.target_a[k] - ws.target_a[j]) <= 1e-12 &&
+                        std::abs(ws.target_b[k] - ws.target_b[j]) <= 1e-12) {
+                        dup_slot = ws.slot_map[j];
+                        break;
+                    }
+                }
+                if (dup_slot >= 0) {
+                    ws.slot_map[k] = dup_slot;
+                } else {
+                    const size_t slot = k;
+                    ws.slot_map[k] = static_cast<int>(slot);
+                    if (!ws.has_cached[slot] ||
+                        std::abs(ws.cached_a[slot] - ws.target_a[k]) > 1e-12 ||
+                        std::abs(ws.cached_b[slot] - ws.target_b[k]) > 1e-12) {
+                        MG94Parameters p_k = base_params;
+                        p_k.alpha = ws.target_a[k];
+                        p_k.beta = ws.target_b[k];
+                        ws.mg_slots[slot].update(p_k, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+                        ws.cached_a[slot] = ws.target_a[k];
+                        ws.cached_b[slot] = ws.target_b[k];
+                        ws.has_cached[slot] = 1;
+                    }
+                }
+            }
+
+            auto slot_for_node = [&](int32_t nid) -> const MG94Matrix& {
                 int gid = (nid >= 0 && static_cast<size_t>(nid) < node_group_id.size()) ? node_group_id[nid] : -1;
                 if (gid >= 0 && gid < static_cast<int>(K)) {
-                    return mg_groups[gid];
+                    return ws.mg_slots[static_cast<size_t>(ws.slot_map[static_cast<size_t>(gid)])];
                 } else if (has_background) {
-                    return mg_bg;
+                    return ws.mg_slots[static_cast<size_t>(ws.slot_map[K])];
                 } else {
-                    return mg_groups[0];
+                    return ws.mg_slots[static_cast<size_t>(ws.slot_map[0])];
                 }
             };
 
+            if (tree.bridges.empty()) {
+                auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
+                    slot_for_node(cid).apply_transition_to_vec(
+                        bl_mult * tree.nodes[static_cast<size_t>(cid)].branch_length,
+                        v, leaf_st, ws.spec_tmp, out, 0.0
+                    );
+                };
+                return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
+                    tree, pattern, leaf_to_taxon, ws.mg_slots[0].pi, apply_br,
+                    ws.node_L, ws.node_scale, ws.exact_st, ws.spec_msg
+                );
+            }
+
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
-                    P_branches[node.id] = model_for_node(node.id).transition_matrix(node.branch_length);
+                    slot_for_node(node.id).transition_matrix_into(bl_mult * node.branch_length, ws.P_branches[node.id]);
                 }
             }
 
-            const std::vector<std::array<Matrix, 3>>* p_bridges_ptr = nullptr;
-            if (!tree.bridges.empty()) {
-                for (size_t k = 0; k < tree.bridges.size(); ++k) {
-                    const auto& wb = tree.bridges[k];
-                    int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
-                    const MG94Matrix& mg_br = model_for_node(bid);
-                    for (int r = 0; r < 3; ++r) {
-                        if (wb.weights[r] > 0.0 || r == 0) {
-                            P_bridges[k][r] = mg_br.transition_matrix(wb.branch_lengths[r]);
-                        }
+            for (size_t k = 0; k < tree.bridges.size(); ++k) {
+                const auto& wb = tree.bridges[k];
+                int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
+                const MG94Matrix& mg_br = slot_for_node(bid);
+                for (int r = 0; r < 3; ++r) {
+                    if (wb.weights[r] > 0.0 || r == 0) {
+                        mg_br.transition_matrix_into(bl_mult * wb.branch_lengths[r], ws.P_bridges[k][r]);
+                    } else {
+                        ws.P_bridges[k][r] = Matrix::Identity(S, S);
                     }
                 }
-                p_bridges_ptr = &P_bridges;
             }
 
-            return compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg_groups[0], P_branches, thread_node_L, thread_node_scale, p_bridges_ptr);
+            return compute_pattern_log_likelihood(
+                tree, pattern, leaf_to_taxon, ws.mg_slots[0], ws.P_branches, ws.node_L, ws.node_scale, &ws.P_bridges
+            );
         };
 
         // Ridge Shrinkage Penalty Calculation
@@ -717,12 +816,11 @@ public:
 
         auto obj_alt = [&](const std::vector<Scalar>& x) -> Scalar {
             Scalar a = x[0];
-            std::vector<Scalar> b_rates(K);
-            for (size_t k = 0; k < K; ++k) b_rates[k] = x[1 + k];
+            for (size_t k = 0; k < K; ++k) ws.b_rates[k] = x[1 + k];
             Scalar b_bg = has_background ? x[1 + K] : 1.0;
 
-            Scalar lnl = eval_pattern_lnl(a, b_rates, b_bg);
-            Scalar penalty = calc_shrinkage_penalty(b_rates);
+            Scalar lnl = eval_pattern_lnl(a, ws.b_rates, b_bg);
+            Scalar penalty = calc_shrinkage_penalty(ws.b_rates);
             return -(lnl - penalty);
         };
 
@@ -732,7 +830,7 @@ public:
             for (Scalar cand_b : {0.1, 1.0, 3.0}) {
                 std::vector<Scalar> pt(alt_dim, cand_b);
                 pt[0] = cand_a;
-                grid_pts.push_back(pt);
+                grid_pts.push_back(std::move(pt));
             }
         }
         // Asymmetric points for 2 groups
@@ -754,17 +852,8 @@ public:
             }
         }
 
-        std::vector<Scalar> init_alt(alt_dim, 1.0);
-        Scalar best_grid_score = 1e20;
-        for (const auto& g : grid_pts) {
-            Scalar sc = obj_alt(g);
-            if (sc < best_grid_score) {
-                best_grid_score = sc;
-                init_alt = g;
-            }
-        }
-
-        auto pt_alt = NelderMeadDynamic::minimize(obj_alt, init_alt, lb_alt, ub_alt, 1e-5, 200, grid_pts);
+        std::vector<std::vector<Scalar>> extra_grid(grid_pts.begin() + 1, grid_pts.end());
+        auto pt_alt = NelderMeadDynamic::minimize(obj_alt, grid_pts[0], lb_alt, ub_alt, 1e-5, 200, extra_grid);
         res.alpha = pt_alt.x[0];
         for (size_t k = 0; k < K; ++k) res.beta[k] = pt_alt.x[1 + k];
         if (has_background) res.beta_background = pt_alt.x[1 + K];
@@ -782,9 +871,9 @@ public:
 
         auto obj_null = [&](const std::vector<Scalar>& x) -> Scalar {
             Scalar a = x[0];
-            std::vector<Scalar> b_rates(K, x[1]);
+            std::fill(ws.b_rates.begin(), ws.b_rates.end(), x[1]);
             Scalar b_bg = has_background ? x[2] : 1.0;
-            return -eval_pattern_lnl(a, b_rates, b_bg);
+            return -eval_pattern_lnl(a, ws.b_rates, b_bg);
         };
 
         Scalar avg_beta = 0.0;
@@ -880,19 +969,18 @@ public:
 
                     auto obj_pw = [&](const std::vector<Scalar>& x) -> Scalar {
                         Scalar a = x[0];
-                        std::vector<Scalar> b_rates(K);
                         size_t x_idx = 1;
                         Scalar shared_ij = x[x_idx++];
                         for (size_t k = 0; k < K; ++k) {
                             if (k == i || k == j) {
-                                b_rates[k] = shared_ij;
+                                ws.b_rates[k] = shared_ij;
                             } else {
-                                b_rates[k] = x[x_idx++];
+                                ws.b_rates[k] = x[x_idx++];
                             }
                         }
                         Scalar b_bg = has_background ? x.back() : 1.0;
-                        Scalar lnl = eval_pattern_lnl(a, b_rates, b_bg);
-                        Scalar pen = calc_shrinkage_penalty(b_rates);
+                        Scalar lnl = eval_pattern_lnl(a, ws.b_rates, b_bg);
+                        Scalar pen = calc_shrinkage_penalty(ws.b_rates);
                         return -(lnl - pen);
                     };
 
@@ -1148,25 +1236,39 @@ public:
             }
         }
 
+        const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+        const int S = gcode.num_sense_codons;
+        const size_t num_nodes = tree.num_nodes();
+        const size_t num_bridges = tree.bridges.size();
+        const size_t K = testable_groups.size();
         std::vector<ContrastSiteResult> pattern_results(num_patterns);
 
-        #pragma omp parallel for schedule(dynamic)
-        for (size_t p = 0; p < num_patterns; ++p) {
-            pattern_results[p] = analyze_pattern(p, leaf_to_taxon);
-            pattern_results[p].subs = reconstruct_ancestral_pattern(p, leaf_to_taxon);
+        int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 16);
+        (void)n_threads;
 
-            const auto& r = pattern_results[p];
-            SiteSelectionType type = SiteSelectionType::Neutral;
-            Scalar metric = r.penalized_lrt;
-            std::string detail;
-            if (r.p_value <= p_value_threshold) {
-                type = SiteSelectionType::Significant;
-                detail = "★ LRT = " + SiteVisualizer::format_scalar(metric, 2) + ", p = " + SiteVisualizer::format_pvalue(r.p_value);
-                if (!r.contrast_tag.empty() && r.contrast_tag != "Equal") {
-                    detail += " (" + r.contrast_tag + ")";
+        #pragma omp parallel num_threads(n_threads)
+        {
+            ContrastFELThreadWorkspace ws;
+            ws.init(num_nodes, num_bridges, S, K, has_background);
+
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                pattern_results[p] = analyze_pattern(p, leaf_to_taxon, ws);
+                pattern_results[p].subs = reconstruct_ancestral_pattern(p, leaf_to_taxon);
+
+                const auto& r = pattern_results[p];
+                SiteSelectionType type = SiteSelectionType::Neutral;
+                Scalar metric = r.penalized_lrt;
+                std::string detail;
+                if (r.p_value <= p_value_threshold) {
+                    type = SiteSelectionType::Significant;
+                    detail = "★ LRT = " + SiteVisualizer::format_scalar(metric, 2) + ", p = " + SiteVisualizer::format_pvalue(r.p_value);
+                    if (!r.contrast_tag.empty() && r.contrast_tag != "Equal") {
+                        detail += " (" + r.contrast_tag + ")";
+                    }
                 }
+                viz.record_pattern(p, aln.patterns[p].sites, type, r.p_value, metric, detail);
             }
-            viz.record_pattern(p, aln.patterns[p].sites, type, r.p_value, metric, detail);
         }
 
         viz.finish();

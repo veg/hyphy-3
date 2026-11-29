@@ -261,6 +261,7 @@ public:
         thread_local Matrix U_scaled;
         exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
         U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+        P_out.resize(U_pi.rows(), V_pi.cols());
         P_out.noalias() = U_scaled * V_pi;
         P_out = P_out.cwiseMax(0.0);
     }
@@ -271,11 +272,13 @@ public:
         thread_local Matrix U_scaled;
         exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
         U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+        P_out.resize(U_pi.rows(), V_pi.cols());
         P_out.noalias() = U_scaled * V_pi;
         P_out = P_out.cwiseMax(0.0);
 
         d_lambda = ((dtau_dt * eigenvalues.array()) * exp_lambda.array()).matrix();
         U_scaled.noalias() = U_pi * d_lambda.asDiagonal();
+        dP_out.resize(U_pi.rows(), V_pi.cols());
         dP_out.noalias() = U_scaled * V_pi;
     }
 
@@ -394,6 +397,102 @@ struct Vector61Codon : public Eigen::Matrix<Scalar, Eigen::Dynamic, 1, 0, 64, 1>
 
 static constexpr Scalar EXPCM_ALMOST_ZERO = 1e-8;
 
+inline constexpr int8_t expcm_aa_char_to_index(char aa) {
+    switch (aa) {
+        case 'A': return 0;  case 'C': return 1;  case 'D': return 2;  case 'E': return 3;
+        case 'F': return 4;  case 'G': return 5;  case 'H': return 6;  case 'I': return 7;
+        case 'K': return 8;  case 'L': return 9;  case 'M': return 10; case 'N': return 11;
+        case 'P': return 12; case 'Q': return 13; case 'R': return 14; case 'S': return 15;
+        case 'T': return 16; case 'V': return 17; case 'W': return 18; case 'Y': return 19;
+        default:  return -1;
+    }
+}
+
+/**
+ * Precomputed sparse 1-step codon & amino-acid topology for a GeneticCode.
+ * Eliminates dense S^2 scans, string nucleotide parsing, and redundant per-codon pow/log calls.
+ */
+struct ExpCMCodeStructure {
+    struct Edge {
+        int16_t x = 0;
+        int16_t y = 0;
+        int8_t nuc_from = 0;
+        int8_t nuc_to = 0;
+        bool is_syn = false;
+        bool is_ts = false;
+        int8_t aa_x = -1;
+        int8_t aa_y = -1;
+    };
+
+    int code_id = -1;
+    int N = 0;
+    std::vector<std::string> sense_codons;
+    std::vector<char> sense_codon_aa;
+    std::vector<int8_t> codon_aa_idx;
+    std::vector<std::array<int8_t, 3>> codon_nucs;
+    std::vector<Edge> edges;
+
+    static bool is_transition(int8_t nuc_from, int8_t nuc_to) {
+        return (nuc_from == 0 && nuc_to == 2) ||
+               (nuc_from == 2 && nuc_to == 0) ||
+               (nuc_from == 1 && nuc_to == 3) ||
+               (nuc_from == 3 && nuc_to == 1);
+    }
+
+    void build(const GeneticCode& gcode) {
+        code_id = gcode.id;
+        N = gcode.num_sense_codons;
+        sense_codons = gcode.sense_codons;
+        sense_codon_aa = gcode.sense_codon_aa;
+        codon_aa_idx.resize(static_cast<size_t>(N));
+        codon_nucs.resize(static_cast<size_t>(N));
+        for (int x = 0; x < N; ++x) {
+            codon_aa_idx[static_cast<size_t>(x)] = expcm_aa_char_to_index(gcode.sense_codon_aa[static_cast<size_t>(x)]);
+            const std::string& cod = gcode.sense_codons[static_cast<size_t>(x)];
+            codon_nucs[static_cast<size_t>(x)] = {
+                char_to_nuc(cod[0]), char_to_nuc(cod[1]), char_to_nuc(cod[2])
+            };
+        }
+        edges.clear();
+        edges.reserve(static_cast<size_t>(N) * 9);
+        for (int x = 0; x < N; ++x) {
+            int8_t ax = codon_aa_idx[static_cast<size_t>(x)];
+            for (int y = 0; y < N; ++y) {
+                if (x == y) continue;
+                const auto& diff = gcode.diff_matrix[static_cast<size_t>(x)][static_cast<size_t>(y)];
+                if (diff.num_diffs != 1) continue;
+                Edge e;
+                e.x = static_cast<int16_t>(x);
+                e.y = static_cast<int16_t>(y);
+                e.nuc_from = diff.nuc_from;
+                e.nuc_to = diff.nuc_to;
+                e.is_syn = diff.synonymous;
+                e.is_ts = is_transition(diff.nuc_from, diff.nuc_to);
+                e.aa_x = ax;
+                e.aa_y = codon_aa_idx[static_cast<size_t>(y)];
+                edges.push_back(e);
+            }
+        }
+    }
+
+    static const ExpCMCodeStructure& get(const GeneticCode& gcode) {
+        thread_local std::vector<ExpCMCodeStructure> cache;
+        for (const auto& entry : cache) {
+            if (entry.code_id == gcode.id && entry.N == gcode.num_sense_codons &&
+                entry.sense_codons == gcode.sense_codons &&
+                entry.sense_codon_aa == gcode.sense_codon_aa) {
+                return entry;
+            }
+        }
+        if (cache.size() >= 8) {
+            cache.erase(cache.begin());
+        }
+        cache.emplace_back();
+        cache.back().build(gcode);
+        return cache.back();
+    }
+};
+
 /**
  * ExpCM Q Matrix (Mutation Term)
  *
@@ -405,24 +504,16 @@ public:
     Matrix61Codon Q = Matrix61Codon::Zero();
 
     void build(const GeneticCode& gcode, const ExpCMParameters& params) {
-        const int N = static_cast<int>(gcode.num_sense_codons);
+        const auto& topo = ExpCMCodeStructure::get(gcode);
+        const int N = topo.N;
         Q = Matrix61Codon::Zero(N, N);
 
-        for (int x = 0; x < N; ++x) {
-            for (int y = 0; y < N; ++y) {
-                if (x == y) continue;
-
-                const auto& diff = gcode.diff_matrix[x][y];
-                if (diff.num_diffs != 1) continue;
-
-                int8_t nuc_to = diff.nuc_to;
-                Q(x, y) = params.phi(nuc_to);
-
-                int8_t nuc_from = diff.nuc_from;
-                if (is_transition(nuc_from, nuc_to)) {
-                    Q(x, y) *= params.kappa;
-                }
+        for (const auto& e : topo.edges) {
+            Scalar val = params.phi(e.nuc_to);
+            if (e.is_ts) {
+                val *= params.kappa;
             }
+            Q(e.x, e.y) = val;
         }
 
         for (int x = 0; x < N; ++x) {
@@ -432,10 +523,7 @@ public:
 
 private:
     static bool is_transition(int8_t nuc_from, int8_t nuc_to) {
-        return (nuc_from == 0 && nuc_to == 2) ||
-               (nuc_from == 2 && nuc_to == 0) ||
-               (nuc_from == 1 && nuc_to == 3) ||
-               (nuc_from == 3 && nuc_to == 1);
+        return ExpCMCodeStructure::is_transition(nuc_from, nuc_to);
     }
 };
 
@@ -449,44 +537,75 @@ class ExpCMFMatrix {
 public:
     Matrix61Codon F = Matrix61Codon::Zero();
 
+    static inline void compute_aa_table(
+        const Preferences& prefs,
+        size_t site,
+        Scalar beta,
+        Scalar omega,
+        Scalar F_aa[20][20]
+    ) {
+        Scalar pi_beta[20];
+        for (int a = 0; a < 20; ++a) {
+            pi_beta[a] = std::pow(prefs.at(site, static_cast<size_t>(a)), beta);
+        }
+        for (int ax = 0; ax < 20; ++ax) {
+            F_aa[ax][ax] = 1.0;
+            for (int ay = 0; ay < 20; ++ay) {
+                if (ax == ay) continue;
+                Scalar ratio_beta = pi_beta[ax] / pi_beta[ay];
+                if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
+                    F_aa[ax][ay] = omega;
+                } else {
+                    Scalar ln_ratio_beta = std::log(ratio_beta);
+                    F_aa[ax][ay] = omega * (-ln_ratio_beta / (1.0 - ratio_beta));
+                }
+            }
+        }
+    }
+
     void build(const GeneticCode& gcode, const Preferences& prefs,
                size_t site, const ExpCMParameters& params) {
         if (site >= prefs.num_sites()) {
             throw std::out_of_range("Site index out of range");
         }
 
-        const int N = static_cast<int>(gcode.num_sense_codons);
+        const auto& topo = ExpCMCodeStructure::get(gcode);
+        const int N = topo.N;
         F = Matrix61Codon::Ones(N, N);
 
+        Scalar F_aa[20][20];
+        compute_aa_table(prefs, site, params.beta, params.omega, F_aa);
+
         for (int x = 0; x < N; ++x) {
+            int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
+            char aa_x = topo.sense_codon_aa[static_cast<size_t>(x)];
             for (int y = 0; y < N; ++y) {
-                if (x == y) continue;
-
-                char aa_x = gcode.sense_codon_aa[x];
-                char aa_y = gcode.sense_codon_aa[y];
-
-                if (aa_x == aa_y) {
-                    F(x, y) = 1.0;
-                } else {
-                    Scalar pi_x = prefs.at(site, aa_x);
-                    Scalar pi_y = prefs.at(site, aa_y);
-
-                    Scalar ratio = pi_x / pi_y;
-                    Scalar ratio_beta = std::pow(ratio, params.beta);
-
-                    if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
-                        F(x, y) = params.omega;
+                if (x == y) {
+                    F(x, y) = 0.0;
+                    continue;
+                }
+                int8_t ay = topo.codon_aa_idx[static_cast<size_t>(y)];
+                if (ax >= 0 && ay >= 0) {
+                    if (ax == ay) {
+                        F(x, y) = 1.0;
                     } else {
-                        Scalar ln_ratio_beta = std::log(ratio_beta);
-                        Scalar numerator = -ln_ratio_beta;
-                        Scalar denominator = 1.0 - ratio_beta;
-                        F(x, y) = params.omega * (numerator / denominator);
+                        F(x, y) = F_aa[ax][ay];
+                    }
+                } else {
+                    char aa_y = topo.sense_codon_aa[static_cast<size_t>(y)];
+                    if (aa_x == aa_y) {
+                        F(x, y) = 1.0;
+                    } else {
+                        Scalar ratio_beta = std::pow(prefs.at(site, aa_x) / prefs.at(site, aa_y), params.beta);
+                        if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
+                            F(x, y) = params.omega;
+                        } else {
+                            F(x, y) = params.omega * (-std::log(ratio_beta) / (1.0 - ratio_beta));
+                        }
                     }
                 }
             }
         }
-
-        F.diagonal().setZero();
     }
 };
 
@@ -517,6 +636,7 @@ public:
  *   S_r = diag(p_r^{1/2}) P_r diag(p_r^{-1/2})
  * is real symmetric, enabling a single O(N^3) SelfAdjointEigenSolver per site
  * and fast O(N^2) evaluation of P_{r,b}(t_b) = U_pi exp(t_b Λ_r) V_pi across all branches.
+ * Includes an automatic symmetry guard that falls back to matrix exponential when non-reversible.
  */
 struct ExpCMSiteEigen {
     Vector61Codon pi = Vector61Codon::Zero();
@@ -525,6 +645,30 @@ struct ExpCMSiteEigen {
     Vector61Codon eigenvalues = Vector61Codon::Zero();
     Matrix61Codon U_pi = Matrix61Codon::Zero(); // diag(p_r^{-1/2}) V
     Matrix61Codon V_pi = Matrix61Codon::Zero(); // V^T diag(p_r^{1/2})
+    bool is_reversible = true;
+    Matrix61Codon P_fallback = Matrix61Codon::Zero();
+
+    void decompose_symmetric(
+        const Matrix61Codon::Base& S_sym,
+        const Vector61Codon& pi_site,
+        const Vector61Codon& sqrt_p,
+        const Vector61Codon& inv_sqrt_p
+    ) {
+        is_reversible = true;
+        pi = pi_site;
+        sqrt_pi = sqrt_p;
+        inv_sqrt_pi = inv_sqrt_p;
+
+        Eigen::SelfAdjointEigenSolver<Matrix61Codon::Base> solver(S_sym);
+        if (solver.info() != Eigen::Success) {
+            throw std::runtime_error("ExpCM site eigendecomposition failed");
+        }
+
+        eigenvalues = solver.eigenvalues().cwiseMin(0.0);
+        const auto& V = solver.eigenvectors();
+        U_pi = inv_sqrt_pi.asDiagonal() * V;
+        V_pi = V.transpose() * sqrt_pi.asDiagonal();
+    }
 
     void decompose(const Matrix61Codon& P, const Vector61Codon& pi_site) {
         const int N = static_cast<int>(pi_site.size());
@@ -538,23 +682,95 @@ struct ExpCMSiteEigen {
         }
 
         Matrix61Codon::Base S = sqrt_pi.asDiagonal() * P * inv_sqrt_pi.asDiagonal();
-        S = 0.5 * (S + S.transpose());
-
-        Eigen::SelfAdjointEigenSolver<Matrix61Codon::Base> solver(S);
-        if (solver.info() != Eigen::Success) {
-            throw std::runtime_error("ExpCM site eigendecomposition failed");
+        const Scalar asym = (S - S.transpose()).cwiseAbs().maxCoeff();
+        const Scalar scale = std::max<Scalar>(1.0, S.cwiseAbs().maxCoeff());
+        if (asym > Scalar(1e-7) * scale) {
+            is_reversible = false;
+            P_fallback = P;
+            return;
         }
+        is_reversible = true;
+        S = 0.5 * (S + S.transpose());
+        decompose_symmetric(S, pi_site, sqrt_pi, inv_sqrt_pi);
+    }
 
-        eigenvalues = solver.eigenvalues().cwiseMin(0.0);
-        const auto& V = solver.eigenvectors();
-        U_pi = inv_sqrt_pi.asDiagonal() * V;
-        V_pi = V.transpose() * sqrt_pi.asDiagonal();
+    static Matrix61Codon matrix_exp_ss(const Matrix61Codon& M) {
+        const Scalar norm_inf = M.rowwise().lpNorm<1>().maxCoeff();
+        if (norm_inf < 1e-10) {
+            return Matrix61Codon::Identity(M.rows(), M.cols()) + M;
+        }
+        int s = 0;
+        Scalar scale = 1.0;
+        Scalar cur = norm_inf;
+        while (cur > 1.0 && s < 30) {
+            cur *= 0.5;
+            scale *= 0.5;
+            ++s;
+        }
+        Matrix61Codon X = M * scale;
+        Matrix61Codon I = Matrix61Codon::Identity(X.rows(), X.cols());
+        Matrix61Codon X2 = X * X;
+        Matrix61Codon X3 = X2 * X;
+        Matrix61Codon X4 = X3 * X;
+        Matrix61Codon X5 = X4 * X;
+        Matrix61Codon num = 30240.0 * I + 15120.0 * X + 3360.0 * X2 + 420.0 * X3 + 30.0 * X4 + X5;
+        Matrix61Codon den = 30240.0 * I - 15120.0 * X + 3360.0 * X2 - 420.0 * X3 + 30.0 * X4 - X5;
+        Matrix61Codon res = den.inverse() * num;
+        for (int i = 0; i < s; ++i) {
+            res = res * res;
+        }
+        return res;
     }
 
     Matrix61Codon transition_matrix(Scalar branch_length) const {
+        if (!is_reversible) {
+            return matrix_exp_ss(P_fallback * branch_length).cwiseMax(0.0);
+        }
         Vector61Codon exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
         Matrix61Codon P_t = (U_pi * exp_lambda.asDiagonal()) * V_pi;
         return P_t.cwiseMax(0.0);
+    }
+
+    void transition_matrix_into(Scalar branch_length, Matrix& P_out) const {
+        if (!is_reversible) {
+            P_out = matrix_exp_ss(P_fallback * branch_length).cwiseMax(0.0);
+            return;
+        }
+        thread_local Vector61Codon exp_lambda;
+        thread_local Matrix61Codon U_scaled;
+        exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
+        U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+        P_out.resize(U_pi.rows(), V_pi.cols());
+        P_out.noalias() = U_scaled * V_pi;
+        P_out = P_out.cwiseMax(0.0);
+    }
+
+    void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,
+                                 Vector& tmp, Vector& out, Scalar min_floor = 0.0) const {
+        const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
+        if (!is_reversible) {
+            Matrix61Codon P_t = matrix_exp_ss(P_fallback * branch_length).cwiseMax(eff_floor);
+            if (leaf_state >= 0 && leaf_state < P_t.cols()) {
+                out = P_t.col(leaf_state);
+            } else {
+                out.noalias() = P_t * v;
+            }
+            return;
+        }
+        if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
+            tmp = V_pi.col(leaf_state);
+            tmp.array() *= (eigenvalues * branch_length).array().exp();
+            out.noalias() = U_pi * tmp;
+            out = out.cwiseMax(eff_floor);
+            return;
+        }
+        thread_local Matrix61Codon U_scaled;
+        thread_local Matrix61Codon P_scratch;
+        tmp = (eigenvalues * branch_length).array().exp();
+        U_scaled.noalias() = U_pi * tmp.asDiagonal();
+        P_scratch.noalias() = U_scaled * V_pi;
+        P_scratch = P_scratch.cwiseMax(eff_floor);
+        out.noalias() = P_scratch * v;
     }
 };
 

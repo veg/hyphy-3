@@ -353,6 +353,8 @@ public:
         p_settings.shrinkage_prior = settings.shrinkage_prior;
         p_settings.max_bound = settings.max_bound;
         p_settings.fit_global = true;
+        p_settings.compute_property_lrts = false;
+        p_settings.reconstruct_ancestors = false;
         p_settings.test_branches = eff_branches;
         p_settings.test_branch_regex = settings.branch_regex;
         p_settings.test_branch_names = settings.branch_names;
@@ -435,48 +437,19 @@ public:
                 }
                 mss_ll = mss.evaluate_composite_log_l(part, mss_crates, &g_scalers, &g_omegas);
             } else if (mss_nclasses > 1) {
-                std::vector<Scalar> pair_flux = mss.compute_pair_flux_weights(part);
-                std::vector<Scalar> class_flux(mss_nclasses, 0.0);
-                for (size_t p = 0; p < part.pairs.size(); ++p) {
-                    int cid = part.pairs[p].class_id;
-                    if (cid >= 0 && static_cast<size_t>(cid) < mss_nclasses) {
-                        class_flux[cid] += pair_flux[p];
-                    }
-                }
-                int ref_k = static_cast<int>(std::max_element(class_flux.begin(), class_flux.end()) - class_flux.begin());
-                mss_crates.assign(mss_nclasses, 1.0);
-
-                const int n_cycles = (mss_nclasses > 30) ? 2 : 3;
-                const int brent_iters = (mss_nclasses > 30) ? 16 : 24;
                 const Scalar pen_w = std::max<Scalar>(settings.syn_shrinkage, 0.0);
-
-                for (int cyc = 0; cyc < n_cycles; ++cyc) {
-                    for (size_t k = 0; k < mss_nclasses; ++k) {
-                        if (static_cast<int>(k) == ref_k || class_flux[k] <= 1e-12) continue;
-                        Scalar init_r = mss_crates[k];
-                        auto obj_k = [&](Scalar r_val) -> Scalar {
-                            std::vector<Scalar> cand = mss_crates;
-                            cand[k] = r_val;
-                            MSSAnalyzer::normalize_class_rates(cand, MSSNormalization::Flux, -1, class_flux);
-                            Scalar ll = mss.evaluate_composite_log_l(part, cand, &g_scalers, &g_omegas);
-                            Scalar pen = 0.0;
-                            if (pen_w > 0.0) {
-                                for (size_t j = 0; j < mss_nclasses; ++j) {
-                                    Scalar lr = std::log(std::max<Scalar>(cand[j], 1e-5));
-                                    pen += 0.5 * pen_w * lr * lr;
-                                }
-                            }
-                            return -(ll - pen);
-                        };
-                        Scalar lo = std::max<Scalar>(0.05, init_r * 0.2);
-                        Scalar hi = std::min<Scalar>(20.0, std::max<Scalar>(5.0, init_r * 5.0));
-                        auto [best_r, _] = Brent1D::minimize(obj_k, lo, init_r, hi, 2e-3, brent_iters);
-                        mss_crates[k] = best_r;
-                        MSSAnalyzer::normalize_class_rates(mss_crates, MSSNormalization::Flux, -1, class_flux);
-                    }
-                }
-
-                mss_ll = mss.evaluate_composite_log_l(part, mss_crates, &g_scalers, &g_omegas);
+                mss_crates.assign(mss_nclasses, 1.0);
+                mss_ll = mss.fit_partition(
+                    part,
+                    MSSNormalization::Flux,
+                    mss_crates,
+                    g_scalers,
+                    g_omegas,
+                    true,   // fix_omega
+                    4,      // max_cycles
+                    true,   // fix_scaler (keep branch lengths tied to prime.tree)
+                    pen_w
+                );
                 if (mss_ll < mss_base_ll && pen_w == 0.0) {
                     mss_crates.assign(mss_nclasses, 1.0);
                     mss_ll = mss_base_ll;
@@ -526,167 +499,225 @@ public:
         std::vector<std::array<Scalar, 20>> pat_anc_aa_probs(num_patterns);
         std::vector<int> pat_root_codon(num_patterns, 0);
 
-        #pragma omp parallel for schedule(dynamic)
+        PRIMESparseTemplate prime_tpl;
+        prime_tpl.build(
+            prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
+            prime.codon_prop_diffs, code
+        );
+        size_t max_deg = 0;
+        for (const auto& node : tree.nodes) {
+            max_deg = std::max(max_deg, node.children.size());
+        }
+
+        // Cache invariant transition matrices once when no background partition is active (or both equal)
+        bool has_invariant_pat = false;
         for (size_t p = 0; p < num_patterns; ++p) {
-            const size_t rep_site = pattern_rep_site[p];
-            const auto& psr = prime_res.site_results[rep_site];
-
-            Scalar a_pat = std::max<Scalar>(psr.alpha, 1e-4);
-            Scalar b_pat = std::max<Scalar>(psr.beta, 1e-4 * global_omega);
-            Scalar b_bg_pat = std::max<Scalar>(psr.beta_nuisance, 1e-4 * global_omega);
-            std::vector<Scalar> lams_pat(K, 0.0);
-            for (size_t k = 0; k < K && k < psr.properties.size(); ++k) {
-                lams_pat[k] = psr.properties[k].lambda;
+            const auto& psr0 = prime_res.site_results[pattern_rep_site[p]];
+            if (psr0.alpha == 0.0 && psr0.beta == 0.0 && !has_bg) {
+                has_invariant_pat = true;
+                break;
             }
-
-            PRIMEMatrix pm_pat;
-            pm_pat.update(
-                a_pat, b_pat, lams_pat, prime.codon_prop_diffs,
-                prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
-                code, settings.max_bound
-            );
-
-            PRIMEMatrix pm_bg_pat;
-            if (has_bg) {
-                std::vector<Scalar> zero_lams(K, 0.0);
-                pm_bg_pat.update(
-                    a_pat, b_bg_pat, zero_lams, prime.codon_prop_diffs,
+        }
+        std::vector<Matrix> P_br_invariant;
+        Vector pi_invariant;
+        if (has_invariant_pat) {
+            P_br_invariant.assign(num_nodes, Matrix::Identity(S, S));
+            PRIMEMatrix pm_inv;
+            std::vector<Scalar> z_lams(K, 0.0);
+            if (!pm_inv.update_from_template(1e-4, 1e-4 * global_omega, z_lams, prime_tpl, settings.max_bound)) {
+                pm_inv.update(
+                    1e-4, 1e-4 * global_omega, z_lams, prime.codon_prop_diffs,
                     prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
                     code, settings.max_bound
                 );
             }
-
-            std::vector<Matrix> P_br(num_nodes, Matrix::Identity(S, S));
+            pi_invariant = pm_inv.pi;
             for (size_t i = 0; i < num_nodes; ++i) {
-                if (tree.nodes[i].id != tree.root_id) {
-                    // When psr.alpha == psr.beta == 0 (invariant site), use tiny positive branch scaling
-                    // so invariant codon identity propagates sharply while ties break by F3x4 prior
-                    Scalar bl = (psr.alpha == 0.0 && psr.beta == 0.0)
-                        ? (1e-4 * tree.nodes[i].branch_length)
-                        : tree.nodes[i].branch_length;
-                    if (prime.is_test_branch[i] || !has_bg) {
-                        P_br[i] = pm_pat.transition_matrix(bl);
-                    } else {
-                        P_br[i] = pm_bg_pat.transition_matrix(bl);
-                    }
+                if (tree.nodes[i].id != tree.root_id && tree.nodes[i].parent_id != INVALID_INDEX) {
+                    pm_inv.transition_matrix_into(1e-4 * tree.nodes[i].branch_length, P_br_invariant[i]);
                 }
             }
+        }
 
-            // Upward (Inside) pass with stored child messages M_child[cid] = P_br[cid] * L_in[cid]
-            std::vector<Vector> L_in(num_nodes, Vector::Ones(S));
-            std::vector<Vector> M_child(num_nodes, Vector::Ones(S));
+        int n_threads_5 = LikelihoodEngine::optimal_omp_threads(num_patterns, 4, 8);
+        (void)n_threads_5;
+        #pragma omp parallel num_threads(n_threads_5) if(num_patterns > 1 && n_threads_5 > 1)
+        {
+            PRIMEMatrix pm_pat;
+            PRIMEMatrix pm_bg_pat;
+            std::vector<Scalar> lams_pat(K, 0.0);
+            std::vector<Scalar> zero_lams(K, 0.0);
+            std::vector<Matrix> P_br(num_nodes, Matrix::Identity(S, S));
+            std::vector<Vector> L_in(num_nodes, Vector::Zero(S));
+            std::vector<Vector> M_child(num_nodes, Vector::Zero(S));
+            std::vector<Vector> L_out(num_nodes, Vector::Zero(S));
+            std::vector<Vector> prefix(max_deg + 1, Vector::Ones(S));
+            std::vector<Vector> suffix(max_deg + 1, Vector::Ones(S));
+            Vector prod(S), cavity(S), root_post(S), anc_codon_accum(S), post(S);
 
-            for (int32_t nid : tree.post_order) {
-                const auto& node = tree.nodes[nid];
-                if (node.is_leaf) {
-                    size_t t_idx = leaf_to_taxon[nid];
-                    LikelihoodEngine::init_leaf_likelihood(aln.patterns[p], t_idx, S, L_in[nid]);
+            #pragma omp for schedule(dynamic)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                const size_t rep_site = pattern_rep_site[p];
+                const auto& psr = prime_res.site_results[rep_site];
+
+                const Vector* root_pi_ptr = nullptr;
+                const std::vector<Matrix>* p_br_ptr = &P_br;
+
+                if (psr.alpha == 0.0 && psr.beta == 0.0 && !has_bg && has_invariant_pat) {
+                    p_br_ptr = &P_br_invariant;
+                    root_pi_ptr = &pi_invariant;
                 } else {
-                    Vector prod = Vector::Ones(S);
-                    for (int32_t cid : node.children) {
-                        prod.array() *= M_child[cid].array();
-                        Scalar mx = prod.maxCoeff();
-                        if (mx > 0.0 && mx < 1e-100) prod /= mx;
+                    Scalar a_pat = std::max<Scalar>(psr.alpha, 1e-4);
+                    Scalar b_pat = std::max<Scalar>(psr.beta, 1e-4 * global_omega);
+                    Scalar b_bg_pat = std::max<Scalar>(psr.beta_nuisance, 1e-4 * global_omega);
+                    std::fill(lams_pat.begin(), lams_pat.end(), 0.0);
+                    for (size_t k = 0; k < K && k < psr.properties.size(); ++k) {
+                        lams_pat[k] = psr.properties[k].lambda;
                     }
-                    Scalar mx = prod.maxCoeff();
-                    if (mx > 0.0) prod /= mx;
-                    L_in[nid] = prod;
+
+                    if (!pm_pat.update_from_template(a_pat, b_pat, lams_pat, prime_tpl, settings.max_bound)) {
+                        pm_pat.update(
+                            a_pat, b_pat, lams_pat, prime.codon_prop_diffs,
+                            prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
+                            code, settings.max_bound
+                        );
+                    }
+                    if (has_bg) {
+                        if (!pm_bg_pat.update_from_template(a_pat, b_bg_pat, zero_lams, prime_tpl, settings.max_bound)) {
+                            pm_bg_pat.update(
+                                a_pat, b_bg_pat, zero_lams, prime.codon_prop_diffs,
+                                prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
+                                code, settings.max_bound
+                            );
+                        }
+                    }
+
+                    const bool is_inv = (psr.alpha == 0.0 && psr.beta == 0.0);
+                    for (size_t i = 0; i < num_nodes; ++i) {
+                        if (tree.nodes[i].id != tree.root_id && tree.nodes[i].parent_id != INVALID_INDEX) {
+                            Scalar bl = is_inv ? (1e-4 * tree.nodes[i].branch_length) : tree.nodes[i].branch_length;
+                            if (prime.is_test_branch[i] || !has_bg) {
+                                pm_pat.transition_matrix_into(bl, P_br[i]);
+                            } else {
+                                pm_bg_pat.transition_matrix_into(bl, P_br[i]);
+                            }
+                        }
+                    }
+                    root_pi_ptr = &pm_pat.pi;
                 }
 
-                if (nid != tree.root_id) {
-                    M_child[nid] = P_br[nid] * L_in[nid];
-                    Scalar mx = M_child[nid].maxCoeff();
-                    if (mx > 0.0) M_child[nid] /= mx;
+                // Upward (Inside) pass with stored child messages M_child[cid] = P_br[cid] * L_in[cid]
+                for (int32_t nid : tree.post_order) {
+                    const auto& node = tree.nodes[nid];
+                    if (node.is_leaf) {
+                        size_t t_idx = leaf_to_taxon[nid];
+                        LikelihoodEngine::init_leaf_likelihood(aln.patterns[p], t_idx, S, L_in[nid]);
+                    } else {
+                        prod.setOnes();
+                        for (int32_t cid : node.children) {
+                            prod.array() *= M_child[cid].array();
+                            Scalar mx = prod.maxCoeff();
+                            if (mx > 0.0 && mx < 1e-100) prod /= mx;
+                        }
+                        Scalar mx = prod.maxCoeff();
+                        if (mx > 0.0) prod /= mx;
+                        L_in[nid] = prod;
+                    }
+
+                    if (nid != tree.root_id) {
+                        M_child[nid].noalias() = (*p_br_ptr)[nid] * L_in[nid];
+                        Scalar mx = M_child[nid].maxCoeff();
+                        if (mx > 0.0) M_child[nid] /= mx;
+                    }
                 }
+
+                // Downward (Outside) pass via division-free prefix/suffix sibling products
+                L_out[tree.root_id] = *root_pi_ptr;
+
+                for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
+                    int32_t nid = *it;
+                    const auto& node = tree.nodes[nid];
+                    if (node.is_leaf || node.children.empty()) continue;
+
+                    const size_t deg = node.children.size();
+                    prefix[0].setOnes();
+                    suffix[deg].setOnes();
+
+                    for (size_t r = 0; r < deg; ++r) {
+                        prefix[r + 1].array() = prefix[r].array() * M_child[node.children[r]].array();
+                        Scalar mx = prefix[r + 1].maxCoeff();
+                        if (mx > 0.0) prefix[r + 1] /= mx;
+                    }
+                    for (size_t r = deg; r > 0; --r) {
+                        suffix[r - 1].array() = suffix[r].array() * M_child[node.children[r - 1]].array();
+                        Scalar mx = suffix[r - 1].maxCoeff();
+                        if (mx > 0.0) suffix[r - 1] /= mx;
+                    }
+
+                    for (size_t r = 0; r < deg; ++r) {
+                        int32_t cid = node.children[r];
+                        cavity.array() = L_out[nid].array() * prefix[r].array() * suffix[r + 1].array();
+                        Scalar mx_c = cavity.maxCoeff();
+                        if (mx_c > 0.0) cavity /= mx_c;
+
+                        L_out[cid].noalias() = (*p_br_ptr)[cid].transpose() * cavity;
+                        Scalar mx_o = L_out[cid].maxCoeff();
+                        if (mx_o > 0.0) L_out[cid] /= mx_o;
+                    }
+                }
+
+                // Marginal posteriors at root and across internal nodes on the tested partition
+                root_post.array() = L_out[tree.root_id].array() * L_in[tree.root_id].array();
+                Scalar r_sum = root_post.sum();
+                if (r_sum > 0.0) {
+                    root_post /= r_sum;
+                } else {
+                    root_post = aln.codon_frequencies_f3x4;
+                }
+                Eigen::Index best_root_idx = 0;
+                root_post.maxCoeff(&best_root_idx);
+                pat_root_codon[p] = static_cast<int>(best_root_idx);
+
+                anc_codon_accum.setZero();
+                size_t anc_node_count = 0;
+                for (size_t nid = 0; nid < num_nodes; ++nid) {
+                    const auto& node = tree.nodes[nid];
+                    if (node.is_leaf) continue;
+                    if (nid != static_cast<size_t>(tree.root_id) && has_bg && !prime.is_test_branch[nid]) {
+                        continue;
+                    }
+                    post.array() = L_out[nid].array() * L_in[nid].array();
+                    Scalar psum = post.sum();
+                    if (psum > 0.0) {
+                        anc_codon_accum.noalias() += (post / psum);
+                        anc_node_count++;
+                    }
+                }
+
+                if (anc_node_count > 0) {
+                    anc_codon_accum /= static_cast<Scalar>(anc_node_count);
+                } else {
+                    anc_codon_accum = root_post;
+                }
+                pat_anc_codon_probs[p] = anc_codon_accum;
+
+                std::array<Scalar, 20> aa_p{};
+                aa_p.fill(0.0);
+                for (int u = 0; u < S; ++u) {
+                    int aa_idx = aa_char_to_index(code.sense_codon_aa[u]);
+                    if (aa_idx >= 0 && aa_idx < 20) {
+                        aa_p[aa_idx] += anc_codon_accum(u);
+                    }
+                }
+                Scalar aa_tot = 0.0;
+                for (int a = 0; a < 20; ++a) aa_tot += aa_p[a];
+                if (aa_tot > 0.0) {
+                    for (int a = 0; a < 20; ++a) aa_p[a] /= aa_tot;
+                } else {
+                    aa_p = f3x4_aa_freqs;
+                }
+                pat_anc_aa_probs[p] = aa_p;
             }
-
-            // Downward (Outside) pass via division-free prefix/suffix sibling products
-            std::vector<Vector> L_out(num_nodes, Vector::Ones(S));
-            L_out[tree.root_id] = pm_pat.pi;
-
-            for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
-                int32_t nid = *it;
-                const auto& node = tree.nodes[nid];
-                if (node.is_leaf || node.children.empty()) continue;
-
-                const size_t deg = node.children.size();
-                std::vector<Vector> prefix(deg + 1, Vector::Ones(S));
-                std::vector<Vector> suffix(deg + 1, Vector::Ones(S));
-
-                for (size_t r = 0; r < deg; ++r) {
-                    prefix[r + 1] = prefix[r].cwiseProduct(M_child[node.children[r]]);
-                    Scalar mx = prefix[r + 1].maxCoeff();
-                    if (mx > 0.0) prefix[r + 1] /= mx;
-                }
-                for (size_t r = deg; r > 0; --r) {
-                    suffix[r - 1] = suffix[r].cwiseProduct(M_child[node.children[r - 1]]);
-                    Scalar mx = suffix[r - 1].maxCoeff();
-                    if (mx > 0.0) suffix[r - 1] /= mx;
-                }
-
-                for (size_t r = 0; r < deg; ++r) {
-                    int32_t cid = node.children[r];
-                    Vector cavity = L_out[nid].cwiseProduct(prefix[r]).cwiseProduct(suffix[r + 1]);
-                    Scalar mx_c = cavity.maxCoeff();
-                    if (mx_c > 0.0) cavity /= mx_c;
-
-                    L_out[cid] = P_br[cid].transpose() * cavity;
-                    Scalar mx_o = L_out[cid].maxCoeff();
-                    if (mx_o > 0.0) L_out[cid] /= mx_o;
-                }
-            }
-
-            // Marginal posteriors at root and across internal nodes on the tested partition
-            Vector root_post = L_out[tree.root_id].cwiseProduct(L_in[tree.root_id]);
-            Scalar r_sum = root_post.sum();
-            if (r_sum > 0.0) {
-                root_post /= r_sum;
-            } else {
-                root_post = aln.codon_frequencies_f3x4;
-            }
-            Eigen::Index best_root_idx = 0;
-            root_post.maxCoeff(&best_root_idx);
-            pat_root_codon[p] = static_cast<int>(best_root_idx);
-
-            Vector anc_codon_accum = Vector::Zero(S);
-            size_t anc_node_count = 0;
-            for (size_t nid = 0; nid < num_nodes; ++nid) {
-                const auto& node = tree.nodes[nid];
-                if (node.is_leaf) continue;
-                if (nid != static_cast<size_t>(tree.root_id) && has_bg && !prime.is_test_branch[nid]) {
-                    continue;
-                }
-                Vector post = L_out[nid].cwiseProduct(L_in[nid]);
-                Scalar psum = post.sum();
-                if (psum > 0.0) {
-                    anc_codon_accum += (post / psum);
-                    anc_node_count++;
-                }
-            }
-
-            if (anc_node_count > 0) {
-                anc_codon_accum /= static_cast<Scalar>(anc_node_count);
-            } else {
-                anc_codon_accum = root_post;
-            }
-            pat_anc_codon_probs[p] = anc_codon_accum;
-
-            std::array<Scalar, 20> aa_p{};
-            aa_p.fill(0.0);
-            for (int u = 0; u < S; ++u) {
-                int aa_idx = aa_char_to_index(code.sense_codon_aa[u]);
-                if (aa_idx >= 0 && aa_idx < 20) {
-                    aa_p[aa_idx] += anc_codon_accum(u);
-                }
-            }
-            Scalar aa_tot = 0.0;
-            for (int a = 0; a < 20; ++a) aa_tot += aa_p[a];
-            if (aa_tot > 0.0) {
-                for (int a = 0; a < 20; ++a) aa_p[a] /= aa_tot;
-            } else {
-                aa_p = f3x4_aa_freqs;
-            }
-            pat_anc_aa_probs[p] = aa_p;
         }
 
         // 6. Assemble Site-Specific Reversible Codon Generators, DMS Matrices & Codon Horizon Forecasts
@@ -740,126 +771,290 @@ public:
         const Scalar eps_rate = std::max<Scalar>(settings.rate_prior_weight, 1e-6);
         const Scalar tau_pseudo = std::max<Scalar>(settings.ancestral_pseudocount, 1e-6);
         const Scalar eta_exp = std::max<Scalar>(settings.ancestral_exponent, 0.0);
+        const Scalar h_tau = std::max<Scalar>(horizon_tau, 0.0);
 
-        #pragma omp parallel for schedule(static)
-        for (size_t site = 0; site < L; ++site) {
-            const size_t p_idx = aln.site_to_pattern[site];
-            const auto& psr = prime_res.site_results[site];
-
-            ForecastSiteResult fsr;
-            fsr.site_index = site;
-            fsr.alpha = psr.alpha;
-            fsr.beta = psr.beta;
-            fsr.beta_background = psr.beta_nuisance;
-            fsr.omnibus_lrt = psr.omnibus_lrt;
-            fsr.omnibus_p_value = psr.omnibus_p_value;
-            fsr.omnibus_q_value = psr.omnibus_q_value;
-
-            fsr.effective_omega = (psr.beta + eps_omega * global_omega) / (psr.alpha + eps_omega);
-
-            fsr.lambdas.resize(K, 0.0);
-            for (size_t k = 0; k < K && k < psr.properties.size(); ++k) {
-                fsr.lambdas[k] = psr.properties[k].lambda;
-                out.site_lambda_matrix(site, k) = fsr.lambdas[k];
-            }
-
-            // Root & focal codon resolution
-            int root_cod = pat_root_codon[p_idx];
-            fsr.root_codon_index = root_cod;
-            fsr.root_codon = code.sense_codons[root_cod];
-            fsr.root_aa = code.sense_codon_aa[root_cod];
-
-            int focal_cod = -1;
-            if (ref_taxon_idx >= 0 && static_cast<size_t>(ref_taxon_idx) < aln.sequences.size()) {
-                int8_t obs = aln.sequences[ref_taxon_idx].codons[site];
-                if (obs >= 0 && obs < S) {
-                    focal_cod = static_cast<int>(obs);
-                }
-            }
-            if (focal_cod < 0) {
-                Eigen::Index best_anc = 0;
-                pat_anc_codon_probs[p_idx].maxCoeff(&best_anc);
-                focal_cod = static_cast<int>(best_anc);
-            }
-            fsr.focal_codon_index = focal_cod;
-            fsr.focal_codon = code.sense_codons[focal_cod];
-            fsr.focal_aa = code.sense_codon_aa[focal_cod];
-            const int focal_aa_idx = std::max(0, aa_char_to_index(fsr.focal_aa));
-
-            // Ancestral AA probabilities & reversible directional preference tilt phi_{j,a}
-            const auto& anc_aa = pat_anc_aa_probs[p_idx];
-            std::array<Scalar, 20> phi_aa{};
-            for (int a = 0; a < 20; ++a) {
-                out.ancestral_aa_matrix(site, a) = anc_aa[a];
-                if (eta_exp > 0.0) {
-                    Scalar smoothed = (anc_aa[a] + tau_pseudo * f3x4_aa_freqs[a]) / (1.0 + tau_pseudo);
-                    Scalar ratio = smoothed / std::max<Scalar>(f3x4_aa_freqs[a], 1e-8);
-                    phi_aa[a] = std::pow(std::clamp<Scalar>(ratio, 1e-6, 1e6), eta_exp);
-                } else {
-                    phi_aa[a] = 1.0;
-                }
-            }
-
-            // Build exact reversible site codon generator Q_j, stationary pi_j^*, and P_j(Delta_t)
-            const Scalar alpha_gen = psr.alpha + eps_rate;
-            const Scalar beta_gen = psr.beta + eps_rate * global_omega;
-
-            Matrix Q_site;
-            Vector pi_star;
-            Matrix P_hor;
-            build_reversible_site_codon_model(
-                S, code, prime.gtr_rates, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
-                syn_pair_mat, prime.codon_prop_diffs, alpha_gen, beta_gen, fsr.lambdas,
-                phi_aa, settings.max_bound, horizon_tau, Q_site, pi_star, P_hor
-            );
-
-            // Marginal stationary AA distribution & entropy
-            std::array<Scalar, 20> pi_aa_star{};
-            pi_aa_star.fill(0.0);
-            for (int u = 0; u < S; ++u) {
-                int a_idx = aa_char_to_index(code.sense_codon_aa[u]);
-                if (a_idx >= 0 && a_idx < 20) {
-                    pi_aa_star[a_idx] += pi_star(u);
-                }
-            }
-            Scalar H_aa = 0.0;
-            for (int a = 0; a < 20; ++a) {
-                out.aa_stationary_matrix(site, a) = pi_aa_star[a];
-                if (pi_aa_star[a] > 1e-15) {
-                    H_aa -= pi_aa_star[a] * std::log(pi_aa_star[a]);
-                }
-            }
-            fsr.stationary_aa_entropy = H_aa;
-            fsr.effective_aa_count = std::exp(H_aa);
-
-            // 20-AA DMS mutational log-fitness matrix relative to focal_aa
-            const Scalar log_omega_eff = std::log(std::max<Scalar>(fsr.effective_omega, 1e-12));
-            const Scalar phi_focal = std::max<Scalar>(phi_aa[focal_aa_idx], 1e-12);
-
-            for (int b = 0; b < 20; ++b) {
-                if (b == focal_aa_idx) {
-                    out.aa_dms_matrix(site, b) = 0.0;
-                    continue;
-                }
-                Scalar eta = 0.0;
-                for (size_t k = 0; k < K; ++k) {
-                    Scalar dz = std::abs(prime.properties[k].z_scores[focal_aa_idx] - prime.properties[k].z_scores[b]);
-                    eta += fsr.lambdas[k] * dz;
-                }
-                Scalar log_psi = -settings.max_bound * std::tanh(eta / settings.max_bound);
-                Scalar log_dir = 0.5 * std::log(std::max<Scalar>(phi_aa[b], 1e-12) / phi_focal);
-                out.aa_dms_matrix(site, b) = log_omega_eff + log_psi + log_dir;
-            }
-
-            // 61-codon instantaneous rates Q_site(focal_cod, v) & finite-horizon log P_hor(focal_cod, v)
+        // Prebuild 1-step edges and codon->AA map once across patterns
+        struct ForecastSynEdge {
+            int u, v;
+            Scalar base_rate;
+        };
+        struct ForecastNonSynEdge {
+            int u, v;
+            int aa_u, aa_v;
+            int group_id;
+            Scalar base_rate;
+        };
+        std::vector<int> cod_aa_idx(static_cast<size_t>(S), -1);
+        for (int u = 0; u < S; ++u) {
+            cod_aa_idx[static_cast<size_t>(u)] = aa_char_to_index(code.sense_codon_aa[u]);
+        }
+        const Scalar r_nuc_6[4][4] = {
+            {0.0, prime.gtr_rates.theta_AC, 1.0, prime.gtr_rates.theta_AT},
+            {prime.gtr_rates.theta_AC, 0.0, prime.gtr_rates.theta_CG, prime.gtr_rates.theta_CT},
+            {1.0, prime.gtr_rates.theta_CG, 0.0, prime.gtr_rates.theta_GT},
+            {prime.gtr_rates.theta_AT, prime.gtr_rates.theta_CT, prime.gtr_rates.theta_GT, 0.0}
+        };
+        std::vector<ForecastSynEdge> f_syn_edges;
+        std::vector<ForecastNonSynEdge> f_ns_edges;
+        for (int u = 0; u < S; ++u) {
             for (int v = 0; v < S; ++v) {
-                out.codon_rate_matrix(site, v) = (v == focal_cod) ? 0.0 : std::max<Scalar>(0.0, Q_site(focal_cod, v));
-                Scalar pv = std::max<Scalar>(P_hor(focal_cod, v), 1e-300);
-                out.codon_log_prob_matrix(site, v) = std::log(pv);
+                if (u == v) continue;
+                const auto& diff = code.diff_matrix[u][v];
+                if (diff.num_diffs != 1) continue;
+                Scalar nuc_r = r_nuc_6[diff.diff_from[0]][diff.diff_to[0]] *
+                               aln.pos_nuc_frequencies(diff.diff_pos[0], diff.diff_to[0]);
+                if (diff.synonymous) {
+                    Scalar syn_mult = (syn_pair_mat.rows() == S && syn_pair_mat.cols() == S)
+                        ? syn_pair_mat(u, v)
+                        : 1.0;
+                    f_syn_edges.push_back({u, v, nuc_r * syn_mult});
+                } else {
+                    f_ns_edges.push_back({
+                        u, v,
+                        cod_aa_idx[static_cast<size_t>(u)],
+                        cod_aa_idx[static_cast<size_t>(v)],
+                        0, nuc_r
+                    });
+                }
             }
-            fsr.expected_substitutions_horizon = std::clamp<Scalar>(1.0 - P_hor(focal_cod, focal_cod), 0.0, 1.0);
+        }
 
-            out.site_results[site] = std::move(fsr);
+        // Precompute exact reversible spectral model ONCE per unique site pattern
+        struct PatternForecastModel {
+            Matrix Q_pat;
+            Matrix U_pi_scaled;
+            Matrix V_pi;
+            std::array<Scalar, 20> phi_aa{};
+            std::array<Scalar, 20> pi_aa_star{};
+            Scalar H_aa = 0.0;
+            Scalar N_eff = 1.0;
+            int default_focal_cod = 0;
+            Vector default_P_row;
+        };
+        std::vector<PatternForecastModel> pat_models(num_patterns);
+
+        int n_threads_pat = LikelihoodEngine::optimal_omp_threads(num_patterns, 4, 8);
+        (void)n_threads_pat;
+        #pragma omp parallel num_threads(n_threads_pat) if(num_patterns > 1 && n_threads_pat > 1)
+        {
+            Vector pi_star(S), sqrt_pi(S), inv_sqrt_pi(S), exp_lam(S), row_tmp(S);
+            Matrix S_mat(S, S), U_pi(S, S);
+            Eigen::SelfAdjointEigenSolver<Matrix> solver(S);
+            std::vector<Scalar> lams_p(K, 0.0);
+
+            #pragma omp for schedule(dynamic)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                const auto& psr = prime_res.site_results[pattern_rep_site[p]];
+                auto& pm = pat_models[p];
+
+                const auto& anc_aa = pat_anc_aa_probs[p];
+                for (int a = 0; a < 20; ++a) {
+                    if (eta_exp > 0.0) {
+                        Scalar smoothed = (anc_aa[a] + tau_pseudo * f3x4_aa_freqs[a]) / (1.0 + tau_pseudo);
+                        Scalar ratio = smoothed / std::max<Scalar>(f3x4_aa_freqs[a], 1e-8);
+                        pm.phi_aa[a] = std::pow(std::clamp<Scalar>(ratio, 1e-6, 1e6), eta_exp);
+                    } else {
+                        pm.phi_aa[a] = 1.0;
+                    }
+                }
+
+                Scalar z_sum = 0.0;
+                for (int u = 0; u < S; ++u) {
+                    int aa_u = cod_aa_idx[static_cast<size_t>(u)];
+                    Scalar phi_u = (aa_u >= 0 && aa_u < 20) ? std::max<Scalar>(pm.phi_aa[aa_u], 1e-12) : 1.0;
+                    Scalar base_pi = std::max<Scalar>(aln.codon_frequencies_f3x4(u), 1e-12);
+                    pi_star(u) = base_pi * phi_u;
+                    z_sum += pi_star(u);
+                }
+                if (z_sum > 0.0) {
+                    pi_star /= z_sum;
+                } else {
+                    pi_star.setConstant(1.0 / static_cast<Scalar>(S));
+                }
+
+                for (int u = 0; u < S; ++u) {
+                    sqrt_pi(u) = std::sqrt(std::max<Scalar>(pi_star(u), 1e-15));
+                    inv_sqrt_pi(u) = 1.0 / sqrt_pi(u);
+                }
+
+                std::fill(lams_p.begin(), lams_p.end(), 0.0);
+                for (size_t k = 0; k < K && k < psr.properties.size(); ++k) {
+                    lams_p[k] = psr.properties[k].lambda;
+                }
+                const Scalar alpha_gen = psr.alpha + eps_rate;
+                const Scalar beta_gen = psr.beta + eps_rate * global_omega;
+
+                pm.Q_pat.setZero(S, S);
+                for (const auto& e : f_syn_edges) {
+                    Scalar qval = alpha_gen * e.base_rate;
+                    pm.Q_pat(e.u, e.v) = qval;
+                    pm.Q_pat(e.u, e.u) -= qval;
+                }
+                for (const auto& e : f_ns_edges) {
+                    Scalar phi_u = (e.aa_u >= 0 && e.aa_u < 20) ? std::max<Scalar>(pm.phi_aa[e.aa_u], 1e-12) : 1.0;
+                    Scalar phi_v = (e.aa_v >= 0 && e.aa_v < 20) ? std::max<Scalar>(pm.phi_aa[e.aa_v], 1e-12) : 1.0;
+                    Scalar eta = 0.0;
+                    for (size_t k = 0; k < K; ++k) {
+                        eta += lams_p[k] * prime.codon_prop_diffs[k](e.u, e.v);
+                    }
+                    Scalar eta_eff = settings.max_bound * std::tanh(eta / settings.max_bound);
+                    Scalar psi = std::exp(-eta_eff);
+                    Scalar dir_tilt = std::sqrt(phi_v / phi_u);
+                    Scalar qval = beta_gen * psi * dir_tilt * e.base_rate;
+                    pm.Q_pat(e.u, e.v) = qval;
+                    pm.Q_pat(e.u, e.u) -= qval;
+                }
+
+                S_mat.noalias() = sqrt_pi.asDiagonal() * pm.Q_pat * inv_sqrt_pi.asDiagonal();
+                S_mat = 0.5 * (S_mat + S_mat.transpose());
+                solver.compute(S_mat, Eigen::ComputeEigenvectors);
+                if (solver.info() != Eigen::Success) {
+                    throw std::runtime_error("ForecastAnalyzer: site codon generator eigendecomposition failed");
+                }
+
+                const Matrix& evecs = solver.eigenvectors();
+                U_pi.noalias() = inv_sqrt_pi.asDiagonal() * evecs;
+                pm.V_pi.resize(S, S);
+                pm.V_pi.noalias() = evecs.transpose() * sqrt_pi.asDiagonal();
+                exp_lam = (solver.eigenvalues().cwiseMin(0.0) * h_tau).array().exp().matrix();
+                pm.U_pi_scaled.resize(S, S);
+                pm.U_pi_scaled.noalias() = U_pi * exp_lam.asDiagonal();
+
+                pm.pi_aa_star.fill(0.0);
+                for (int u = 0; u < S; ++u) {
+                    int a_idx = cod_aa_idx[static_cast<size_t>(u)];
+                    if (a_idx >= 0 && a_idx < 20) {
+                        pm.pi_aa_star[a_idx] += pi_star(u);
+                    }
+                }
+                Scalar H_aa = 0.0;
+                for (int a = 0; a < 20; ++a) {
+                    if (pm.pi_aa_star[a] > 1e-15) {
+                        H_aa -= pm.pi_aa_star[a] * std::log(pm.pi_aa_star[a]);
+                    }
+                }
+                pm.H_aa = H_aa;
+                pm.N_eff = std::exp(H_aa);
+
+                Eigen::Index best_anc = 0;
+                pat_anc_codon_probs[p].maxCoeff(&best_anc);
+                pm.default_focal_cod = static_cast<int>(best_anc);
+
+                row_tmp.noalias() = (pm.U_pi_scaled.row(pm.default_focal_cod) * pm.V_pi).transpose();
+                row_tmp = row_tmp.cwiseMax(0.0);
+                Scalar rsum = row_tmp.sum();
+                if (rsum > 0.0) {
+                    row_tmp /= rsum;
+                } else {
+                    row_tmp.setZero();
+                    row_tmp(pm.default_focal_cod) = 1.0;
+                }
+                pm.default_P_row = row_tmp;
+            }
+        }
+
+        int n_threads_6 = LikelihoodEngine::optimal_omp_threads(L, 16, 8);
+        (void)n_threads_6;
+        #pragma omp parallel num_threads(n_threads_6) if(L > 1 && n_threads_6 > 1)
+        {
+            Vector custom_P_row(S);
+
+            #pragma omp for schedule(static)
+            for (size_t site = 0; site < L; ++site) {
+                const size_t p_idx = aln.site_to_pattern[site];
+                const auto& psr = prime_res.site_results[site];
+                const auto& pm = pat_models[p_idx];
+
+                ForecastSiteResult fsr;
+                fsr.site_index = site;
+                fsr.alpha = psr.alpha;
+                fsr.beta = psr.beta;
+                fsr.beta_background = psr.beta_nuisance;
+                fsr.omnibus_lrt = psr.omnibus_lrt;
+                fsr.omnibus_p_value = psr.omnibus_p_value;
+                fsr.omnibus_q_value = psr.omnibus_q_value;
+
+                fsr.effective_omega = (psr.beta + eps_omega * global_omega) / (psr.alpha + eps_omega);
+
+                fsr.lambdas.resize(K, 0.0);
+                for (size_t k = 0; k < K && k < psr.properties.size(); ++k) {
+                    fsr.lambdas[k] = psr.properties[k].lambda;
+                    out.site_lambda_matrix(site, k) = fsr.lambdas[k];
+                }
+
+                // Root & focal codon resolution
+                int root_cod = pat_root_codon[p_idx];
+                fsr.root_codon_index = root_cod;
+                fsr.root_codon = code.sense_codons[root_cod];
+                fsr.root_aa = code.sense_codon_aa[root_cod];
+
+                int focal_cod = -1;
+                if (ref_taxon_idx >= 0 && static_cast<size_t>(ref_taxon_idx) < aln.sequences.size()) {
+                    int8_t obs = aln.sequences[ref_taxon_idx].codons[site];
+                    if (obs >= 0 && obs < S) {
+                        focal_cod = static_cast<int>(obs);
+                    }
+                }
+                if (focal_cod < 0) {
+                    focal_cod = pm.default_focal_cod;
+                }
+                fsr.focal_codon_index = focal_cod;
+                fsr.focal_codon = code.sense_codons[focal_cod];
+                fsr.focal_aa = code.sense_codon_aa[focal_cod];
+                const int focal_aa_idx = std::max(0, cod_aa_idx[static_cast<size_t>(focal_cod)]);
+
+                // Ancestral AA probabilities & stationary AA entropy from precomputed pattern model
+                const auto& anc_aa = pat_anc_aa_probs[p_idx];
+                for (int a = 0; a < 20; ++a) {
+                    out.ancestral_aa_matrix(site, a) = anc_aa[a];
+                    out.aa_stationary_matrix(site, a) = pm.pi_aa_star[a];
+                }
+                fsr.stationary_aa_entropy = pm.H_aa;
+                fsr.effective_aa_count = pm.N_eff;
+
+                // 20-AA DMS mutational log-fitness matrix relative to focal_aa
+                const Scalar log_omega_eff = std::log(std::max<Scalar>(fsr.effective_omega, 1e-12));
+                const Scalar phi_focal = std::max<Scalar>(pm.phi_aa[focal_aa_idx], 1e-12);
+
+                for (int b = 0; b < 20; ++b) {
+                    if (b == focal_aa_idx) {
+                        out.aa_dms_matrix(site, b) = 0.0;
+                        continue;
+                    }
+                    Scalar eta = 0.0;
+                    for (size_t k = 0; k < K; ++k) {
+                        Scalar dz = std::abs(prime.properties[k].z_scores[focal_aa_idx] - prime.properties[k].z_scores[b]);
+                        eta += fsr.lambdas[k] * dz;
+                    }
+                    Scalar log_psi = -settings.max_bound * std::tanh(eta / settings.max_bound);
+                    Scalar log_dir = 0.5 * std::log(std::max<Scalar>(pm.phi_aa[b], 1e-12) / phi_focal);
+                    out.aa_dms_matrix(site, b) = log_omega_eff + log_psi + log_dir;
+                }
+
+                // 61-codon instantaneous rates Q_site(focal_cod, v) & finite-horizon log P_hor(focal_cod, v)
+                const Vector* p_row_ptr = &pm.default_P_row;
+                if (focal_cod != pm.default_focal_cod) {
+                    custom_P_row.noalias() = (pm.U_pi_scaled.row(focal_cod) * pm.V_pi).transpose();
+                    custom_P_row = custom_P_row.cwiseMax(0.0);
+                    Scalar rsum = custom_P_row.sum();
+                    if (rsum > 0.0) {
+                        custom_P_row /= rsum;
+                    } else {
+                        custom_P_row.setZero();
+                        custom_P_row(focal_cod) = 1.0;
+                    }
+                    p_row_ptr = &custom_P_row;
+                }
+
+                for (int v = 0; v < S; ++v) {
+                    out.codon_rate_matrix(site, v) = (v == focal_cod) ? 0.0 : std::max<Scalar>(0.0, pm.Q_pat(focal_cod, v));
+                    Scalar pv = std::max<Scalar>((*p_row_ptr)(v), 1e-300);
+                    out.codon_log_prob_matrix(site, v) = std::log(pv);
+                }
+                fsr.expected_substitutions_horizon = std::clamp<Scalar>(1.0 - (*p_row_ptr)(focal_cod), 0.0, 1.0);
+
+                out.site_results[site] = std::move(fsr);
+            }
         }
 
         auto t_end = std::chrono::high_resolution_clock::now();

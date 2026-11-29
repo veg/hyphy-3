@@ -328,6 +328,28 @@ int run_expcm(int argc, char* argv[]) {
     if (optimize_branch_lengths) {
         try {
             ExpCMParameters params(beta, omega, kappa, empirical_phi);
+            params.validate();
+            const size_t n_sites = prefs.num_sites();
+            const auto leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
+            ExpCMQMatrix Q_matrix;
+            Q_matrix.build(*gcode, params);
+            std::vector<ExpCMSiteEigen> site_eigens(n_sites);
+            const auto& topo = ExpCMCodeStructure::get(*gcode);
+            Vector61Codon phi_codons(topo.N);
+            for (int x = 0; x < topo.N; ++x) {
+                const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
+                phi_codons(x) = params.phi(nucs[0]) * params.phi(nucs[1]) * params.phi(nucs[2]);
+            }
+            int prep_threads = LikelihoodEngine::optimal_omp_threads(n_sites, 8);
+            (void)prep_threads;
+            #pragma omp parallel for schedule(dynamic, 4) num_threads(prep_threads)
+            for (size_t s = 0; s < n_sites; ++s) {
+                const auto& t_local = ExpCMCodeStructure::get(*gcode);
+                LikelihoodEngine::build_expcm_site_eigen_from_Q(
+                    t_local, Q_matrix.Q, prefs, s, params.beta, params.omega, params.phi, phi_codons.data(), site_eigens[s]
+                );
+            }
+
             const double inv_phi = (std::sqrt(5.0) - 1.0) * 0.5;
             for (auto& node : tree.nodes) {
                 if (node.id == tree.root_id) continue;
@@ -337,9 +359,9 @@ int run_expcm(int argc, char* argv[]) {
                 double c = b - inv_phi * (b - a);
                 double d = a + inv_phi * (b - a);
                 node.branch_length = std::exp(c);
-                double fc = LikelihoodEngine::compute_expcm_log_likelihood(tree, aln, *gcode, prefs, params);
+                double fc = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(tree, aln, site_eigens, leaf_to_taxon);
                 node.branch_length = std::exp(d);
-                double fd = LikelihoodEngine::compute_expcm_log_likelihood(tree, aln, *gcode, prefs, params);
+                double fd = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(tree, aln, site_eigens, leaf_to_taxon);
                 for (int iter = 0; iter < 12; ++iter) {
                     if (fc > fd) {
                         b = d;
@@ -347,19 +369,19 @@ int run_expcm(int argc, char* argv[]) {
                         fd = fc;
                         c = b - inv_phi * (b - a);
                         node.branch_length = std::exp(c);
-                        fc = LikelihoodEngine::compute_expcm_log_likelihood(tree, aln, *gcode, prefs, params);
+                        fc = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(tree, aln, site_eigens, leaf_to_taxon);
                     } else {
                         a = c;
                         c = d;
                         fc = fd;
                         d = a + inv_phi * (b - a);
                         node.branch_length = std::exp(d);
-                        fd = LikelihoodEngine::compute_expcm_log_likelihood(tree, aln, *gcode, prefs, params);
+                        fd = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(tree, aln, site_eigens, leaf_to_taxon);
                     }
                 }
                 double cand_bl = std::exp(0.5 * (a + b));
                 node.branch_length = cand_bl;
-                double cand_ll = LikelihoodEngine::compute_expcm_log_likelihood(tree, aln, *gcode, prefs, params);
+                double cand_ll = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(tree, aln, site_eigens, leaf_to_taxon);
                 if (cand_ll >= global_lnl) {
                     global_lnl = cand_ll;
                 } else {

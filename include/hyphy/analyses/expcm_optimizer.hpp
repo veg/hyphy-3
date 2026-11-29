@@ -109,11 +109,22 @@ private:
 
     void enforce_bounds(Eigen::Vector3d& log_params);
 
+    std::pair<hyphy::core::Scalar, Eigen::Vector3d> evaluate_objective_and_gradient(const Eigen::Vector3d& log_params);
+
     Eigen::Vector3d compute_lbfgs_direction(const Eigen::Vector3d& gradient);
     double line_search_strong_wolfe(
         const Eigen::Vector3d& direction,
         hyphy::core::Scalar f0,
         const Eigen::Vector3d& grad0
+    );
+    double line_search_strong_wolfe_with_eval(
+        const Eigen::Vector3d& direction,
+        hyphy::core::Scalar f0,
+        const Eigen::Vector3d& grad0,
+        Eigen::Vector3d& out_params,
+        hyphy::core::Scalar& out_f,
+        Eigen::Vector3d& out_grad,
+        bool& out_has_eval
     );
 
     void update_lbfgs_state(

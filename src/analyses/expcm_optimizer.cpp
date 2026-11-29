@@ -55,6 +55,10 @@ Scalar ExpCMOptimizer::evaluate_objective(const Eigen::Vector3d& log_params) {
 }
 
 Eigen::Vector3d ExpCMOptimizer::evaluate_gradient(const Eigen::Vector3d& log_params) {
+    return evaluate_objective_and_gradient(log_params).second;
+}
+
+std::pair<Scalar, Eigen::Vector3d> ExpCMOptimizer::evaluate_objective_and_gradient(const Eigen::Vector3d& log_params) {
     ExpCMParameters params = log_to_params(log_params);
 
     auto grads = LikelihoodEngine::compute_expcm_joint_frechet_gradients(
@@ -66,7 +70,7 @@ Eigen::Vector3d ExpCMOptimizer::evaluate_gradient(const Eigen::Vector3d& log_par
     gradient(1) = -grads.grad_omega * params.omega;
     gradient(2) = -grads.grad_kappa * params.kappa;
 
-    return gradient;
+    return {-grads.log_likelihood, gradient};
 }
 
 Eigen::Vector3d ExpCMOptimizer::compute_lbfgs_direction(const Eigen::Vector3d& gradient) {
@@ -101,26 +105,47 @@ double ExpCMOptimizer::line_search_strong_wolfe(
     Scalar f0,
     const Eigen::Vector3d& grad0
 ) {
+    Eigen::Vector3d dummy_params, dummy_grad;
+    Scalar dummy_f = 0.0;
+    bool dummy_has = false;
+    return line_search_strong_wolfe_with_eval(
+        direction, f0, grad0, dummy_params, dummy_f, dummy_grad, dummy_has
+    );
+}
+
+double ExpCMOptimizer::line_search_strong_wolfe_with_eval(
+    const Eigen::Vector3d& direction,
+    Scalar f0,
+    const Eigen::Vector3d& grad0,
+    Eigen::Vector3d& out_params,
+    Scalar& out_f,
+    Eigen::Vector3d& out_grad,
+    bool& out_has_eval
+) {
     const double c1 = 1e-4;
     const double c2 = 0.9;
     const int max_evals = 30;
+    out_has_eval = false;
 
     double step_size = 0.5;
+    const double upper_bounds[3] = {bounds_.beta_max, bounds_.omega_max, bounds_.kappa_max};
+    const double lower_bounds[3] = {bounds_.beta_min, bounds_.omega_min, bounds_.kappa_min};
 
     double max_step = 10.0;
     for (int i = 0; i < 3; ++i) {
         if (direction(i) > 1e-10) {
-            double bound_log = std::log(std::vector<double>{bounds_.beta_max, bounds_.omega_max, bounds_.kappa_max}[i]);
+            double bound_log = std::log(upper_bounds[i]);
             double max_step_i = (bound_log - current_log_params_(i)) / direction(i);
             max_step = std::min(max_step, max_step_i * 0.90);
         } else if (direction(i) < -1e-10) {
-            double bound_log = std::log(std::vector<double>{bounds_.beta_min, bounds_.omega_min, bounds_.kappa_min}[i]);
+            double bound_log = std::log(lower_bounds[i]);
             double max_step_i = (bound_log - current_log_params_(i)) / direction(i);
             max_step = std::min(max_step, max_step_i * 0.90);
         }
     }
 
     step_size = std::min(step_size, max_step);
+    const double dphi0 = grad0.dot(direction);
 
     for (int i = 0; i < max_evals; ++i) {
         Eigen::Vector3d new_params = current_log_params_ + step_size * direction;
@@ -128,10 +153,14 @@ double ExpCMOptimizer::line_search_strong_wolfe(
 
         Scalar f_new = evaluate_objective(new_params);
 
-        if (f_new <= f0 + c1 * step_size * grad0.dot(direction)) {
-            Eigen::Vector3d grad_new = evaluate_gradient(new_params);
+        if (f_new <= f0 + c1 * step_size * dphi0) {
+            auto [f_joint, grad_new] = evaluate_objective_and_gradient(new_params);
 
-            if (std::fabs(grad_new.dot(direction)) <= c2 * std::fabs(grad0.dot(direction))) {
+            if (std::fabs(grad_new.dot(direction)) <= c2 * std::fabs(dphi0)) {
+                out_params = new_params;
+                out_f = f_joint;
+                out_grad = grad_new;
+                out_has_eval = true;
                 return step_size;
             }
         }
@@ -187,8 +216,7 @@ ExpCMOptimizer::Result ExpCMOptimizer::optimize(
     current_log_params_ = params_to_log(initial_params);
     enforce_bounds(current_log_params_);
 
-    current_likelihood_ = evaluate_objective(current_log_params_);
-    current_gradient_ = evaluate_gradient(current_log_params_);
+    std::tie(current_likelihood_, current_gradient_) = evaluate_objective_and_gradient(current_log_params_);
 
     std::cout << "L-BFGS Optimization Starting\n";
     std::cout << "Initial parameters: β=" << std::exp(current_log_params_(0))
@@ -200,13 +228,26 @@ ExpCMOptimizer::Result ExpCMOptimizer::optimize(
     for (size_t iteration = 0; iteration < criteria_.max_iterations; ++iteration) {
         Eigen::Vector3d direction = compute_lbfgs_direction(current_gradient_);
 
-        double step_size = line_search_strong_wolfe(direction, current_likelihood_, current_gradient_);
+        Eigen::Vector3d ls_params;
+        Scalar ls_f = 0.0;
+        Eigen::Vector3d ls_grad;
+        bool ls_has_eval = false;
+        double step_size = line_search_strong_wolfe_with_eval(
+            direction, current_likelihood_, current_gradient_,
+            ls_params, ls_f, ls_grad, ls_has_eval
+        );
 
         Eigen::Vector3d new_log_params = current_log_params_ + step_size * direction;
         enforce_bounds(new_log_params);
 
-        Scalar new_likelihood = evaluate_objective(new_log_params);
-        Eigen::Vector3d new_gradient = evaluate_gradient(new_log_params);
+        Scalar new_likelihood = 0.0;
+        Eigen::Vector3d new_gradient;
+        if (ls_has_eval && (ls_params - new_log_params).cwiseAbs().maxCoeff() == 0.0) {
+            new_likelihood = ls_f;
+            new_gradient = ls_grad;
+        } else {
+            std::tie(new_likelihood, new_gradient) = evaluate_objective_and_gradient(new_log_params);
+        }
 
         Eigen::Vector3d s = new_log_params - current_log_params_;
         Eigen::Vector3d y = new_gradient - current_gradient_;
