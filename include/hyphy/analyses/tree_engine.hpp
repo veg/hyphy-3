@@ -431,11 +431,16 @@ public:
                         return (rq_b > rq_a + 1e-12) ? std::move(vb) : std::move(va);
                     };
 
-                    // Top-2 modes of G in O(m^2)
-                    auto op_G = [&](const Vector& x) -> Vector { return G * x; };
-                    Vector v1 = run_power_mode(G.rowwise().sum(), 0x13579BDF2468ACE0ULL, op_G, {}, 12);
+                    // Top-2 algebraic modes of G in O(m^2) via Gershgorin-shifted PSD operator
+                    // G_psd = G + sigma_G * I (since hollow G >= 0 has negative eigenvalues,
+                    // shifting by ||G||_inf = max_i sum_j G_{ij} guarantees all eigenvalues >= 0
+                    // so v2 converges to lambda_{m-2}(G) rather than a negative mode).
+                    const Vector g_row_sum = G.rowwise().sum();
+                    const Scalar sigma_G = std::max<Scalar>(0.0, g_row_sum.maxCoeff());
+                    auto op_G = [&](const Vector& x) -> Vector { return (G * x) + sigma_G * x; };
+                    Vector v1 = run_power_mode(g_row_sum, 0x13579BDF2468ACE0ULL, op_G, {}, 16);
                     add_vec_order(v1);
-                    Vector v2 = run_power_mode(ga_row_sum, 0x2468ACE013579BDFULL, op_G, {&v1}, 12);
+                    Vector v2 = run_power_mode(ga_row_sum, 0x2468ACE013579BDFULL, op_G, {&v1}, 16);
                     add_vec_order(v2);
 
                     // Fiedler modes 1 & 2 of L_norm = I - D^{-1/2} W D^{-1/2} via PSD shifted operator

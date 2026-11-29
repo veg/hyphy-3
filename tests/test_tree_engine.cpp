@@ -288,5 +288,55 @@ TEST_CASE("TreeEngine: Large-N (>64) Iterative Spectral Scaffold Separates Deep 
         }
         CHECK(((sa == 40 && sb == 0) || (sa == 0 && sb == 40)));
     }
+
+    // Three-clade matrix (N = 90 > 64, 30 taxa each) verifying 2nd algebraic mode / hierarchical separation
+    {
+        const size_t M = 90;
+        std::vector<std::string> tri_names(M);
+        std::vector<int> grp(M, 0);
+        for (size_t i = 0; i < M; ++i) {
+            grp[i] = static_cast<int>(i / 30);
+            tri_names[i] = "Clade" + std::to_string(grp[i]) + "_" + std::to_string(i);
+        }
+        Matrix D_tri = Matrix::Zero(M, M);
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = i + 1; j < M; ++j) {
+                const Scalar d = (grp[i] == grp[j]) ? 0.6 : 2.4;
+                D_tri(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = d;
+                D_tri(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(i)) = d;
+            }
+        }
+        Tree tri_tree = TreeEngine::build_spectral_scaffold_from_distances(D_tri, tri_names, true, 0.05, 0.15);
+        REQUIRE(tri_tree.num_leaves() == M);
+
+        tri_tree.compute_post_order();
+        std::vector<std::array<size_t, 3>> clade_counts(tri_tree.num_nodes(), {0, 0, 0});
+        for (int32_t nid : tri_tree.post_order) {
+            const auto& nd = tri_tree.nodes[nid];
+            if (nd.is_leaf) {
+                if (nd.name.rfind("Clade0_", 0) == 0) clade_counts[nid][0] = 1;
+                else if (nd.name.rfind("Clade1_", 0) == 0) clade_counts[nid][1] = 1;
+                else if (nd.name.rfind("Clade2_", 0) == 0) clade_counts[nid][2] = 1;
+            } else {
+                for (int32_t ch : nd.children) {
+                    for (int g = 0; g < 3; ++g) {
+                        clade_counts[nid][g] += clade_counts[ch][g];
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < 3; ++g) {
+            bool found_clade = false;
+            for (size_t nid = 0; nid < tri_tree.num_nodes(); ++nid) {
+                const auto& cc = clade_counts[nid];
+                const size_t total = cc[0] + cc[1] + cc[2];
+                if (total == 30 && cc[g] == 30) {
+                    found_clade = true;
+                    break;
+                }
+            }
+            CHECK(found_clade);
+        }
+    }
 }
 

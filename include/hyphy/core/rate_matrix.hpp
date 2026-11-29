@@ -263,18 +263,20 @@ public:
     //     flooring before multiplying v (avoiding cancellation at t = 0 or large rate norms).
     void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,
                                  Vector& tmp, Vector& out, Scalar min_floor = 0.0) const {
+        const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
         if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
             tmp = V_pi.col(leaf_state);
             tmp.array() *= (eigenvalues * branch_length).array().exp();
             out.noalias() = U_pi * tmp;
-            out = out.cwiseMax(min_floor);
+            out = out.cwiseMax(eff_floor);
             return;
         }
+        thread_local Matrix U_scaled;
         thread_local Matrix P_scratch;
-        P_scratch = transition_matrix(branch_length);
-        if (min_floor > 0.0) {
-            P_scratch = P_scratch.cwiseMax(min_floor);
-        }
+        tmp = (eigenvalues * branch_length).array().exp();
+        U_scaled.noalias() = U_pi * tmp.asDiagonal();
+        P_scratch.noalias() = U_scaled * V_pi;
+        P_scratch = P_scratch.cwiseMax(eff_floor);
         out.noalias() = P_scratch * v;
     }
 };

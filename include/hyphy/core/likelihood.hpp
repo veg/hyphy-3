@@ -866,6 +866,26 @@ public:
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
 
+        #ifdef _OPENMP
+        const bool already_in_parallel = (omp_in_parallel() != 0);
+        #else
+        const bool already_in_parallel = true;
+        #endif
+
+        if (already_in_parallel || n_threads <= 1 || num_tiles <= 1) {
+            thread_local BatchedInsideWorkspace tl_ws;
+            tl_ws.init(num_nodes, S, tile_size);
+            for (size_t t = 0; t < num_tiles; ++t) {
+                size_t p_start = t * tile_size;
+                size_t p_end = std::min(num_patterns, p_start + tile_size);
+                compute_inside_batch_in_place(tree, aln, p_start, p_end, leaf_to_taxon, P_branches, pi, S, tl_ws, P_bridges);
+                for (size_t p = p_start; p < p_end; ++p) {
+                    pattern_ll[p] = aln.patterns[p].weight * tl_ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                }
+            }
+            return neumaier_sum(pattern_ll);
+        }
+
         #pragma omp parallel num_threads(n_threads)
         {
             BatchedInsideWorkspace ws;

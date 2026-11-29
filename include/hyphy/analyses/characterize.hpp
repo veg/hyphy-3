@@ -3080,6 +3080,7 @@ private:
             if (work_tree.root_id >= 0 && static_cast<size_t>(work_tree.root_id) < num_wt_nodes) {
                 uint32_t timer = 0;
                 std::vector<std::pair<int32_t, size_t>> dfs_stk = {{work_tree.root_id, 0}};
+                dfs_stk.reserve(num_wt_nodes);
                 tin[work_tree.root_id] = ++timer;
                 while (!dfs_stk.empty()) {
                     auto& top = dfs_stk.back();
@@ -3592,7 +3593,7 @@ private:
 #endif
 
             // Map dfel_analyzer's BFS-indexed branch_regime_weights and branch_regime_ids back onto work_tree's
-            // node IDs via O(B) Zobrist clade-bipartition hashing (with exact leaf-count & set verification)
+            // node IDs via O(B) Zobrist clade-bipartition hashing (with 64-bit SplitMix64 Zobrist hash + exact clade-size verification)
             // so work_tree node IDs (and Stage 2 routed_spr_trees) are preserved without O(B^2 * N) scans!
             std::vector<uint64_t> tax_zobrist(N, 0ULL);
             uint64_t all_tax_xor = 0ULL;
@@ -5472,9 +5473,13 @@ private:
                 out_null_g1 = best_g1;
                 out_null_g2 = best_g2;
 
+                std::vector<size_t> cand_g1 = {best_g1 > 0 ? best_g1 - 1 : best_g1, best_g1, std::min<size_t>(4, best_g1 + 1)};
+                cand_g1.erase(std::unique(cand_g1.begin(), cand_g1.end()), cand_g1.end());
+                std::vector<size_t> cand_g2 = {best_g2 > 5 ? best_g2 - 1 : best_g2, best_g2, std::min<size_t>(8, best_g2 + 1)};
+                cand_g2.erase(std::unique(cand_g2.begin(), cand_g2.end()), cand_g2.end());
                 std::vector<std::array<size_t, 3>> alt_triples;
-                for (size_t g1 : {best_g1 > 0 ? best_g1 - 1 : best_g1, best_g1, std::min<size_t>(4, best_g1 + 1)}) {
-                    for (size_t g2 : {best_g2 > 5 ? best_g2 - 1 : best_g2, best_g2, std::min<size_t>(8, best_g2 + 1)}) {
+                for (size_t g1 : cand_g1) {
+                    for (size_t g2 : cand_g2) {
                         for (size_t g3 = 9; g3 < G; ++g3) {
                             alt_triples.push_back({g1, g2, g3});
                         }

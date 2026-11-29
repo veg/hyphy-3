@@ -181,14 +181,26 @@ int run_characterize(int argc, char* argv[])
     if (num_threads > 0) {
         omp_set_num_threads(num_threads);
         LikelihoodEngine::set_user_requested_threads(num_threads);
-    } else if (std::getenv("OMP_NUM_THREADS") == nullptr) {
+    } else if (const char* env_t = std::getenv("OMP_NUM_THREADS")) {
+        int env_threads = std::atoi(env_t);
+        if (env_threads > 0) {
+            LikelihoodEngine::set_user_requested_threads(env_threads);
+        } else {
+            LikelihoodEngine::set_user_requested_threads(0);
+        }
+    } else {
         int max_t = omp_get_max_threads();
         if (max_t > 8) {
             omp_set_num_threads(8);
         }
+        LikelihoodEngine::set_user_requested_threads(0);
     }
 #else
-    (void)num_threads;
+    if (num_threads > 0) {
+        LikelihoodEngine::set_user_requested_threads(num_threads);
+    } else {
+        LikelihoodEngine::set_user_requested_threads(0);
+    }
 #endif
 
     std::string input_label = !unaligned_path.empty() ? unaligned_path : aln_path;

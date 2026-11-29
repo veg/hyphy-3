@@ -6146,8 +6146,8 @@ public:
                 #endif
                 Eigen::MatrixXd fwd_M(C + 1, BAND_W);
                 Eigen::MatrixXd fwd_G(C + 1, BAND_W);
-                Eigen::MatrixXd bwd_M(C + 1, BAND_W);
-                Eigen::MatrixXd bwd_G(C + 1, BAND_W);
+                Eigen::MatrixXd bwd_M(compute_option5_posteriors ? (C + 1) : 0, compute_option5_posteriors ? BAND_W : 0);
+                Eigen::MatrixXd bwd_G(compute_option5_posteriors ? (C + 1) : 0, compute_option5_posteriors ? BAND_W : 0);
                 std::vector<int8_t> obs;
                 obs.reserve(C);
                 std::vector<int> cum_obs(C + 1, 0);
@@ -6252,7 +6252,7 @@ public:
                 }
             }
 
-            if (C > 0 && N > 0) {
+            if (compute_option5_posteriors && C > 0 && N > 0) {
                 Scalar sum_col = 0.0, min_col = 1.0;
                 for (size_t c = 0; c < C; ++c) {
                     Scalar cp = col_match_acc[c] / static_cast<Scalar>(N);
