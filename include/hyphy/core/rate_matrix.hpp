@@ -256,6 +256,43 @@ public:
         return P.cwiseMax(0.0);
     }
 
+    void transition_matrix_into(Scalar branch_length, Matrix& P_out) const {
+        thread_local Vector exp_lambda;
+        thread_local Matrix U_scaled;
+        exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
+        U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+        P_out.noalias() = U_scaled * V_pi;
+        P_out = P_out.cwiseMax(0.0);
+    }
+
+    void transition_and_derivative(Scalar branch_length, Scalar dtau_dt, Matrix& P_out, Matrix& dP_out) const {
+        thread_local Vector exp_lambda;
+        thread_local Vector d_lambda;
+        thread_local Matrix U_scaled;
+        exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
+        U_scaled.noalias() = U_pi * exp_lambda.asDiagonal();
+        P_out.noalias() = U_scaled * V_pi;
+        P_out = P_out.cwiseMax(0.0);
+
+        d_lambda = ((dtau_dt * eigenvalues.array()) * exp_lambda.array()).matrix();
+        U_scaled.noalias() = U_pi * d_lambda.asDiagonal();
+        dP_out.noalias() = U_scaled * V_pi;
+    }
+
+    void add_weighted_transition(Scalar weight, Scalar branch_length, Matrix& P_accum, Matrix& scratch_P) const {
+        transition_matrix_into(branch_length, scratch_P);
+        P_accum.noalias() += weight * scratch_P;
+    }
+
+    void add_weighted_transition_and_derivative(
+        Scalar weight, Scalar branch_length, Scalar dtau_dt,
+        Matrix& P_accum, Matrix& dP_accum, Matrix& scratch_P, Matrix& scratch_dP
+    ) const {
+        transition_and_derivative(branch_length, dtau_dt, scratch_P, scratch_dP);
+        P_accum.noalias() += weight * scratch_P;
+        dP_accum.noalias() += weight * scratch_dP;
+    }
+
     // Apply transition_matrix(t) * v with zero heap allocations:
     //   - On unambiguous leaves (leaf_state >= 0), extracts column leaf_state in O(S^2) (61x fewer FLOPs than SxS GEMM),
     //     which is bit-identical to transition_matrix(t).cwiseMax(min_floor).col(leaf_state).

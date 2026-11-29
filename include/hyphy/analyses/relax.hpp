@@ -13,11 +13,15 @@
 #include "hyphy/core/json_output.hpp"
 
 #include <vector>
+#include <array>
 #include <string>
 #include <cmath>
 #include <iostream>
 #include <fstream>
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdint>
 #include <unordered_map>
 #include <chrono>
 #include <iomanip>
@@ -193,6 +197,83 @@ public:
     Scalar unclassified_omega = 1.0;
     std::vector<Scalar> omegas_uncl = {0.05, 0.50, 2.0};
     std::vector<Scalar> weights_uncl = {0.50, 0.40, 0.10};
+    uint64_t instance_id = 0;
+
+    static uint64_t next_instance_id() {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static bool in_omp_parallel() {
+#ifdef _OPENMP
+        return omp_in_parallel() != 0;
+#else
+        return false;
+#endif
+    }
+
+    const MG94Matrix& get_cached_mg94(const MG94Parameters& p, MG94Matrix& fallback) const {
+        if (p.syn_pair_rates != nullptr) {
+            fallback.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
+            return fallback;
+        }
+        struct Entry {
+            uint64_t inst = 0;
+            int S = 0;
+            uint64_t a = 0, b = 0, ac = 0, at = 0, cg = 0, ct = 0, gt = 0, d = 0, psi = 0;
+            uint64_t lru_tick = 0;
+            bool valid = false;
+            MG94Matrix mat;
+        };
+        static constexpr size_t CACHE_CAP = 64;
+        struct ThreadCache {
+            std::array<Entry, CACHE_CAP> entries{};
+            uint64_t clock = 0;
+        };
+        thread_local ThreadCache cache;
+
+        int S = code->num_sense_codons;
+        uint64_t ka = std::bit_cast<uint64_t>(p.alpha);
+        uint64_t kb = std::bit_cast<uint64_t>(p.beta);
+        uint64_t kac = std::bit_cast<uint64_t>(p.theta_AC);
+        uint64_t kat = std::bit_cast<uint64_t>(p.theta_AT);
+        uint64_t kcg = std::bit_cast<uint64_t>(p.theta_CG);
+        uint64_t kct = std::bit_cast<uint64_t>(p.theta_CT);
+        uint64_t kgt = std::bit_cast<uint64_t>(p.theta_GT);
+        uint64_t kd = std::bit_cast<uint64_t>(p.delta);
+        uint64_t kpsi = std::bit_cast<uint64_t>(p.psi);
+
+        Entry* lru = &cache.entries[0];
+        for (size_t i = 0; i < CACHE_CAP; ++i) {
+            Entry& e = cache.entries[i];
+            if (e.valid && e.inst == instance_id && e.S == S &&
+                e.a == ka && e.b == kb && e.ac == kac && e.at == kat &&
+                e.cg == kcg && e.ct == kct && e.gt == kgt && e.d == kd && e.psi == kpsi) {
+                e.lru_tick = ++cache.clock;
+                return e.mat;
+            }
+            if (!e.valid) {
+                lru = &e;
+            } else if (lru->valid && e.lru_tick < lru->lru_tick) {
+                lru = &e;
+            }
+        }
+        lru->valid = true;
+        lru->inst = instance_id;
+        lru->S = S;
+        lru->a = ka;
+        lru->b = kb;
+        lru->ac = kac;
+        lru->at = kat;
+        lru->cg = kcg;
+        lru->ct = kct;
+        lru->gt = kgt;
+        lru->d = kd;
+        lru->psi = kpsi;
+        lru->lru_tick = ++cache.clock;
+        lru->mat.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
+        return lru->mat;
+    }
 
     // Neumaier compensated summation helper for deterministic across-thread reductions
     static Scalar neumaier_sum(const std::vector<Scalar>& vals) {
@@ -214,7 +295,7 @@ public:
         Tree t,
         Alignment a,
         RELAXSettings s = RELAXSettings{}
-    ) : tree(std::move(t)), aln(std::move(a)), settings(std::move(s)) {
+    ) : tree(std::move(t)), aln(std::move(a)), settings(std::move(s)), instance_id(next_instance_id()) {
         code = aln.code ? aln.code : GeneticCode::universal();
         size_t num_nodes = tree.num_nodes();
         is_test_branch.assign(num_nodes, false);
@@ -544,7 +625,7 @@ public:
     // mu_c is the mean substitution rate (per codon) of the unnormalized MG94 Q with alpha=1,
     // beta=omega_c, so the branch length is the mixture-expected substitutions per nucleotide.
     std::vector<Scalar> class_conversion_factors(
-        const std::vector<MG94Matrix>& mats,
+        const std::array<const MG94Matrix*, 3>& mats,
         const std::vector<Scalar>& weights
     ) const {
         std::vector<Scalar> conv(3, 1.0);
@@ -554,14 +635,16 @@ public:
             for (int c = 0; c < 3; ++c) {
                 Scalar w = std::max(0.0, weights[c]);
                 w_sum += w;
-                mu_mix += w * mats[c].scale_factor;
+                if (w > 0.0 && mats[c] != nullptr) {
+                    mu_mix += w * mats[c]->scale_factor;
+                }
             }
             if (w_sum > 0.0) mu_mix /= w_sum;
             Scalar shared = (mu_mix > 1e-12) ? (3.0 / mu_mix) : 1.0;
             for (int c = 0; c < 3; ++c) conv[c] = shared;
         } else {
             for (int c = 0; c < 3; ++c) {
-                conv[c] = (mats[c].scale_factor > 1e-12) ? (3.0 / mats[c].scale_factor) : 1.0;
+                conv[c] = (mats[c] != nullptr && mats[c]->scale_factor > 1e-12) ? (3.0 / mats[c]->scale_factor) : 1.0;
             }
         }
         return conv;
@@ -582,7 +665,7 @@ public:
     ) const {
         size_t num_patterns = aln.patterns.size();
         size_t num_nodes = t.num_nodes();
-        size_t S = code->num_sense_codons;
+        int S = code->num_sense_codons;
         const Vector& eq_freqs = aln.codon_frequencies_f3x4;
         const MG94Parameters& bp = custom_base_params ? *custom_base_params : base_params;
         const bool has_unclassified = !unclassified_branch_names.empty();
@@ -602,22 +685,26 @@ public:
         // Precompute transition matrices for all 3 classes across all tree branches
         std::vector<std::vector<Matrix>> P_branches(3, std::vector<Matrix>(num_nodes));
 
-        std::vector<MG94Matrix> mats_R(3), mats_T(3), mats_U(3);
-        const int n_mat_jobs = has_unclassified ? 9 : 6;
-        #pragma omp parallel for schedule(static)
-        for (int job = 0; job < n_mat_jobs; ++job) {
-            const int c = job % 3;
-            MG94Parameters p = bp;
-            p.alpha = 1.0;
-            if (job < 3) {
+        const bool shared_norm = (settings.normalization == RELAXNormalization::SharedMixture);
+        const Scalar min_lookup_w = shared_norm ? 0.0 : 1e-12;
+        std::array<MG94Matrix, 3> fb_R, fb_T, fb_U;
+        std::array<const MG94Matrix*, 3> mats_R{nullptr, nullptr, nullptr};
+        std::array<const MG94Matrix*, 3> mats_T{nullptr, nullptr, nullptr};
+        std::array<const MG94Matrix*, 3> mats_U{nullptr, nullptr, nullptr};
+        for (int c = 0; c < 3; ++c) {
+            if (weights[c] > min_lookup_w) {
+                MG94Parameters p = bp;
+                p.alpha = 1.0;
                 p.beta = omegas_R[c];
-                mats_R[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
-            } else if (job < 6) {
+                mats_R[c] = &get_cached_mg94(p, fb_R[c]);
                 p.beta = omegas_T[c];
-                mats_T[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
-            } else {
+                mats_T[c] = &get_cached_mg94(p, fb_T[c]);
+            }
+            if (has_unclassified && wt_U[c] > min_lookup_w) {
+                MG94Parameters p = bp;
+                p.alpha = 1.0;
                 p.beta = om_U[c];
-                mats_U[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
+                mats_U[c] = &get_cached_mg94(p, fb_U[c]);
             }
         }
         const std::vector<Scalar> convs_R = class_conversion_factors(mats_R, weights);
@@ -635,37 +722,45 @@ public:
         // by the pruning below and are skipped. In BranchSite mode (or on unclassified branches,
         // whose 3-class BS-REL mixture (om_U, wt_U) is independent of the Test/Reference coupling)
         // the classes are mixed on the branch using br_w.
-        #pragma omp parallel for schedule(static)
-        for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
-            const int nid = branch_ids[bi];
-            const auto& node = t.nodes[nid];
-            Scalar bl = custom_branch_lengths ? (*custom_branch_lengths)[nid] : (node.branch_length * tree_scale);
-            const int part = branch_partition[nid];
-            const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
-            if (branch_site || part == 2) {
-                Matrix P_mix = Matrix::Zero(S, S);
-                for (int c = 0; c < 3; ++c) {
-                    if (br_w[c] <= 1e-12) continue;
-                    if (part == 1) {
-                        P_mix.noalias() += br_w[c] * mats_T[c].transition_matrix(bl * convs_T[c]);
-                    } else if (part == 2) {
-                        P_mix.noalias() += br_w[c] * mats_U[c].transition_matrix(bl * convs_U[c]);
-                    } else {
-                        P_mix.noalias() += br_w[c] * mats_R[c].transition_matrix(bl * convs_R[c]);
+        int prep_threads = (branch_ids.size() >= 32 && !in_omp_parallel())
+            ? LikelihoodEngine::optimal_omp_threads(branch_ids.size(), 16)
+            : 1;
+        (void)prep_threads;
+        #pragma omp parallel num_threads(prep_threads) if(prep_threads > 1)
+        {
+            Matrix scratch_P(S, S);
+            #pragma omp for schedule(static)
+            for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
+                const int nid = branch_ids[bi];
+                const auto& node = t.nodes[nid];
+                Scalar bl = custom_branch_lengths ? (*custom_branch_lengths)[nid] : (node.branch_length * tree_scale);
+                const int part = branch_partition[nid];
+                const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                if (branch_site || part == 2) {
+                    Matrix& P_mix = P_branches[0][nid];
+                    P_mix.setZero(S, S);
+                    for (int c = 0; c < 3; ++c) {
+                        if (br_w[c] <= 1e-12) continue;
+                        if (part == 1) {
+                            mats_T[c]->add_weighted_transition(br_w[c], bl * convs_T[c], P_mix, scratch_P);
+                        } else if (part == 2) {
+                            mats_U[c]->add_weighted_transition(br_w[c], bl * convs_U[c], P_mix, scratch_P);
+                        } else {
+                            mats_R[c]->add_weighted_transition(br_w[c], bl * convs_R[c], P_mix, scratch_P);
+                        }
                     }
-                }
-                P_branches[0][nid] = P_mix;
-                if (!branch_site) {
-                    P_branches[1][nid] = P_mix;
-                    P_branches[2][nid] = std::move(P_mix);
-                }
-            } else {
-                for (int c = 0; c < 3; ++c) {
-                    if (weights[c] <= 1e-12) continue;
-                    if (part == 1) {
-                        P_branches[c][nid] = mats_T[c].transition_matrix(bl * convs_T[c]);
-                    } else {
-                        P_branches[c][nid] = mats_R[c].transition_matrix(bl * convs_R[c]);
+                    if (!branch_site) {
+                        P_branches[1][nid] = P_mix;
+                        P_branches[2][nid] = P_mix;
+                    }
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        if (weights[c] <= 1e-12) continue;
+                        if (part == 1) {
+                            mats_T[c]->transition_matrix_into(bl * convs_T[c], P_branches[c][nid]);
+                        } else {
+                            mats_R[c]->transition_matrix_into(bl * convs_R[c], P_branches[c][nid]);
+                        }
                     }
                 }
             }
@@ -673,6 +768,7 @@ public:
 
         std::array<std::vector<std::array<Matrix, 3>>, 3> P_bridges;
         if (!t.bridges.empty()) {
+            Matrix scratch_P(S, S);
             for (int c = 0; c < 3; ++c) P_bridges[c].resize(t.bridges.size());
             for (size_t b_idx = 0; b_idx < t.bridges.size(); ++b_idx) {
                 const auto& wb = t.bridges[b_idx];
@@ -687,29 +783,29 @@ public:
                 for (int r = 0; r < 3; ++r) {
                     Scalar bl = wb.branch_lengths[r] * scale;
                     if (branch_site || part == 2) {
-                        Matrix P_mix = Matrix::Zero(S, S);
+                        Matrix& P_mix = P_bridges[0][b_idx][r];
+                        P_mix.setZero(S, S);
                         for (int c = 0; c < 3; ++c) {
                             if (br_w[c] <= 1e-12) continue;
                             if (part == 1) {
-                                P_mix.noalias() += br_w[c] * mats_T[c].transition_matrix(bl * convs_T[c]);
+                                mats_T[c]->add_weighted_transition(br_w[c], bl * convs_T[c], P_mix, scratch_P);
                             } else if (part == 2) {
-                                P_mix.noalias() += br_w[c] * mats_U[c].transition_matrix(bl * convs_U[c]);
+                                mats_U[c]->add_weighted_transition(br_w[c], bl * convs_U[c], P_mix, scratch_P);
                             } else {
-                                P_mix.noalias() += br_w[c] * mats_R[c].transition_matrix(bl * convs_R[c]);
+                                mats_R[c]->add_weighted_transition(br_w[c], bl * convs_R[c], P_mix, scratch_P);
                             }
                         }
-                        P_bridges[0][b_idx][r] = P_mix;
                         if (!branch_site) {
                             P_bridges[1][b_idx][r] = P_mix;
-                            P_bridges[2][b_idx][r] = std::move(P_mix);
+                            P_bridges[2][b_idx][r] = P_mix;
                         }
                     } else {
                         for (int c = 0; c < 3; ++c) {
                             if (weights[c] <= 1e-12) continue;
                             if (part == 1) {
-                                P_bridges[c][b_idx][r] = mats_T[c].transition_matrix(bl * convs_T[c]);
+                                mats_T[c]->transition_matrix_into(bl * convs_T[c], P_bridges[c][b_idx][r]);
                             } else {
-                                P_bridges[c][b_idx][r] = mats_R[c].transition_matrix(bl * convs_R[c]);
+                                mats_R[c]->transition_matrix_into(bl * convs_R[c], P_bridges[c][b_idx][r]);
                             }
                         }
                     }
@@ -724,15 +820,19 @@ public:
 
         std::vector<Scalar> pattern_ll(num_patterns, -1e20);
         std::vector<Scalar> weighted_pattern_ll(num_patterns, 0.0);
-        int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
+        int n_threads = in_omp_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
+        (void)n_threads;
 
-        #pragma omp parallel num_threads(n_threads)
+        #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
         {
-            LikelihoodEngine::BatchedInsideWorkspace ws;
+            thread_local LikelihoodEngine::BatchedInsideWorkspace ws;
             ws.init(num_nodes, S, tile_size);
-            Eigen::MatrixXd terms_mat(3, tile_size);
+            thread_local Eigen::MatrixXd terms_mat;
+            if (terms_mat.rows() != 3 || terms_mat.cols() < static_cast<Eigen::Index>(tile_size)) {
+                terms_mat.resize(3, std::max<Eigen::Index>(terms_mat.cols(), static_cast<Eigen::Index>(tile_size)));
+            }
 
             #pragma omp for schedule(static)
             for (size_t tile = 0; tile < num_tiles; ++tile) {
@@ -752,7 +852,7 @@ public:
                         if (out_site_ll) pattern_ll[p] = pll;
                     }
                 } else {
-                    terms_mat.leftCols(B).setConstant(-std::numeric_limits<Scalar>::infinity());
+                    terms_mat.topLeftCorner(3, B).setConstant(-std::numeric_limits<Scalar>::infinity());
                     for (int c = 0; c < 3; ++c) {
                         if (class_w[c] <= 1e-12) continue;
                         Scalar log_cw = std::log(class_w[c]);
@@ -767,7 +867,7 @@ public:
                         }
                     }
                     for (Eigen::Index b = 0; b < B; ++b) {
-                        Scalar max_term = terms_mat.col(b).maxCoeff();
+                        Scalar max_term = terms_mat.col(b).head(3).maxCoeff();
                         Scalar pll = -1e20;
                         if (max_term > -1e19) {
                             Scalar sum_exp = 0.0;
@@ -836,26 +936,25 @@ public:
 
         const bool shared_norm = (settings.normalization == RELAXNormalization::SharedMixture);
         const bool branch_site = (settings.mixture_level == RELAXMixtureLevel::BranchSite);
-        std::vector<MG94Matrix> mats_R(3), mats_T(3), mats_U(3);
-        const int n_mat_jobs = has_unclassified ? 9 : 6;
-        #pragma omp parallel for schedule(static)
-        for (int job = 0; job < n_mat_jobs; ++job) {
-            const int c = job % 3;
-            // PerClass only needs matrices for classes that contribute; SharedMixture needs
-            // every class's mean rate for the mixture normalization.
-            const std::vector<Scalar>& jw = (job >= 6) ? wt_U : weights;
-            if (jw[c] <= 1e-12 && !shared_norm) continue;
-            MG94Parameters p = bp;
-            p.alpha = 1.0;
-            if (job < 3) {
+        const Scalar min_lookup_w = shared_norm ? 0.0 : 1e-12;
+        std::array<MG94Matrix, 3> fb_R, fb_T, fb_U;
+        std::array<const MG94Matrix*, 3> mats_R{nullptr, nullptr, nullptr};
+        std::array<const MG94Matrix*, 3> mats_T{nullptr, nullptr, nullptr};
+        std::array<const MG94Matrix*, 3> mats_U{nullptr, nullptr, nullptr};
+        for (int c = 0; c < 3; ++c) {
+            if (weights[c] > min_lookup_w) {
+                MG94Parameters p = bp;
+                p.alpha = 1.0;
                 p.beta = omegas_R[c];
-                mats_R[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
-            } else if (job < 6) {
+                mats_R[c] = &get_cached_mg94(p, fb_R[c]);
                 p.beta = omegas_T[c];
-                mats_T[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
-            } else {
+                mats_T[c] = &get_cached_mg94(p, fb_T[c]);
+            }
+            if (has_unclassified && wt_U[c] > min_lookup_w) {
+                MG94Parameters p = bp;
+                p.alpha = 1.0;
                 p.beta = om_U[c];
-                mats_U[c].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
+                mats_U[c] = &get_cached_mg94(p, fb_U[c]);
             }
         }
         const std::vector<Scalar> convs_R = class_conversion_factors(mats_R, weights);
@@ -871,51 +970,48 @@ public:
         // P and dP/dt for every contributing (class, branch), built in parallel over branches.
         // In BranchSite mode (or on unclassified branches) the classes are mixed using br_w:
         //   P_mix = sum_c br_w[c] P_c,  dP_mix = sum_c br_w[c] conv_c Q_c P_c.
-        #pragma omp parallel for schedule(static)
-        for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
-            const int nid = branch_ids[bi];
-            const Scalar bl = branch_lengths[nid];
-            const int part = branch_partition[nid];
-            const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
-            if (branch_site || part == 2) {
-                Matrix P_mix = Matrix::Zero(S, S);
-                Matrix dP_mix = Matrix::Zero(S, S);
-                for (int c = 0; c < 3; ++c) {
-                    if (br_w[c] <= 1e-12) continue;
-                    Matrix P;
-                    Matrix dP;
-                    if (part == 1) {
-                        P = mats_T[c].transition_matrix(bl * convs_T[c]);
-                        dP = convs_T[c] * (mats_T[c].Q * P);
-                    } else if (part == 2) {
-                        P = mats_U[c].transition_matrix(bl * convs_U[c]);
-                        dP = convs_U[c] * (mats_U[c].Q * P);
-                    } else {
-                        P = mats_R[c].transition_matrix(bl * convs_R[c]);
-                        dP = convs_R[c] * (mats_R[c].Q * P);
+        int prep_threads = (branch_ids.size() >= 32 && !in_omp_parallel())
+            ? LikelihoodEngine::optimal_omp_threads(branch_ids.size(), 16)
+            : 1;
+        (void)prep_threads;
+        #pragma omp parallel num_threads(prep_threads) if(prep_threads > 1)
+        {
+            Matrix scratch_P(S, S), scratch_dP(S, S);
+            #pragma omp for schedule(static)
+            for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
+                const int nid = branch_ids[bi];
+                const Scalar bl = branch_lengths[nid];
+                const int part = branch_partition[nid];
+                const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                if (branch_site || part == 2) {
+                    Matrix& P_mix = P_c[0][nid];
+                    Matrix& dP_mix = dP_c[0][nid];
+                    P_mix.setZero(S, S);
+                    dP_mix.setZero(S, S);
+                    for (int c = 0; c < 3; ++c) {
+                        if (br_w[c] <= 1e-12) continue;
+                        if (part == 1) {
+                            mats_T[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_T[c], convs_T[c], P_mix, dP_mix, scratch_P, scratch_dP);
+                        } else if (part == 2) {
+                            mats_U[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_U[c], convs_U[c], P_mix, dP_mix, scratch_P, scratch_dP);
+                        } else {
+                            mats_R[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_R[c], convs_R[c], P_mix, dP_mix, scratch_P, scratch_dP);
+                        }
                     }
-                    P_mix.noalias() += br_w[c] * P;
-                    dP_mix.noalias() += br_w[c] * dP;
-                }
-                P_c[0][nid] = P_mix;
-                dP_c[0][nid] = dP_mix;
-                if (!branch_site) {
-                    P_c[1][nid] = P_mix;
-                    P_c[2][nid] = std::move(P_mix);
-                    dP_c[1][nid] = dP_mix;
-                    dP_c[2][nid] = std::move(dP_mix);
-                }
-            } else {
-                for (int c = 0; c < 3; ++c) {
-                    if (weights[c] <= 1e-12) continue;
-                    if (part == 1) {
-                        Matrix P = mats_T[c].transition_matrix(bl * convs_T[c]);
-                        dP_c[c][nid] = convs_T[c] * (mats_T[c].Q * P);
-                        P_c[c][nid] = std::move(P);
-                    } else {
-                        Matrix P = mats_R[c].transition_matrix(bl * convs_R[c]);
-                        dP_c[c][nid] = convs_R[c] * (mats_R[c].Q * P);
-                        P_c[c][nid] = std::move(P);
+                    if (!branch_site) {
+                        P_c[1][nid] = P_mix;
+                        P_c[2][nid] = P_mix;
+                        dP_c[1][nid] = dP_mix;
+                        dP_c[2][nid] = dP_mix;
+                    }
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        if (weights[c] <= 1e-12) continue;
+                        if (part == 1) {
+                            mats_T[c]->transition_and_derivative(bl * convs_T[c], convs_T[c], P_c[c][nid], dP_c[c][nid]);
+                        } else {
+                            mats_R[c]->transition_and_derivative(bl * convs_R[c], convs_R[c], P_c[c][nid], dP_c[c][nid]);
+                        }
                     }
                 }
             }
@@ -924,6 +1020,7 @@ public:
         std::array<std::vector<std::array<Matrix, 3>>, 3> P_bridges_c;
         std::array<std::vector<std::array<Matrix, 3>>, 3> dP_bridges_c;
         if (!tree.bridges.empty()) {
+            Matrix scratch_P(S, S), scratch_dP(S, S);
             for (int c = 0; c < 3; ++c) {
                 P_bridges_c[c].resize(tree.bridges.size());
                 dP_bridges_c[c].resize(tree.bridges.size());
@@ -940,78 +1037,39 @@ public:
                     Scalar bl = wb.branch_lengths[r] * scale;
                     Scalar dbl_dt = (base_bl > 1e-12) ? (wb.branch_lengths[r] / base_bl) : 0.0;
                     if (branch_site || part == 2) {
-                        Matrix P_mix = Matrix::Zero(S, S);
-                        Matrix dP_mix = Matrix::Zero(S, S);
+                        Matrix& P_mix = P_bridges_c[0][b_idx][r];
+                        Matrix& dP_mix = dP_bridges_c[0][b_idx][r];
+                        P_mix.setZero(S, S);
+                        dP_mix.setZero(S, S);
                         for (int c = 0; c < 3; ++c) {
                             if (br_w[c] <= 1e-12) continue;
-                            Matrix P, dP;
                             if (part == 1) {
-                                P = mats_T[c].transition_matrix(bl * convs_T[c]);
-                                dP = (dbl_dt * convs_T[c]) * (mats_T[c].Q * P);
+                                mats_T[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_T[c], dbl_dt * convs_T[c], P_mix, dP_mix, scratch_P, scratch_dP);
                             } else if (part == 2) {
-                                P = mats_U[c].transition_matrix(bl * convs_U[c]);
-                                dP = (dbl_dt * convs_U[c]) * (mats_U[c].Q * P);
+                                mats_U[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_U[c], dbl_dt * convs_U[c], P_mix, dP_mix, scratch_P, scratch_dP);
                             } else {
-                                P = mats_R[c].transition_matrix(bl * convs_R[c]);
-                                dP = (dbl_dt * convs_R[c]) * (mats_R[c].Q * P);
+                                mats_R[c]->add_weighted_transition_and_derivative(br_w[c], bl * convs_R[c], dbl_dt * convs_R[c], P_mix, dP_mix, scratch_P, scratch_dP);
                             }
-                            P_mix.noalias() += br_w[c] * P;
-                            dP_mix.noalias() += br_w[c] * dP;
                         }
-                        P_bridges_c[0][b_idx][r] = P_mix;
-                        dP_bridges_c[0][b_idx][r] = dP_mix;
                         if (!branch_site) {
                             P_bridges_c[1][b_idx][r] = P_mix;
-                            P_bridges_c[2][b_idx][r] = std::move(P_mix);
+                            P_bridges_c[2][b_idx][r] = P_mix;
                             dP_bridges_c[1][b_idx][r] = dP_mix;
-                            dP_bridges_c[2][b_idx][r] = std::move(dP_mix);
+                            dP_bridges_c[2][b_idx][r] = dP_mix;
                         }
                     } else {
                         for (int c = 0; c < 3; ++c) {
                             if (weights[c] <= 1e-12) continue;
                             if (part == 1) {
-                                Matrix P = mats_T[c].transition_matrix(bl * convs_T[c]);
-                                dP_bridges_c[c][b_idx][r] = (dbl_dt * convs_T[c]) * (mats_T[c].Q * P);
-                                P_bridges_c[c][b_idx][r] = std::move(P);
+                                mats_T[c]->transition_and_derivative(bl * convs_T[c], dbl_dt * convs_T[c], P_bridges_c[c][b_idx][r], dP_bridges_c[c][b_idx][r]);
                             } else {
-                                Matrix P = mats_R[c].transition_matrix(bl * convs_R[c]);
-                                dP_bridges_c[c][b_idx][r] = (dbl_dt * convs_R[c]) * (mats_R[c].Q * P);
-                                P_bridges_c[c][b_idx][r] = std::move(P);
+                                mats_R[c]->transition_and_derivative(bl * convs_R[c], dbl_dt * convs_R[c], P_bridges_c[c][b_idx][r], dP_bridges_c[c][b_idx][r]);
                             }
                         }
                     }
                 }
             }
         }
-
-        auto eval_bridge_dL = [&](int c, size_t b_idx, Eigen::Index b, const LikelihoodEngine::BatchedInsideOutsideWorkspace& ws) -> Scalar {
-            const auto& wb = tree.bridges[b_idx];
-            int32_t uid = wb.hub_node_id;
-            int32_t id_A = wb.children[0];
-            int32_t id_B = wb.children[1];
-            int32_t id_C = wb.children[2];
-            auto mA = ws.P_D[id_A].col(b);
-            auto mB = ws.P_D[id_B].col(b);
-            auto mC = ws.P_D[id_C].col(b);
-            auto u_col = ws.U[uid].col(b);
-            Scalar dL = 0.0;
-            if (wb.weights[0] > 0.0) {
-                Vector y0 = mA.cwiseProduct(mB);
-                dL += wb.weights[0] * u_col.cwiseProduct(mC).dot(dP_bridges_c[c][b_idx][0] * y0);
-            }
-            if (wb.weights[1] > 0.0) {
-                Vector y1 = mA.cwiseProduct(mC);
-                dL += wb.weights[1] * u_col.cwiseProduct(mB).dot(dP_bridges_c[c][b_idx][1] * y1);
-            }
-            if (wb.weights[2] > 0.0) {
-                Vector y2 = mB.cwiseProduct(mC);
-                dL += wb.weights[2] * u_col.cwiseProduct(mA).dot(dP_bridges_c[c][b_idx][2] * y2);
-            }
-            int boost = ws.boost_counts(uid, b);
-            while (boost > 0) { dL *= 1e150; boost--; }
-            while (boost < 0) { dL *= 1e-150; boost++; }
-            return dL;
-        };
 
         std::vector<Scalar> class_w = weights;
         if (branch_site) {
@@ -1020,17 +1078,71 @@ public:
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         Matrix pattern_grad = Matrix::Zero(num_nodes, num_patterns);
-        int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
+        int n_threads = in_omp_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
+        (void)n_threads;
 
-        #pragma omp parallel num_threads(n_threads)
+        #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
         {
-            std::array<LikelihoodEngine::BatchedInsideOutsideWorkspace, 3> io_c;
+            thread_local std::array<LikelihoodEngine::BatchedInsideOutsideWorkspace, 3> io_c;
             int n_active_ws = branch_site ? 1 : 3;
             for (int c = 0; c < n_active_ws; ++c) io_c[c].init(num_nodes, S, tile_size);
-            Eigen::MatrixXd post_w(3, tile_size);
-            Matrix dP_D(S, tile_size);
+            thread_local Eigen::MatrixXd post_w;
+            if (post_w.rows() != 3 || post_w.cols() < static_cast<Eigen::Index>(tile_size)) {
+                post_w.resize(3, std::max<Eigen::Index>(post_w.cols(), static_cast<Eigen::Index>(tile_size)));
+            }
+            thread_local Matrix dP_D, br_Y, br_Z, br_W;
+            if (dP_D.rows() != S || dP_D.cols() < static_cast<Eigen::Index>(tile_size)) {
+                Eigen::Index cap = std::max<Eigen::Index>(dP_D.cols(), static_cast<Eigen::Index>(tile_size));
+                dP_D.resize(S, cap);
+                br_Y.resize(S, cap);
+                br_Z.resize(S, cap);
+                br_W.resize(S, cap);
+            }
+            thread_local Eigen::RowVectorXd dots;
+            if (dots.cols() < static_cast<Eigen::Index>(tile_size)) {
+                dots.resize(tile_size);
+            }
+
+            auto accum_bridge_batch = [&](int c, size_t b_idx, int32_t bid, size_t p_start, Eigen::Index B, const auto& scale_vec) {
+                const auto& wb = tree.bridges[b_idx];
+                int32_t uid = wb.hub_node_id;
+                int32_t id_A = wb.children[0];
+                int32_t id_B = wb.children[1];
+                int32_t id_C = wb.children[2];
+                auto M_A = io_c[c].P_D[id_A].leftCols(B);
+                auto M_B = io_c[c].P_D[id_B].leftCols(B);
+                auto M_C = io_c[c].P_D[id_C].leftCols(B);
+                auto U_uid = io_c[c].U[uid].leftCols(B);
+                auto Y_sub = br_Y.leftCols(B);
+                auto Z_sub = br_Z.leftCols(B);
+                auto W_sub = br_W.leftCols(B);
+                for (int r = 0; r < 3; ++r) {
+                    if (wb.weights[r] <= 0.0) continue;
+                    if (r == 0) {
+                        Y_sub.array() = M_A.array() * M_B.array();
+                        W_sub.array() = wb.weights[0] * (U_uid.array() * M_C.array());
+                    } else if (r == 1) {
+                        Y_sub.array() = M_A.array() * M_C.array();
+                        W_sub.array() = wb.weights[1] * (U_uid.array() * M_B.array());
+                    } else {
+                        Y_sub.array() = M_B.array() * M_C.array();
+                        W_sub.array() = wb.weights[2] * (U_uid.array() * M_A.array());
+                    }
+                    Z_sub.noalias() = dP_bridges_c[c][b_idx][r] * Y_sub;
+                    dots.head(B).noalias() = W_sub.cwiseProduct(Z_sub).colwise().sum();
+                    for (Eigen::Index b = 0; b < B; ++b) {
+                        Scalar sv = scale_vec(b);
+                        if (sv == 0.0) continue;
+                        Scalar dL = dots(b);
+                        int boost = io_c[c].boost_counts(uid, b);
+                        while (boost > 0) { dL *= 1e150; boost--; }
+                        while (boost < 0) { dL *= 1e-150; boost++; }
+                        pattern_grad(bid, p_start + b) += sv * dL;
+                    }
+                }
+            };
 
             #pragma omp for schedule(static)
             for (size_t tile = 0; tile < num_tiles; ++tile) {
@@ -1053,32 +1165,39 @@ public:
                     for (const auto& node : tree.nodes) {
                         if (node.id != tree.root_id) {
                             int32_t vid = node.id;
-                            dP_D_sub.noalias() = dP_c[0][vid] * io_c[0].D[vid].leftCols(B);
-                            auto V_sub = io_c[0].V[vid].leftCols(B);
+                            if (node.is_leaf && leaf_to_taxon[vid] != static_cast<size_t>(-1)) {
+                                LikelihoodEngine::compute_leaf_P_D_batch(
+                                    dP_c[0][vid], aln, p_start, B, leaf_to_taxon[vid], S, dP_D_sub, io_c[0].row_sum_scratch
+                                );
+                            } else {
+                                dP_D_sub.noalias() = dP_c[0][vid] * io_c[0].D[vid].leftCols(B);
+                            }
+                            dots.head(B).noalias() = io_c[0].V[vid].leftCols(B).cwiseProduct(dP_D_sub).colwise().sum();
                             for (Eigen::Index b = 0; b < B; ++b) {
                                 Scalar L_b = io_c[0].likelihood(b);
                                 if (L_b > 0.0) {
                                     size_t p = p_start + b;
-                                    pattern_grad(vid, p) = (aln.patterns[p].weight / L_b) * V_sub.col(b).dot(dP_D_sub.col(b));
+                                    pattern_grad(vid, p) = (aln.patterns[p].weight / L_b) * dots(b);
                                 }
                             }
                         }
                     }
-                    for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
-                        const auto& wb = tree.bridges[b_idx];
-                        int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
-                        if (bid >= 0 && bid != tree.root_id && static_cast<size_t>(bid) < num_nodes) {
-                            for (Eigen::Index b = 0; b < B; ++b) {
-                                Scalar L_b = io_c[0].likelihood(b);
-                                if (L_b > 0.0) {
-                                    size_t p = p_start + b;
-                                    pattern_grad(bid, p) += (aln.patterns[p].weight / L_b) * eval_bridge_dL(0, b_idx, b, io_c[0]);
-                                }
+                    if (!tree.bridges.empty()) {
+                        Eigen::RowVectorXd sc(B);
+                        for (Eigen::Index b = 0; b < B; ++b) {
+                            Scalar L_b = io_c[0].likelihood(b);
+                            sc(b) = (L_b > 0.0) ? (aln.patterns[p_start + b].weight / L_b) : 0.0;
+                        }
+                        for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
+                            const auto& wb = tree.bridges[b_idx];
+                            int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
+                            if (bid >= 0 && bid != tree.root_id && static_cast<size_t>(bid) < num_nodes) {
+                                accum_bridge_batch(0, b_idx, bid, p_start, B, sc);
                             }
                         }
                     }
                 } else {
-                    post_w.leftCols(B).setZero();
+                    post_w.topLeftCorner(3, B).setZero();
                     for (int c = 0; c < 3; ++c) {
                         if (class_w[c] <= 1e-12) continue;
                         LikelihoodEngine::compute_inside_outside_batch_in_place(
@@ -1106,7 +1225,7 @@ public:
                             if (sum_exp > 0.0) {
                                 size_t p = p_start + b;
                                 pattern_ll[p] = aln.patterns[p].weight * (max_ll + std::log(sum_exp));
-                                post_w.col(b) /= sum_exp;
+                                post_w.col(b).head(3) /= sum_exp;
                             }
                         }
                     }
@@ -1114,34 +1233,42 @@ public:
                     for (const auto& node : tree.nodes) {
                         if (node.id != tree.root_id) {
                             int32_t vid = node.id;
+                            const bool is_mapped_leaf = (node.is_leaf && leaf_to_taxon[vid] != static_cast<size_t>(-1));
                             for (int c = 0; c < 3; ++c) {
                                 if (class_w[c] <= 1e-12) continue;
-                                dP_D_sub.noalias() = dP_c[c][vid] * io_c[c].D[vid].leftCols(B);
-                                auto V_sub = io_c[c].V[vid].leftCols(B);
+                                if (is_mapped_leaf) {
+                                    LikelihoodEngine::compute_leaf_P_D_batch(
+                                        dP_c[c][vid], aln, p_start, B, leaf_to_taxon[vid], S, dP_D_sub, io_c[c].row_sum_scratch
+                                    );
+                                } else {
+                                    dP_D_sub.noalias() = dP_c[c][vid] * io_c[c].D[vid].leftCols(B);
+                                }
+                                dots.head(B).noalias() = io_c[c].V[vid].leftCols(B).cwiseProduct(dP_D_sub).colwise().sum();
                                 for (Eigen::Index b = 0; b < B; ++b) {
                                     Scalar pw = post_w(c, b);
                                     Scalar L_b = io_c[c].likelihood(b);
                                     if (pw > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        pattern_grad(vid, p) += aln.patterns[p].weight * pw * (V_sub.col(b).dot(dP_D_sub.col(b)) / L_b);
+                                        pattern_grad(vid, p) += aln.patterns[p].weight * pw * (dots(b) / L_b);
                                     }
                                 }
                             }
                         }
                     }
-                    for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
-                        const auto& wb = tree.bridges[b_idx];
-                        int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
-                        if (bid >= 0 && bid != tree.root_id && static_cast<size_t>(bid) < num_nodes) {
-                            for (int c = 0; c < 3; ++c) {
-                                if (class_w[c] <= 1e-12) continue;
-                                for (Eigen::Index b = 0; b < B; ++b) {
-                                    Scalar pw = post_w(c, b);
-                                    Scalar L_b = io_c[c].likelihood(b);
-                                    if (pw > 1e-12 && L_b > 0.0) {
-                                        size_t p = p_start + b;
-                                        pattern_grad(bid, p) += aln.patterns[p].weight * pw * (eval_bridge_dL(c, b_idx, b, io_c[c]) / L_b);
-                                    }
+                    if (!tree.bridges.empty()) {
+                        Eigen::RowVectorXd sc(B);
+                        for (int c = 0; c < 3; ++c) {
+                            if (class_w[c] <= 1e-12) continue;
+                            for (Eigen::Index b = 0; b < B; ++b) {
+                                Scalar pw = post_w(c, b);
+                                Scalar L_b = io_c[c].likelihood(b);
+                                sc(b) = (pw > 1e-12 && L_b > 0.0) ? (aln.patterns[p_start + b].weight * pw / L_b) : 0.0;
+                            }
+                            for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
+                                const auto& wb = tree.bridges[b_idx];
+                                int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
+                                if (bid >= 0 && bid != tree.root_id && static_cast<size_t>(bid) < num_nodes) {
+                                    accum_bridge_batch(c, b_idx, bid, p_start, B, sc);
                                 }
                             }
                         }
@@ -1152,13 +1279,20 @@ public:
 
         Scalar total_log_l = neumaier_sum(pattern_ll);
         std::vector<Scalar> grad_b(num_nodes, 0.0);
-        std::vector<Scalar> row_vals(num_patterns, 0.0);
         for (size_t i = 0; i < num_nodes; ++i) {
             if (i == static_cast<size_t>(tree.root_id)) continue;
+            Scalar s_acc = 0.0, c_acc = 0.0;
             for (size_t p = 0; p < num_patterns; ++p) {
-                row_vals[p] = pattern_grad(i, p);
+                Scalar v = pattern_grad(i, p);
+                Scalar t = s_acc + v;
+                if (std::abs(s_acc) >= std::abs(v)) {
+                    c_acc += (s_acc - t) + v;
+                } else {
+                    c_acc += (v - t) + s_acc;
+                }
+                s_acc = t;
             }
-            grad_b[i] = neumaier_sum(row_vals);
+            grad_b[i] = s_acc + c_acc;
         }
 
         return {total_log_l, grad_b};
@@ -1293,11 +1427,16 @@ public:
                         new_bl[i] = 0.0;
                     }
                 }
-                auto [test_ll, test_grad] = compute_relax_branch_gradients(
-                    new_bl, omegas_R, weights, k, custom_base_params, custom_omegas_uncl, custom_weights_uncl);
+                Scalar test_ll = evaluate_relax_mixture(
+                    tree, omegas_R, weights, k, 1.0, nullptr, &new_bl,
+                    custom_base_params, custom_omegas_uncl, custom_weights_uncl
+                );
                 if (test_ll > curr_ll + 1e-4 * step_size * dir_dot_grad) {
-                    new_ll = test_ll;
-                    new_grad = test_grad;
+                    auto [grad_ll, test_grad] = compute_relax_branch_gradients(
+                        new_bl, omegas_R, weights, k, custom_base_params, custom_omegas_uncl, custom_weights_uncl
+                    );
+                    new_ll = grad_ll;
+                    new_grad = std::move(test_grad);
                     line_search_ok = true;
                     break;
                 }
@@ -1340,6 +1479,337 @@ public:
         }
 
         return best_bl;
+    }
+
+    // Analytical 5D Fréchet L-BFGS-B optimizer for GTR nucleotide exchangeabilities in BranchSite RELAX
+    MG94Parameters optimize_relax_gtr_rates(
+        const std::vector<Scalar>& omegas_R,
+        const std::vector<Scalar>& weights,
+        Scalar k,
+        Scalar tree_scale,
+        const std::vector<Scalar>* custom_branch_lengths,
+        const std::vector<Scalar>* custom_omegas_uncl,
+        const std::vector<Scalar>* custom_weights_uncl,
+        const MG94Parameters& start_base,
+        Scalar cur_ll,
+        Scalar& out_ll
+    ) const {
+        out_ll = cur_ll;
+        if (settings.mixture_level != RELAXMixtureLevel::BranchSite || !tree.bridges.empty() ||
+            start_base.delta != 0.0 || start_base.psi != 0.0 || start_base.syn_pair_rates != nullptr) {
+            return start_base;
+        }
+        size_t num_nodes = tree.num_nodes();
+        size_t num_patterns = aln.patterns.size();
+        int S = code->num_sense_codons;
+        const bool has_unclassified = !unclassified_branch_names.empty();
+        const bool shared_norm = (settings.normalization == RELAXNormalization::SharedMixture);
+        const Scalar min_lookup_w = shared_norm ? 0.0 : 1e-12;
+        const std::vector<Scalar>& om_U = custom_omegas_uncl ? *custom_omegas_uncl : omegas_uncl;
+        const std::vector<Scalar>& wt_U = custom_weights_uncl ? *custom_weights_uncl : weights_uncl;
+
+        std::vector<Scalar> omegas_T(3);
+        for (int c = 0; c < 3; ++c) {
+            if (omegas_R[c] <= 1e-12) {
+                omegas_T[c] = (k > 0) ? 0.0 : 1.0;
+            } else {
+                omegas_T[c] = std::clamp(std::pow(omegas_R[c], k), 1e-6, 10000.0);
+            }
+        }
+
+        const Scalar lo = std::log(1e-4);
+        const Scalar hi = std::log(1e4);
+        auto unpack = [&](const Vector& x) {
+            MG94Parameters p = start_base;
+            p.theta_AC = std::exp(std::clamp(x(0), lo, hi));
+            p.theta_AT = std::exp(std::clamp(x(1), lo, hi));
+            p.theta_CG = std::exp(std::clamp(x(2), lo, hi));
+            p.theta_CT = std::exp(std::clamp(x(3), lo, hi));
+            p.theta_GT = std::exp(std::clamp(x(4), lo, hi));
+            return p;
+        };
+        auto pair_to_theta_idx = [](int u, int v) -> int {
+            int l = std::min(u, v), h = std::max(u, v);
+            if (l == 0 && h == 1) return 0;
+            if (l == 0 && h == 3) return 1;
+            if (l == 1 && h == 2) return 2;
+            if (l == 1 && h == 3) return 3;
+            if (l == 2 && h == 3) return 4;
+            return -1;
+        };
+
+        std::vector<int> branch_ids;
+        branch_ids.reserve(num_nodes);
+        for (const auto& node : tree.nodes) {
+            if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) branch_ids.push_back(node.id);
+        }
+
+        struct Obj {
+            const RELAXAnalyzer* self;
+            const std::vector<Scalar>& omegas_R;
+            const std::vector<Scalar>& omegas_T;
+            const std::vector<Scalar>& weights;
+            const std::vector<Scalar>& om_U;
+            const std::vector<Scalar>& wt_U;
+            const std::vector<Scalar>* custom_branch_lengths;
+            const std::vector<int>& branch_ids;
+            Scalar tree_scale, min_lookup_w;
+            bool has_unclassified, shared_norm;
+            int S;
+            size_t num_nodes, num_patterns;
+            std::function<MG94Parameters(const Vector&)> unpack_fn;
+            int (*pair_fn)(int, int);
+
+            Scalar operator()(const Vector& x, Vector& grad) {
+                MG94Parameters cand = unpack_fn(x);
+                std::array<MG94Matrix, 3> fb_R, fb_T, fb_U;
+                std::array<const MG94Matrix*, 3> mats_R{nullptr, nullptr, nullptr};
+                std::array<const MG94Matrix*, 3> mats_T{nullptr, nullptr, nullptr};
+                std::array<const MG94Matrix*, 3> mats_U{nullptr, nullptr, nullptr};
+                for (int c = 0; c < 3; ++c) {
+                    if (weights[c] > min_lookup_w) {
+                        MG94Parameters p = cand; p.alpha = 1.0; p.beta = omegas_R[c];
+                        mats_R[c] = &self->get_cached_mg94(p, fb_R[c]);
+                        p.beta = omegas_T[c];
+                        mats_T[c] = &self->get_cached_mg94(p, fb_T[c]);
+                    }
+                    if (has_unclassified && wt_U[c] > min_lookup_w) {
+                        MG94Parameters p = cand; p.alpha = 1.0; p.beta = om_U[c];
+                        mats_U[c] = &self->get_cached_mg94(p, fb_U[c]);
+                    }
+                }
+                const std::vector<Scalar> convs_R = self->class_conversion_factors(mats_R, weights);
+                const std::vector<Scalar> convs_T = self->class_conversion_factors(mats_T, weights);
+                const std::vector<Scalar> convs_U = has_unclassified ? self->class_conversion_factors(mats_U, wt_U) : std::vector<Scalar>{1.0, 1.0, 1.0};
+
+                std::vector<Matrix> P_branches(num_nodes);
+                int prep_threads = (branch_ids.size() >= 32 && !self->in_omp_parallel())
+                    ? LikelihoodEngine::optimal_omp_threads(branch_ids.size(), 16)
+                    : 1;
+                (void)prep_threads;
+                #pragma omp parallel num_threads(prep_threads) if(prep_threads > 1)
+                {
+                    Matrix scratch_P(S, S);
+                    #pragma omp for schedule(static)
+                    for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
+                        const int nid = branch_ids[bi];
+                        Scalar bl = custom_branch_lengths ? (*custom_branch_lengths)[nid] : (self->tree.nodes[nid].branch_length * tree_scale);
+                        int part = self->branch_partition[nid];
+                        const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                        Matrix& P_mix = P_branches[nid];
+                        P_mix.setZero(S, S);
+                        for (int c = 0; c < 3; ++c) {
+                            if (br_w[c] <= 1e-12) continue;
+                            if (part == 1) mats_T[c]->add_weighted_transition(br_w[c], bl * convs_T[c], P_mix, scratch_P);
+                            else if (part == 2) mats_U[c]->add_weighted_transition(br_w[c], bl * convs_U[c], P_mix, scratch_P);
+                            else mats_R[c]->add_weighted_transition(br_w[c], bl * convs_R[c], P_mix, scratch_P);
+                        }
+                    }
+                }
+
+                std::vector<Scalar> pattern_ll(num_patterns, -1e20);
+                int n_threads = self->in_omp_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
+                const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
+                const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
+                (void)n_threads;
+
+                std::vector<std::vector<Matrix>> thr_A(n_threads, std::vector<Matrix>(num_nodes, Matrix::Zero(S, S)));
+                #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
+                {
+#ifdef _OPENMP
+                    int tid = omp_get_thread_num();
+#else
+                    int tid = 0;
+#endif
+                    thread_local LikelihoodEngine::BatchedInsideOutsideWorkspace io_ws;
+                    io_ws.init(num_nodes, S, tile_size);
+                    thread_local Matrix V_sc;
+                    if (V_sc.rows() != S || V_sc.cols() < static_cast<Eigen::Index>(tile_size)) {
+                        V_sc.resize(S, std::max<Eigen::Index>(V_sc.cols(), static_cast<Eigen::Index>(tile_size)));
+                    }
+
+                    #pragma omp for schedule(static)
+                    for (size_t tile = 0; tile < num_tiles; ++tile) {
+                        size_t p_start = tile * tile_size;
+                        size_t p_end = std::min(num_patterns, p_start + tile_size);
+                        Eigen::Index B = static_cast<Eigen::Index>(p_end - p_start);
+                        LikelihoodEngine::compute_inside_outside_batch_in_place(
+                            self->tree, self->aln, p_start, p_end, self->leaf_to_taxon, P_branches, self->aln.codon_frequencies_f3x4, S, io_ws, nullptr
+                        );
+                        for (Eigen::Index b = 0; b < B; ++b) {
+                            if (io_ws.likelihood(b) > 0.0) {
+                                pattern_ll[p_start + b] = self->aln.patterns[p_start + b].weight * io_ws.log_likelihood(b);
+                            }
+                        }
+                        auto V_sc_sub = V_sc.leftCols(B);
+                        for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
+                            int32_t bid = branch_ids[bi];
+                            auto V_sub = io_ws.V[bid].leftCols(B);
+                            auto D_sub = io_ws.D[bid].leftCols(B);
+                            for (Eigen::Index b = 0; b < B; ++b) {
+                                Scalar L_b = io_ws.likelihood(b);
+                                if (L_b > 0.0) {
+                                    V_sc_sub.col(b).noalias() = (self->aln.patterns[p_start + b].weight / L_b) * V_sub.col(b);
+                                } else {
+                                    V_sc_sub.col(b).setZero();
+                                }
+                            }
+                            thr_A[tid][bid].noalias() += V_sc_sub * D_sub.transpose();
+                        }
+                    }
+                }
+
+                Scalar total_ll = neumaier_sum(pattern_ll);
+                std::array<std::array<Matrix, 3>, 3> H;
+                std::array<std::array<Scalar, 3>, 3> S_scale{};
+                for (int p = 0; p < 3; ++p) {
+                    for (int c = 0; c < 3; ++c) H[p][c] = Matrix::Zero(S, S);
+                }
+
+                Matrix A_b(S, S), A_tilde(S, S), E_loewner(S, S), P_tmp(S, S), dP_bc(S, S);
+                for (size_t bi = 0; bi < branch_ids.size(); ++bi) {
+                    int nid = branch_ids[bi];
+                    A_b.setZero();
+                    for (int t = 0; t < n_threads; ++t) A_b.noalias() += thr_A[t][nid];
+
+                    int part = self->branch_partition[nid];
+                    const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                    const auto& mats_p = (part == 1) ? mats_T : ((part == 2) ? mats_U : mats_R);
+                    const auto& convs_p = (part == 1) ? convs_T : ((part == 2) ? convs_U : convs_R);
+                    Scalar bl = custom_branch_lengths ? (*custom_branch_lengths)[nid] : (self->tree.nodes[nid].branch_length * tree_scale);
+
+                    for (int c = 0; c < 3; ++c) {
+                        if (br_w[c] <= 1e-12) continue;
+                        Scalar tau_bc = bl * convs_p[c];
+                        A_tilde.noalias() = mats_p[c]->U_pi.transpose() * A_b * mats_p[c]->V_pi.transpose();
+                        LikelihoodEngine::compute_symmetric_loewner(mats_p[c]->eigenvalues, tau_bc, E_loewner);
+                        H[part][c].noalias() += br_w[c] * A_tilde.cwiseProduct(E_loewner);
+                        mats_p[c]->transition_and_derivative(tau_bc, 1.0, P_tmp, dP_bc);
+                        S_scale[part][c] += tau_bc * br_w[c] * A_b.cwiseProduct(dP_bc).sum();
+                    }
+                }
+
+                std::array<std::array<Matrix, 3>, 3> W;
+                for (int part = 0; part < 3; ++part) {
+                    if (part == 2 && !has_unclassified) continue;
+                    const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                    const auto& mats_p = (part == 1) ? mats_T : ((part == 2) ? mats_U : mats_R);
+                    for (int c = 0; c < 3; ++c) {
+                        if (br_w[c] <= 1e-12 || !mats_p[c]) continue;
+                        W[part][c].noalias() = mats_p[c]->V_pi.transpose() * H[part][c] * mats_p[c]->U_pi.transpose();
+                    }
+                }
+
+                std::array<Scalar, 5> d_theta{0.0, 0.0, 0.0, 0.0, 0.0};
+                std::array<std::array<std::array<Scalar, 5>, 3>, 3> dmu{};
+                for (int i = 0; i < S; ++i) {
+                    for (int j = 0; j < S; ++j) {
+                        if (i == j) continue;
+                        const auto& diff = self->code->diff_matrix[i][j];
+                        if (diff.num_diffs != 1) continue;
+                        int th = pair_fn(diff.diff_from[0], diff.diff_to[0]);
+                        if (th < 0) continue;
+                        Scalar nuc_f = self->aln.pos_nuc_frequencies(diff.diff_pos[0], diff.diff_to[0]);
+
+                        for (int part = 0; part < 3; ++part) {
+                            if (part == 2 && !has_unclassified) continue;
+                            const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                            const auto& mats_p = (part == 1) ? mats_T : ((part == 2) ? mats_U : mats_R);
+                            const auto& om_p = (part == 1) ? omegas_T : ((part == 2) ? om_U : omegas_R);
+                            for (int c = 0; c < 3; ++c) {
+                                if (br_w[c] <= min_lookup_w || !mats_p[c]) continue;
+                                Scalar dq = (diff.synonymous ? 1.0 : om_p[c]) * nuc_f;
+                                dmu[part][c][th] += mats_p[c]->pi(i) * dq;
+                                if (br_w[c] > 1e-12) {
+                                    d_theta[th] += dq * (W[part][c](i, j) - W[part][c](i, i));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (int part = 0; part < 3; ++part) {
+                    if (part == 2 && !has_unclassified) continue;
+                    const std::vector<Scalar>& br_w = (part == 2) ? wt_U : weights;
+                    const auto& mats_p = (part == 1) ? mats_T : ((part == 2) ? mats_U : mats_R);
+                    if (shared_norm) {
+                        Scalar w_sum = 0.0, mu_mix = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            Scalar w = std::max(0.0, br_w[c]);
+                            w_sum += w;
+                            if (w > 0.0 && mats_p[c]) mu_mix += w * mats_p[c]->scale_factor;
+                        }
+                        if (w_sum > 0.0) mu_mix /= w_sum;
+                        if (mu_mix > 1e-12 && w_sum > 0.0) {
+                            Scalar S_sum = S_scale[part][0] + S_scale[part][1] + S_scale[part][2];
+                            for (int r = 0; r < 5; ++r) {
+                                Scalar dmu_mix_r = 0.0;
+                                for (int c = 0; c < 3; ++c) {
+                                    Scalar w = std::max(0.0, br_w[c]);
+                                    if (w > 0.0) dmu_mix_r += w * dmu[part][c][r];
+                                }
+                                dmu_mix_r /= w_sum;
+                                d_theta[r] -= (dmu_mix_r / mu_mix) * S_sum;
+                            }
+                        }
+                    } else {
+                        for (int c = 0; c < 3; ++c) {
+                            if (br_w[c] <= 1e-12 || !mats_p[c]) continue;
+                            Scalar mu_c = mats_p[c]->scale_factor;
+                            if (mu_c > 1e-12) {
+                                for (int r = 0; r < 5; ++r) {
+                                    d_theta[r] -= (dmu[part][c][r] / mu_c) * S_scale[part][c];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Scalar thetas[5] = {cand.theta_AC, cand.theta_AT, cand.theta_CG, cand.theta_CT, cand.theta_GT};
+                grad.resize(5);
+                for (int r = 0; r < 5; ++r) {
+                    grad(r) = -thetas[r] * d_theta[r];
+                }
+                return -total_ll;
+            }
+        };
+
+        Obj obj{
+            this, omegas_R, omegas_T, weights, om_U, wt_U, custom_branch_lengths, branch_ids,
+            tree_scale, min_lookup_w, has_unclassified, shared_norm, S, num_nodes, num_patterns, unpack, pair_to_theta_idx
+        };
+
+        Vector x(5), lb(5), ub(5);
+        x(0) = std::log(std::clamp(start_base.theta_AC, 1e-4, 1e4));
+        x(1) = std::log(std::clamp(start_base.theta_AT, 1e-4, 1e4));
+        x(2) = std::log(std::clamp(start_base.theta_CG, 1e-4, 1e4));
+        x(3) = std::log(std::clamp(start_base.theta_CT, 1e-4, 1e4));
+        x(4) = std::log(std::clamp(start_base.theta_GT, 1e-4, 1e4));
+        lb.setConstant(lo);
+        ub.setConstant(hi);
+
+        LBFGSpp::LBFGSBParam<Scalar> param;
+        param.m = 5;
+        param.epsilon = 1e-5;
+        param.max_iterations = 12;
+        LBFGSpp::LBFGSBSolver<Scalar> solver(param);
+
+        Scalar fx = -cur_ll;
+        try {
+            solver.minimize(obj, x, fx, lb, ub);
+        } catch (...) {
+        }
+
+        MG94Parameters cand = unpack(x);
+        Scalar cand_ll = evaluate_relax_mixture(
+            tree, omegas_R, weights, k, tree_scale, nullptr, custom_branch_lengths,
+            &cand, custom_omegas_uncl, custom_weights_uncl
+        );
+        if (cand_ll > cur_ll) {
+            out_ll = cand_ll;
+            return cand;
+        }
+        return start_base;
     }
 
     // ---------------------------------------------------------------------------------
@@ -1583,31 +2053,40 @@ public:
             {
                 RELAXDist d_cur = decode_theta(J.theta, has_k);
                 const MG94Parameters saved_base = J.fit_base;
-                auto with_rates = [&](const std::array<Scalar, 5>& x) {
-                    MG94Parameters p = saved_base;
-                    p.theta_AC = std::exp(x[0]);
-                    p.theta_AT = std::exp(x[1]);
-                    p.theta_CG = std::exp(x[2]);
-                    p.theta_CT = std::exp(x[3]);
-                    p.theta_GT = std::exp(x[4]);
-                    return p;
-                };
-                std::array<Scalar, 5> x0 = {
-                    std::log(std::clamp(saved_base.theta_AC, 1e-4, 1e4)),
-                    std::log(std::clamp(saved_base.theta_AT, 1e-4, 1e4)),
-                    std::log(std::clamp(saved_base.theta_CG, 1e-4, 1e4)),
-                    std::log(std::clamp(saved_base.theta_CT, 1e-4, 1e4)),
-                    std::log(std::clamp(saved_base.theta_GT, 1e-4, 1e4))
-                };
-                const Scalar lo = std::log(1e-4), hi = std::log(1e4);
-                auto eval_nuc = [&](const std::array<Scalar, 5>& x) -> Scalar {
-                    MG94Parameters cand_p = with_rates(x);
-                    return -loglik_at(d_cur, J.bl, nullptr, &cand_p, &J.omegas_uncl, &J.weights_uncl);
-                };
-                auto o5 = NelderMeadND<5>::minimize(eval_nuc, x0, {lo, lo, lo, lo, lo}, {hi, hi, hi, hi, hi}, 1e-4, 200);
-                if (-o5.f > J.ll) {
-                    J.fit_base = with_rates(o5.x);
-                    J.ll = -o5.f;
+                if (settings.mixture_level == RELAXMixtureLevel::BranchSite && tree.bridges.empty() &&
+                    saved_base.delta == 0.0 && saved_base.psi == 0.0 && saved_base.syn_pair_rates == nullptr) {
+                    Scalar next_ll = J.ll;
+                    J.fit_base = optimize_relax_gtr_rates(
+                        d_cur.omegas, d_cur.weights, d_cur.k, 1.0, &J.bl, &J.omegas_uncl, &J.weights_uncl, saved_base, J.ll, next_ll
+                    );
+                    J.ll = next_ll;
+                } else {
+                    auto with_rates = [&](const std::array<Scalar, 5>& x) {
+                        MG94Parameters p = saved_base;
+                        p.theta_AC = std::exp(x[0]);
+                        p.theta_AT = std::exp(x[1]);
+                        p.theta_CG = std::exp(x[2]);
+                        p.theta_CT = std::exp(x[3]);
+                        p.theta_GT = std::exp(x[4]);
+                        return p;
+                    };
+                    std::array<Scalar, 5> x0 = {
+                        std::log(std::clamp(saved_base.theta_AC, 1e-4, 1e4)),
+                        std::log(std::clamp(saved_base.theta_AT, 1e-4, 1e4)),
+                        std::log(std::clamp(saved_base.theta_CG, 1e-4, 1e4)),
+                        std::log(std::clamp(saved_base.theta_CT, 1e-4, 1e4)),
+                        std::log(std::clamp(saved_base.theta_GT, 1e-4, 1e4))
+                    };
+                    const Scalar lo = std::log(1e-4), hi = std::log(1e4);
+                    auto eval_nuc = [&](const std::array<Scalar, 5>& x) -> Scalar {
+                        MG94Parameters cand_p = with_rates(x);
+                        return -loglik_at(d_cur, J.bl, nullptr, &cand_p, &J.omegas_uncl, &J.weights_uncl);
+                    };
+                    auto o5 = NelderMeadND<5>::minimize(eval_nuc, x0, {lo, lo, lo, lo, lo}, {hi, hi, hi, hi, hi}, 1e-4, 200);
+                    if (-o5.f > J.ll) {
+                        J.fit_base = with_rates(o5.x);
+                        J.ll = -o5.f;
+                    }
                 }
             }
 
@@ -1855,31 +2334,41 @@ public:
                 // GTR estimates are starting values. The RELAX fits below inherit them.
                 {
                     const MG94Parameters saved = base_params;
-                    auto set_rates = [&](const std::array<Scalar, 5>& x) {
-                        base_params.theta_AC = std::exp(x[0]);
-                        base_params.theta_AT = std::exp(x[1]);
-                        base_params.theta_CG = std::exp(x[2]);
-                        base_params.theta_CT = std::exp(x[3]);
-                        base_params.theta_GT = std::exp(x[4]);
-                    };
                     const Scalar kk2 = mg94_k(mg_wR, mg_wT);
-                    auto eval_nuc = [&](const std::array<Scalar, 5>& x) -> Scalar {
-                        set_rates(x);
-                        return -evaluate_relax_mixture(tree, {mg_wR, mg_wR, mg_wR}, one_class, kk2, 1.0, nullptr, &mg_bl,
-                                                       &base_params, &mg_om_u, &one_class);
-                    };
-                    std::array<Scalar, 5> x0 = {
-                        std::log(std::clamp(saved.theta_AC, 1e-4, 1e4)), std::log(std::clamp(saved.theta_AT, 1e-4, 1e4)),
-                        std::log(std::clamp(saved.theta_CG, 1e-4, 1e4)), std::log(std::clamp(saved.theta_CT, 1e-4, 1e4)),
-                        std::log(std::clamp(saved.theta_GT, 1e-4, 1e4))
-                    };
-                    const Scalar lo = std::log(1e-4), hi = std::log(1e4);
-                    auto o5 = NelderMeadND<5>::minimize(eval_nuc, x0, {lo, lo, lo, lo, lo}, {hi, hi, hi, hi, hi}, 1e-5, 300);
-                    if (-o5.f > mg_ll) {
-                        set_rates(o5.x);
-                        mg_ll = -o5.f;
+                    if (settings.mixture_level == RELAXMixtureLevel::BranchSite && tree.bridges.empty() &&
+                        saved.delta == 0.0 && saved.psi == 0.0 && saved.syn_pair_rates == nullptr) {
+                        Scalar next_ll = mg_ll;
+                        base_params = optimize_relax_gtr_rates(
+                            std::vector<Scalar>{mg_wR, mg_wR, mg_wR}, one_class, kk2, 1.0, &mg_bl,
+                            &mg_om_u, &one_class, saved, mg_ll, next_ll
+                        );
+                        mg_ll = next_ll;
                     } else {
-                        base_params = saved;
+                        auto set_rates = [&](const std::array<Scalar, 5>& x) {
+                            base_params.theta_AC = std::exp(x[0]);
+                            base_params.theta_AT = std::exp(x[1]);
+                            base_params.theta_CG = std::exp(x[2]);
+                            base_params.theta_CT = std::exp(x[3]);
+                            base_params.theta_GT = std::exp(x[4]);
+                        };
+                        auto eval_nuc = [&](const std::array<Scalar, 5>& x) -> Scalar {
+                            set_rates(x);
+                            return -evaluate_relax_mixture(tree, {mg_wR, mg_wR, mg_wR}, one_class, kk2, 1.0, nullptr, &mg_bl,
+                                                           &base_params, &mg_om_u, &one_class);
+                        };
+                        std::array<Scalar, 5> x0 = {
+                            std::log(std::clamp(saved.theta_AC, 1e-4, 1e4)), std::log(std::clamp(saved.theta_AT, 1e-4, 1e4)),
+                            std::log(std::clamp(saved.theta_CG, 1e-4, 1e4)), std::log(std::clamp(saved.theta_CT, 1e-4, 1e4)),
+                            std::log(std::clamp(saved.theta_GT, 1e-4, 1e4))
+                        };
+                        const Scalar lo = std::log(1e-4), hi = std::log(1e4);
+                        auto o5 = NelderMeadND<5>::minimize(eval_nuc, x0, {lo, lo, lo, lo, lo}, {hi, hi, hi, hi, hi}, 1e-5, 300);
+                        if (-o5.f > mg_ll) {
+                            set_rates(o5.x);
+                            mg_ll = -o5.f;
+                        } else {
+                            base_params = saved;
+                        }
                     }
                 }
                 if (mg_ll - start_ll < settings.joint_tolerance) break;
