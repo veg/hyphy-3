@@ -31,6 +31,9 @@
 #include <iomanip>
 #include <sstream>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <cstdint>
 #include <numeric>
 #ifdef _OPENMP
 #include <omp.h>
@@ -488,7 +491,8 @@ public:
         const std::vector<Scalar>& srv_rates,
         const std::vector<Scalar>& srv_weights,
         const std::vector<size_t>* custom_leaf_to_taxon = nullptr,
-        std::vector<Scalar>* out_site_log_l = nullptr
+        std::vector<Scalar>* out_site_log_l = nullptr,
+        Scalar branch_scale = 1.0
     ) {
         size_t num_nodes = tree.num_nodes();
         size_t num_patterns = aln.patterns.size();
@@ -499,11 +503,27 @@ public:
         std::vector<Scalar> effective_weights = srv_weights.empty() ? std::vector<Scalar>{1.0} : srv_weights;
 
         std::vector<std::vector<Matrix4>> P_branches(K_rates, std::vector<Matrix4>(num_nodes, Matrix4::Identity()));
+        std::vector<std::vector<std::array<Matrix4, 3>>> P_bridges;
+        const bool has_bridges = !tree.bridges.empty();
+        if (has_bridges) {
+            P_bridges.resize(K_rates, std::vector<std::array<Matrix4, 3>>(tree.bridges.size()));
+        }
         for (size_t k = 0; k < K_rates; ++k) {
-            Scalar r_k = effective_rates[k];
+            Scalar r_k = effective_rates[k] * branch_scale;
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
                     P_branches[k][node.id] = gtr_model.transition_matrix(node.branch_length * r_k);
+                }
+            }
+            if (has_bridges) {
+                for (size_t b = 0; b < tree.bridges.size(); ++b) {
+                    for (int r = 0; r < 3; ++r) {
+                        if (tree.bridges[b].weights[r] > 0.0 || r == 0) {
+                            P_bridges[k][b][r] = gtr_model.transition_matrix(tree.bridges[b].branch_lengths[r] * r_k);
+                        } else {
+                            P_bridges[k][b][r] = Matrix4::Identity();
+                        }
+                    }
                 }
             }
         }
@@ -545,12 +565,17 @@ public:
             for (size_t k = 0; k < K_rates; ++k) {
                 Scalar w_k = effective_weights[k];
                 const auto& P_k = P_branches[k];
+                const std::vector<std::array<Matrix4, 3>>* P_br_k = has_bridges ? &P_bridges[k] : nullptr;
 
                 for (int32_t node_id : tree.post_order) {
                     const auto& node = tree.nodes[node_id];
                     if (!node.is_leaf) {
                         double child_scale_sum = 0.0;
-                        tree.eval_internal_node_with_model(node_id, P_k, gtr_model, node_L, node_log_scale, node_L[node_id], child_scale_sum, effective_rates[k]);
+                        tree.eval_internal_node_with_model(
+                            node_id, P_k, gtr_model, node_L, node_log_scale,
+                            node_L[node_id], child_scale_sum, effective_rates[k] * branch_scale,
+                            nullptr, P_br_k
+                        );
                         node_log_scale[node_id] = child_scale_sum;
                     }
                 }
@@ -637,21 +662,35 @@ public:
         size_t K_rates = srv_rates.empty() ? 1 : srv_rates.size();
         if (num_nodes == 0 || num_patterns == 0) return;
 
+        using Mat4X = Eigen::Matrix<Scalar, 4, Eigen::Dynamic>;
+        using RowVec = Eigen::Matrix<Scalar, 1, Eigen::Dynamic>;
+
         std::vector<Scalar> effective_rates = srv_rates.empty() ? std::vector<Scalar>{1.0} : srv_rates;
         std::vector<Scalar> effective_weights = srv_weights.empty() ? std::vector<Scalar>{1.0} : srv_weights;
+        const Eigen::Index P_idx = static_cast<Eigen::Index>(num_patterns);
 
-        std::vector<std::vector<std::vector<Vector4>>> D(
-            K_rates, std::vector<std::vector<Vector4>>(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones())));
-        std::vector<std::vector<std::vector<Vector4>>> P_D(
-            K_rates, std::vector<std::vector<Vector4>>(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones())));
-        std::vector<std::vector<std::vector<Vector4>>> U(
-            K_rates, std::vector<std::vector<Vector4>>(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones())));
-        std::vector<std::vector<std::vector<double>>> D_log_scale(
-            K_rates, std::vector<std::vector<double>>(num_nodes, std::vector<double>(num_patterns, 0.0)));
-        std::vector<std::vector<std::vector<double>>> U_log_scale(
-            K_rates, std::vector<std::vector<double>>(num_nodes, std::vector<double>(num_patterns, 0.0)));
+        std::vector<Mat4X> D(K_rates * num_nodes, Mat4X::Ones(4, P_idx));
+        std::vector<Mat4X> P_D(K_rates * num_nodes, Mat4X::Ones(4, P_idx));
+        std::vector<Mat4X> U(K_rates * num_nodes, Mat4X::Ones(4, P_idx));
+        // Node-indexed parent-cavity buffers eliminate recursive overwrite across child DFS calls.
+        std::vector<Mat4X> u_below_buf(K_rates * num_nodes, Mat4X(4, P_idx));
+        std::vector<double> D_log_scale(K_rates * num_nodes * num_patterns, 0.0);
+        std::vector<double> U_log_scale(K_rates * num_nodes * num_patterns, 0.0);
+        std::vector<double> u_below_sc_buf(K_rates * num_nodes * num_patterns, 0.0);
         std::vector<std::vector<Matrix4>> P_branch(
             K_rates, std::vector<Matrix4>(num_nodes, Matrix4::Identity()));
+
+        auto slot = [&](size_t k, int32_t nid) -> size_t {
+            return k * num_nodes + static_cast<size_t>(nid);
+        };
+        auto sc_ptr = [&](std::vector<double>& buf, size_t k, int32_t nid) -> double* {
+            return buf.data() + (k * num_nodes + static_cast<size_t>(nid)) * num_patterns;
+        };
+
+        std::vector<Scalar> pat_weights(num_patterns);
+        for (size_t p = 0; p < num_patterns; ++p) {
+            pat_weights[p] = static_cast<Scalar>(nuc_aln.patterns[p].weight);
+        }
 
         for (size_t k = 0; k < K_rates; ++k) {
             Scalar r_k = effective_rates[k];
@@ -662,86 +701,119 @@ public:
             }
         }
 
-        for (size_t k = 0; k < K_rates; ++k) {
-            for (int32_t nid : curr_tree.post_order) {
-                const auto& node = curr_tree.nodes[nid];
-                if (node.is_leaf) {
-                    size_t t_idx = leaf_to_taxon[nid];
-                    for (size_t p = 0; p < num_patterns; ++p) {
-                        int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
-                        if (state >= 0 && state < 4) {
-                            D[k][nid][p].setZero();
-                            D[k][nid][p](state) = 1.0;
-                        } else {
-                            D[k][nid][p].setOnes();
-                        }
-                        D_log_scale[k][nid][p] = 0.0;
-                        if (nid != curr_tree.root_id) {
-                            P_D[k][nid][p] = P_branch[k][nid] * D[k][nid][p];
-                        }
+        RowVec col_mx_buf(P_idx);
+        auto rescale_cols = [&](Mat4X& mat, double* sc) {
+            col_mx_buf.noalias() = mat.colwise().maxCoeff();
+            for (size_t p = 0; p < num_patterns; ++p) {
+                Scalar mx = col_mx_buf(static_cast<Eigen::Index>(p));
+                if (mx > 0.0 && mx < 1e-100) {
+                    mat.col(static_cast<Eigen::Index>(p)) /= mx;
+                    sc[p] += std::log(mx);
+                }
+            }
+        };
+
+        for (int32_t nid : curr_tree.post_order) {
+            const auto& node = curr_tree.nodes[nid];
+            if (node.is_leaf) {
+                size_t t_idx = leaf_to_taxon[nid];
+                Mat4X& d0 = D[slot(0, nid)];
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
+                    if (state >= 0 && state < 4) {
+                        d0.col(static_cast<Eigen::Index>(p)).setZero();
+                        d0(state, static_cast<Eigen::Index>(p)) = 1.0;
+                    } else {
+                        d0.col(static_cast<Eigen::Index>(p)).setOnes();
                     }
-                } else {
-                    for (size_t p = 0; p < num_patterns; ++p) {
-                        Vector4 d_vec = Vector4::Ones();
-                        double sc = 0.0;
-                        for (int32_t cid : node.children) {
-                            d_vec.array() *= P_D[k][cid][p].array();
-                            sc += D_log_scale[k][cid][p];
-                            Scalar mx = d_vec.maxCoeff();
-                            if (mx > 0.0 && mx < 1e-100) {
-                                d_vec /= mx;
-                                sc += std::log(mx);
-                            }
-                        }
-                        D[k][nid][p] = d_vec;
-                        D_log_scale[k][nid][p] = sc;
-                        if (nid != curr_tree.root_id) {
-                            P_D[k][nid][p] = P_branch[k][nid] * d_vec;
-                        }
+                }
+                for (size_t k = 0; k < K_rates; ++k) {
+                    size_t s_nid = slot(k, nid);
+                    if (k > 0) D[s_nid] = d0;
+                    std::fill_n(sc_ptr(D_log_scale, k, nid), num_patterns, 0.0);
+                    if (nid != curr_tree.root_id) {
+                        P_D[s_nid].noalias() = P_branch[k][nid] * d0;
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < K_rates; ++k) {
+                    size_t s_nid = slot(k, nid);
+                    Mat4X& d_mat = D[s_nid];
+                    double* d_sc = sc_ptr(D_log_scale, k, nid);
+                    d_mat.setOnes();
+                    std::fill_n(d_sc, num_patterns, 0.0);
+                    for (int32_t cid : node.children) {
+                        d_mat.array() *= P_D[slot(k, cid)].array();
+                        const double* c_sc = sc_ptr(D_log_scale, k, cid);
+                        for (size_t p = 0; p < num_patterns; ++p) d_sc[p] += c_sc[p];
+                        rescale_cols(d_mat, d_sc);
+                    }
+                    if (nid != curr_tree.root_id) {
+                        P_D[s_nid].noalias() = P_branch[k][nid] * d_mat;
                     }
                 }
             }
-            for (size_t p = 0; p < num_patterns; ++p) {
-                U[k][curr_tree.root_id][p] = gtr.pi;
-                U_log_scale[k][curr_tree.root_id][p] = 0.0;
-            }
+        }
+        for (size_t k = 0; k < K_rates; ++k) {
+            U[slot(k, curr_tree.root_id)].colwise() = gtr.pi;
         }
 
-        std::vector<std::vector<Vector4>> c_spec(K_rates, std::vector<Vector4>(num_patterns));
-        std::vector<std::vector<double>> c_log_scale(K_rates, std::vector<double>(num_patterns, 0.0));
+        std::vector<Mat4X> c_spec(K_rates, Mat4X(4, P_idx));
+        std::vector<double> c_log_scale(K_rates * num_patterns, 0.0);
         std::vector<double> max_c_scale(num_patterns, 0.0);
+        std::vector<Scalar> rel_weights(K_rates * num_patterns, 0.0);
+        std::vector<Scalar> pat_lk_buf(num_patterns, 0.0);
+        RowVec lk_k_buf(P_idx);
+        const Matrix4 U_pi_T = gtr.U_pi.transpose();
 
         std::function<void(int32_t)> dfs = [&](int32_t uid) {
             const auto& node = curr_tree.nodes[uid];
             if (uid != curr_tree.root_id && (node.is_leaf || !node.children.empty())) {
+                for (size_t k = 0; k < K_rates; ++k) {
+                    size_t s_uid = slot(k, uid);
+                    c_spec[k].noalias() = (U_pi_T * U[s_uid]).cwiseProduct(gtr.V_pi * D[s_uid]);
+                    const double* u_sc = sc_ptr(U_log_scale, k, uid);
+                    const double* d_sc = sc_ptr(D_log_scale, k, uid);
+                    double* c_sc = c_log_scale.data() + k * num_patterns;
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        c_sc[p] = u_sc[p] + d_sc[p];
+                    }
+                }
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    double mx_sc = -1e300;
-                    for (size_t k = 0; k < K_rates; ++k) {
-                        Vector4 u_hat = gtr.U_pi.transpose() * U[k][uid][p];
-                        Vector4 d_hat = gtr.V_pi * D[k][uid][p];
-                        c_spec[k][p] = u_hat.cwiseProduct(d_hat);
-                        c_log_scale[k][p] = U_log_scale[k][uid][p] + D_log_scale[k][uid][p];
-                        if (c_log_scale[k][p] > mx_sc) mx_sc = c_log_scale[k][p];
+                    double mx_sc = c_log_scale[p];
+                    for (size_t k = 1; k < K_rates; ++k) {
+                        double sc = c_log_scale[k * num_patterns + p];
+                        if (sc > mx_sc) mx_sc = sc;
                     }
                     max_c_scale[p] = mx_sc;
                 }
+                for (size_t k = 0; k < K_rates; ++k) {
+                    Scalar wk = effective_weights[k];
+                    const double* c_sc = c_log_scale.data() + k * num_patterns;
+                    Scalar* rw_k = rel_weights.data() + k * num_patterns;
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        rw_k[p] = wk * std::exp(c_sc[p] - max_c_scale[p]);
+                    }
+                }
+
                 Scalar init_bl = curr_tree.nodes[uid].branch_length;
                 auto bl_obj = [&](Scalar bl) -> Scalar {
-                    std::vector<Vector4> exp_lam(K_rates);
+                    std::fill_n(pat_lk_buf.data(), num_patterns, 0.0);
                     for (size_t k = 0; k < K_rates; ++k) {
-                        exp_lam[k] = (gtr.eigenvalues * (bl * effective_rates[k])).array().exp();
+                        Vector4 exp_lam_k = (gtr.eigenvalues * (bl * effective_rates[k])).array().exp();
+                        lk_k_buf.noalias() = exp_lam_k.transpose() * c_spec[k];
+                        const Scalar* rw_k = rel_weights.data() + k * num_patterns;
+                        for (size_t p = 0; p < num_patterns; ++p) {
+                            Scalar cond_lk = lk_k_buf(static_cast<Eigen::Index>(p));
+                            if (cond_lk > 0.0) {
+                                pat_lk_buf[p] += cond_lk * rw_k[p];
+                            }
+                        }
                     }
                     Scalar lnl = 0.0;
                     for (size_t p = 0; p < num_patterns; ++p) {
-                        double ref_sc = max_c_scale[p];
-                        Scalar pat_lk = 0.0;
-                        for (size_t k = 0; k < K_rates; ++k) {
-                            Scalar cond_lk = c_spec[k][p].dot(exp_lam[k]);
-                            if (cond_lk > 0.0) {
-                                pat_lk += effective_weights[k] * cond_lk * std::exp(c_log_scale[k][p] - ref_sc);
-                            }
-                        }
-                        lnl += nuc_aln.patterns[p].weight * ((pat_lk > 1e-300) ? (ref_sc + std::log(pat_lk)) : -1e20);
+                        Scalar pat_lk = pat_lk_buf[p];
+                        lnl += pat_weights[p] * ((pat_lk > 1e-300) ? (max_c_scale[p] + std::log(pat_lk)) : -1e20);
                     }
                     return -lnl;
                 };
@@ -750,64 +822,65 @@ public:
                 Scalar best_bl = res_bl.first;
                 curr_tree.nodes[uid].branch_length = best_bl;
                 for (size_t k = 0; k < K_rates; ++k) {
+                    size_t s_uid = slot(k, uid);
                     P_branch[k][uid] = gtr.transition_matrix(best_bl * effective_rates[k]);
-                    for (size_t p = 0; p < num_patterns; ++p) {
-                        P_D[k][uid][p] = P_branch[k][uid] * D[k][uid][p];
-                    }
+                    P_D[s_uid].noalias() = P_branch[k][uid] * D[s_uid];
                 }
             }
 
             if (!node.is_leaf && !node.children.empty()) {
+                for (size_t k = 0; k < K_rates; ++k) {
+                    size_t s_uid = slot(k, uid);
+                    double* ub_sc = sc_ptr(u_below_sc_buf, k, uid);
+                    if (uid == curr_tree.root_id) {
+                        u_below_buf[s_uid].colwise() = gtr.pi;
+                        std::fill_n(ub_sc, num_patterns, 0.0);
+                    } else {
+                        u_below_buf[s_uid].noalias() = P_branch[k][uid].transpose() * U[s_uid];
+                        std::copy_n(sc_ptr(U_log_scale, k, uid), num_patterns, ub_sc);
+                    }
+                }
+
                 size_t n_ch = node.children.size();
                 for (size_t i = 0; i < n_ch; ++i) {
                     int32_t cid = node.children[i];
                     for (size_t k = 0; k < K_rates; ++k) {
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            Vector4 u_c = (uid == curr_tree.root_id)
-                                ? gtr.pi
-                                : (P_branch[k][uid].transpose() * U[k][uid][p]);
-                            double sc = (uid == curr_tree.root_id) ? 0.0 : U_log_scale[k][uid][p];
-                            for (size_t j = 0; j < n_ch; ++j) {
-                                if (j != i) {
-                                    int32_t sib = node.children[j];
-                                    u_c.array() *= P_D[k][sib][p].array();
-                                    sc += D_log_scale[k][sib][p];
-                                    Scalar mx_j = u_c.maxCoeff();
-                                    if (mx_j > 0.0 && mx_j < 1e-100) {
-                                        u_c /= mx_j;
-                                        sc += std::log(mx_j);
-                                    }
-                                }
+                        size_t s_uid = slot(k, uid);
+                        size_t s_cid = slot(k, cid);
+                        Mat4X& u_c = U[s_cid];
+                        double* u_c_sc = sc_ptr(U_log_scale, k, cid);
+                        u_c = u_below_buf[s_uid];
+                        std::copy_n(sc_ptr(u_below_sc_buf, k, uid), num_patterns, u_c_sc);
+                        for (size_t j = 0; j < n_ch; ++j) {
+                            if (j != i) {
+                                int32_t sib = node.children[j];
+                                u_c.array() *= P_D[slot(k, sib)].array();
+                                const double* sib_sc = sc_ptr(D_log_scale, k, sib);
+                                for (size_t p = 0; p < num_patterns; ++p) u_c_sc[p] += sib_sc[p];
+                                rescale_cols(u_c, u_c_sc);
                             }
-                            Scalar mx = u_c.maxCoeff();
-                            if (mx > 0.0 && mx < 1e-100) {
-                                u_c /= mx;
-                                sc += std::log(mx);
-                            }
-                            U[k][cid][p] = u_c;
-                            U_log_scale[k][cid][p] = sc;
+                        }
+                        if (n_ch == 1) {
+                            rescale_cols(u_c, u_c_sc);
                         }
                     }
                     dfs(cid);
                 }
+
                 for (size_t k = 0; k < K_rates; ++k) {
-                    for (size_t p = 0; p < num_patterns; ++p) {
-                        Vector4 d_vec = Vector4::Ones();
-                        double sc = 0.0;
-                        for (int32_t cid : node.children) {
-                            d_vec.array() *= P_D[k][cid][p].array();
-                            sc += D_log_scale[k][cid][p];
-                            Scalar mx_c = d_vec.maxCoeff();
-                            if (mx_c > 0.0 && mx_c < 1e-100) {
-                                d_vec /= mx_c;
-                                sc += std::log(mx_c);
-                            }
-                        }
-                        D[k][uid][p] = d_vec;
-                        D_log_scale[k][uid][p] = sc;
-                        if (uid != curr_tree.root_id) {
-                            P_D[k][uid][p] = P_branch[k][uid] * d_vec;
-                        }
+                    size_t s_uid = slot(k, uid);
+                    Mat4X& d_mat = D[s_uid];
+                    double* d_sc = sc_ptr(D_log_scale, k, uid);
+                    d_mat.setOnes();
+                    std::fill_n(d_sc, num_patterns, 0.0);
+                    for (int32_t cid : node.children) {
+                        d_mat.array() *= P_D[slot(k, cid)].array();
+                        const double* c_sc = sc_ptr(D_log_scale, k, cid);
+                        for (size_t p = 0; p < num_patterns; ++p) d_sc[p] += c_sc[p];
+                        rescale_cols(d_mat, d_sc);
+                    }
+                    if (uid != curr_tree.root_id) {
+                        P_D[s_uid].noalias() = P_branch[k][uid] * d_mat;
                     }
                 }
             }
@@ -847,12 +920,9 @@ public:
 
         // Stage 2: Rescale tree under the discrete Gamma SRV mixture (1D Brent, ~10 evals)
         auto scale_obj = [&](Scalar s) -> Scalar {
-            Tree t_scale = curr_tree;
-            for (size_t b = 0; b < num_branches; ++b) {
-                t_scale.nodes[branch_node_ids[b]].branch_length *= s;
-            }
-            t_scale.scale_bridge_lengths(s);
-            return -compute_gtr_srv_log_likelihood(t_scale, slice, gtr, srv_rates, srv_weights, &leaf_to_taxon);
+            return -compute_gtr_srv_log_likelihood(
+                curr_tree, slice, gtr, srv_rates, srv_weights, &leaf_to_taxon, nullptr, s
+            );
         };
         auto res_s = opt::Brent1D::minimize(scale_obj, 0.05, 1.0, 20.0, 1e-3, 10);
         Scalar opt_s = res_s.first;
@@ -900,24 +970,97 @@ public:
             throw std::runtime_error("GARD requires at least 3 sequences for phylogenetic inference");
         }
 
+        const core::BitpackedNucAlignment packed_aln = core::BitpackedNucAlignment::from_alignment(alignment);
+        const bool use_pattern_slice = (alignment.site_to_pattern.size() == result.num_sites && !alignment.patterns.empty());
+
+        auto slice_nucleotide_fast = [&](size_t start, size_t end) -> core::Alignment {
+            if (!use_pattern_slice) {
+                return alignment.slice_nucleotide(start, end);
+            }
+            if (start >= end || end > alignment.num_nucleotides) {
+                throw std::runtime_error("Invalid nucleotide slice range: [" +
+                                         std::to_string(start) + ", " + std::to_string(end) +
+                                         ") for alignment of length " + std::to_string(alignment.num_nucleotides));
+            }
+            core::Alignment slice;
+            slice.taxon_names = alignment.taxon_names;
+            slice.taxon_to_index = alignment.taxon_to_index;
+            slice.lower_taxon_to_index = alignment.lower_taxon_to_index;
+            slice.embedded_tree_newick = alignment.embedded_tree_newick;
+            slice.code = alignment.code;
+            slice.num_taxa = alignment.num_taxa;
+            slice.num_nucleotides = end - start;
+            slice.num_codons = 0;
+            slice.nuc_frequencies = packed_aln.freqs_in_range(start, end);
+            slice.site_to_pattern.resize(end - start);
+            slice.patterns.reserve(std::min(alignment.patterns.size(), end - start));
+
+            std::vector<int32_t> orig_to_local(alignment.patterns.size(), -1);
+            for (size_t s = start; s < end; ++s) {
+                size_t local_s = s - start;
+                size_t p_orig = alignment.site_to_pattern[s];
+                int32_t loc = orig_to_local[p_orig];
+                if (loc < 0) {
+                    loc = static_cast<int32_t>(slice.patterns.size());
+                    orig_to_local[p_orig] = loc;
+                    core::SitePattern pat;
+                    pat.states = alignment.patterns[p_orig].states;
+                    pat.ambiguous_masks = alignment.patterns[p_orig].ambiguous_masks;
+                    pat.weight = 1;
+                    pat.sites.push_back(local_s);
+                    slice.patterns.push_back(std::move(pat));
+                } else {
+                    auto& pat = slice.patterns[static_cast<size_t>(loc)];
+                    pat.weight += 1;
+                    pat.sites.push_back(local_s);
+                }
+                slice.site_to_pattern[local_s] = static_cast<size_t>(loc);
+            }
+            return slice;
+        };
+
         // 1. Identify variable sites
         result.variable_sites.clear();
-        for (size_t site = 0; site < result.num_sites; ++site) {
-            int8_t first_state = -1;
-            bool is_variable = false;
-            for (size_t t = 0; t < result.num_taxa; ++t) {
-                int8_t s = core::char_to_nuc(alignment.sequences[t].raw_seq[site]);
-                if (s >= 0 && s < 4) {
-                    if (first_state == -1) {
-                        first_state = s;
-                    } else if (s != first_state) {
-                        is_variable = true;
-                        break;
+        if (use_pattern_slice) {
+            std::vector<uint8_t> pat_var(alignment.patterns.size(), 0);
+            for (size_t p = 0; p < alignment.patterns.size(); ++p) {
+                const auto& st = alignment.patterns[p].states;
+                int8_t first_state = -1;
+                for (size_t t = 0; t < result.num_taxa; ++t) {
+                    int8_t s = st[t];
+                    if (s >= 0 && s < 4) {
+                        if (first_state == -1) {
+                            first_state = s;
+                        } else if (s != first_state) {
+                            pat_var[p] = 1;
+                            break;
+                        }
                     }
                 }
             }
-            if (is_variable) {
-                result.variable_sites.push_back(site);
+            for (size_t site = 0; site < result.num_sites; ++site) {
+                if (pat_var[alignment.site_to_pattern[site]]) {
+                    result.variable_sites.push_back(site);
+                }
+            }
+        } else {
+            for (size_t site = 0; site < result.num_sites; ++site) {
+                int8_t first_state = -1;
+                bool is_variable = false;
+                for (size_t t = 0; t < result.num_taxa; ++t) {
+                    int8_t s = core::char_to_nuc(alignment.sequences[t].raw_seq[site]);
+                    if (s >= 0 && s < 4) {
+                        if (first_state == -1) {
+                            first_state = s;
+                        } else if (s != first_state) {
+                            is_variable = true;
+                            break;
+                        }
+                    }
+                }
+                if (is_variable) {
+                    result.variable_sites.push_back(site);
+                }
             }
         }
 
@@ -1048,9 +1191,10 @@ public:
             std::cout << "[GARD] Fitting baseline (single-partition; no breakpoints) model...\n";
         }
 
+        Matrix D_base = packed_aln.compute_tn93_distances_range(0, result.num_sites, &alignment.nuc_frequencies);
         core::Tree baseline_tree = (settings.tree_method == GARDTreeMethod::Ohmic && result.num_taxa > 50)
-            ? TreeEngine::build_spectral_scaffold(alignment)
-            : core::NeighborJoining::infer(alignment);
+            ? TreeEngine::build_spectral_scaffold_from_distances(D_base, alignment.taxon_names)
+            : core::NeighborJoining::infer_from_distances(D_base, alignment.taxon_names);
         opt::GTRFitter baseline_fitter(baseline_tree, alignment);
         auto base_fit = baseline_fitter.fit();
 
@@ -1125,39 +1269,76 @@ public:
 
         result.best_model = best_overall_model;
 
-        // Thread-safe partition cache
-        std::unordered_map<std::pair<size_t, size_t>, PartitionFit, PairHash> partition_cache;
+        // Thread-safe partition cache with in-flight deduplication
+        struct CacheEntry {
+            bool ready = false;
+            PartitionFit fit;
+        };
+        std::unordered_map<uint64_t, std::shared_ptr<CacheEntry>> partition_cache;
         std::mutex cache_mutex;
+        std::condition_variable cache_cv;
+
+        auto make_seg_key = [](size_t s, size_t e) -> uint64_t {
+            return (static_cast<uint64_t>(s) << 32) | static_cast<uint64_t>(e);
+        };
 
         // Pre-populate whole alignment in cache
-        partition_cache[{0, result.num_sites}] = {result.baseline_tree, result.baseline_log_l};
+        {
+            auto base_entry = std::make_shared<CacheEntry>();
+            base_entry->ready = true;
+            base_entry->fit = {result.baseline_tree, result.baseline_log_l};
+            partition_cache[make_seg_key(0, result.num_sites)] = std::move(base_entry);
+        }
 
         auto fit_segment = [&](size_t start, size_t end) -> PartitionFit {
-            std::pair<size_t, size_t> key = {start, end};
+            uint64_t key = make_seg_key(start, end);
+            std::shared_ptr<CacheEntry> entry;
             {
-                std::lock_guard<std::mutex> lock(cache_mutex);
+                std::unique_lock<std::mutex> lock(cache_mutex);
                 auto it = partition_cache.find(key);
                 if (it != partition_cache.end()) {
-                    return it->second;
+                    entry = it->second;
+                    cache_cv.wait(lock, [&]() { return entry->ready || partition_cache.find(key) == partition_cache.end(); });
+                    if (entry->ready) {
+                        return entry->fit;
+                    }
+                    // Previous creator failed; fall through to re-insert and compute
                 }
+                entry = std::make_shared<CacheEntry>();
+                partition_cache[key] = entry;
             }
 
-            core::Alignment slice = alignment.slice_nucleotide(start, end);
-            core::Tree seg_tree = (settings.tree_method == GARDTreeMethod::Ohmic && result.num_taxa > 50)
-                ? TreeEngine::build_spectral_scaffold(slice)
-                : core::NeighborJoining::infer(slice);
-            int passes = (settings.run_mode == "Faster") ? 1 : 2;
-            auto [opt_tree, lnl] = fit_gtr_segment_srv(
-                std::move(seg_tree), slice, result.baseline_rates, result.baseline_frequencies,
-                result.gamma_rates, result.gamma_weights, passes
-            );
+            try {
+                core::Alignment slice = slice_nucleotide_fast(start, end);
+                Matrix D_seg = packed_aln.compute_tn93_distances_range(start, end);
+                core::Tree seg_tree = (settings.tree_method == GARDTreeMethod::Ohmic && result.num_taxa > 50)
+                    ? TreeEngine::build_spectral_scaffold_from_distances(D_seg, alignment.taxon_names)
+                    : core::NeighborJoining::infer_from_distances(D_seg, alignment.taxon_names);
+                int passes = (settings.run_mode == "Faster") ? 1 : 2;
+                auto [opt_tree, lnl] = fit_gtr_segment_srv(
+                    std::move(seg_tree), slice, result.baseline_rates, result.baseline_frequencies,
+                    result.gamma_rates, result.gamma_weights, passes
+                );
 
-            PartitionFit fit{std::move(opt_tree), lnl};
-            {
-                std::lock_guard<std::mutex> lock(cache_mutex);
-                partition_cache[key] = fit;
+                PartitionFit fit{std::move(opt_tree), lnl};
+                {
+                    std::lock_guard<std::mutex> lock(cache_mutex);
+                    entry->fit = fit;
+                    entry->ready = true;
+                }
+                cache_cv.notify_all();
+                return fit;
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(cache_mutex);
+                    auto it = partition_cache.find(key);
+                    if (it != partition_cache.end() && it->second == entry) {
+                        partition_cache.erase(it);
+                    }
+                }
+                cache_cv.notify_all();
+                throw;
             }
-            return fit;
         };
 
         // Master list of evaluated models: canonical key -> c-AIC
@@ -1601,7 +1782,7 @@ public:
             Scalar single_tree_log_l = 0.0;
             int passes = (settings.run_mode == "Faster") ? 1 : 2;
             for (const auto& [s, e] : segments) {
-                core::Alignment slice = alignment.slice_nucleotide(s, e);
+                core::Alignment slice = slice_nucleotide_fast(s, e);
                 auto [opt_t, lnl] = fit_gtr_segment_srv(
                     result.baseline_tree, slice, result.baseline_rates, result.baseline_frequencies,
                     result.gamma_rates, result.gamma_weights, passes
@@ -1637,27 +1818,47 @@ public:
                 std::vector<std::vector<std::vector<Scalar>>> site_log_l(
                     num_parts, std::vector<std::vector<Scalar>>(num_parts));
 
+                std::vector<core::Alignment> part_slices(num_parts);
                 for (size_t p = 0; p < num_parts; ++p) {
-                    auto [s, e] = segments[p];
-                    core::Alignment slice = alignment.slice_nucleotide(s, e);
+                    part_slices[p] = slice_nucleotide_fast(segments[p].first, segments[p].second);
+                }
 
-                    for (size_t t = 0; t < num_parts; ++t) {
-                        Tree tree_to_eval;
-                        if (t == p) {
-                            tree_to_eval = best_overall_model.partitions[p].tree;
-                        } else {
-                            auto [opt_t, _] = fit_gtr_segment_srv(
-                                best_overall_model.partitions[t].tree, slice, result.baseline_rates, result.baseline_frequencies,
-                                result.gamma_rates, result.gamma_weights, std::max(passes, 3)
-                            );
-                            tree_to_eval = std::move(opt_t);
-                        }
-
-                        std::vector<Scalar> s_lnl;
-                        compute_gtr_srv_log_likelihood(
-                            tree_to_eval, slice, base_gtr, result.gamma_rates, result.gamma_weights, nullptr, &s_lnl
+                const size_t total_pt = num_parts * num_parts;
+                auto eval_pt = [&](size_t idx) {
+                    size_t p = idx / num_parts;
+                    size_t t = idx % num_parts;
+                    const core::Alignment& slice = part_slices[p];
+                    Tree tree_to_eval;
+                    if (t == p) {
+                        tree_to_eval = best_overall_model.partitions[p].tree;
+                    } else {
+                        auto [opt_t, _] = fit_gtr_segment_srv(
+                            best_overall_model.partitions[t].tree, slice, result.baseline_rates, result.baseline_frequencies,
+                            result.gamma_rates, result.gamma_weights, std::max(passes, 3)
                         );
-                        site_log_l[p][t] = std::move(s_lnl);
+                        tree_to_eval = std::move(opt_t);
+                    }
+
+                    std::vector<Scalar> s_lnl;
+                    compute_gtr_srv_log_likelihood(
+                        tree_to_eval, slice, base_gtr, result.gamma_rates, result.gamma_weights, nullptr, &s_lnl
+                    );
+                    site_log_l[p][t] = std::move(s_lnl);
+                };
+
+#ifdef _OPENMP
+                const bool in_par_kh = (omp_in_parallel() != 0);
+#else
+                const bool in_par_kh = true;
+#endif
+                if (in_par_kh || total_pt <= 1) {
+                    for (size_t idx = 0; idx < total_pt; ++idx) {
+                        eval_pt(idx);
+                    }
+                } else {
+                    #pragma omp parallel for schedule(dynamic)
+                    for (size_t idx = 0; idx < total_pt; ++idx) {
+                        eval_pt(idx);
                     }
                 }
 

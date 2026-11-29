@@ -688,6 +688,258 @@ public:
         if (n_b == 0) return 0.0;
 
         // Bounded L-BFGS Objective over log-branch lengths y_i = ln(t_i)
+        if (tree.bridges.empty()) {
+            using Mat4X = Eigen::Matrix<Scalar, 4, Eigen::Dynamic>;
+            using RowVec = Eigen::Matrix<Scalar, 1, Eigen::Dynamic>;
+
+            struct FastGTRBranchObjective {
+                const Tree& tree_ref;
+                const Alignment& aln_ref;
+                const GTRMatrix& gtr_ref;
+                const std::vector<int32_t>& brs;
+                size_t n_nodes;
+                size_t n_pat;
+                const Eigen::Index P_idx;
+                std::vector<Matrix4> P_b;
+                std::vector<Matrix4> dP_b;
+                std::vector<Scalar> bl;
+                std::vector<Scalar> pat_weights;
+                std::vector<uint8_t> is_active_branch;
+                std::vector<uint8_t> has_active_below;
+                std::vector<uint8_t> need_outside;
+                std::vector<int32_t> active_ancestors_post;
+                std::vector<Mat4X> D;
+                std::vector<Mat4X> P_D;
+                std::vector<Mat4X> U;
+                std::vector<double> d_sc;
+                Mat4X v_msg_buf;
+                Mat4X v_scaled_buf;
+                RowVec row_buf;
+
+                FastGTRBranchObjective(
+                    const Tree& t, const Alignment& a, const GTRMatrix& g,
+                    const std::vector<int32_t>& b, const std::vector<size_t>& l2t,
+                    size_t nn, size_t np
+                ) : tree_ref(t), aln_ref(a), gtr_ref(g), brs(b), n_nodes(nn), n_pat(np),
+                    P_idx(static_cast<Eigen::Index>(np)),
+                    P_b(nn, Matrix4::Identity()), dP_b(nn, Matrix4::Zero()), bl(nn, 0.0),
+                    pat_weights(np, 0.0),
+                    is_active_branch(nn, 0), has_active_below(nn, 0), need_outside(nn, 0),
+                    D(nn, Mat4X::Ones(4, P_idx)), P_D(nn, Mat4X::Ones(4, P_idx)), U(nn, Mat4X::Zero(4, P_idx)),
+                    d_sc(nn * np, 0.0), v_msg_buf(4, P_idx), v_scaled_buf(4, P_idx), row_buf(P_idx)
+                {
+                    for (size_t p = 0; p < n_pat; ++p) {
+                        pat_weights[p] = static_cast<Scalar>(aln_ref.patterns[p].weight);
+                    }
+                    for (const auto& node : tree_ref.nodes) {
+                        if (node.id != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
+                            int32_t bid = node.id;
+                            bl[bid] = std::max<Scalar>(1e-6, node.branch_length);
+                            P_b[bid] = gtr_ref.transition_matrix(bl[bid]);
+                        }
+                    }
+
+                    // Mark active branches and exact Steiner ancestors to the root
+                    for (int32_t bid : brs) {
+                        if (bid < 0 || static_cast<size_t>(bid) >= n_nodes) continue;
+                        is_active_branch[static_cast<size_t>(bid)] = 1;
+                        int32_t cur = tree_ref.nodes[bid].parent_id;
+                        size_t steps = 0;
+                        while (cur != INVALID_INDEX && steps < n_nodes) {
+                            has_active_below[static_cast<size_t>(cur)] = 1;
+                            if (cur == tree_ref.root_id) break;
+                            cur = tree_ref.nodes[cur].parent_id;
+                            ++steps;
+                        }
+                    }
+                    for (size_t nid = 0; nid < n_nodes; ++nid) {
+                        need_outside[nid] = (is_active_branch[nid] || has_active_below[nid]) ? 1 : 0;
+                    }
+                    for (int32_t nid : tree_ref.post_order) {
+                        if (nid >= 0 && static_cast<size_t>(nid) < n_nodes && has_active_below[static_cast<size_t>(nid)]) {
+                            active_ancestors_post.push_back(nid);
+                        }
+                    }
+
+                    // Initialize full downward subtree partials once before optimization
+                    for (int32_t nid : tree_ref.post_order) {
+                        const auto& node = tree_ref.nodes[nid];
+                        double* sc_nid = d_sc.data() + static_cast<size_t>(nid) * n_pat;
+                        if (node.is_leaf) {
+                            size_t t_idx = l2t[nid];
+                            Mat4X& d_mat = D[nid];
+                            for (size_t p = 0; p < n_pat; ++p) {
+                                int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln_ref.patterns[p].states[t_idx] : -1;
+                                Eigen::Index ep = static_cast<Eigen::Index>(p);
+                                if (s >= 0 && s < 4) {
+                                    d_mat.col(ep).setZero();
+                                    d_mat(s, ep) = 1.0;
+                                } else {
+                                    d_mat.col(ep).setOnes();
+                                }
+                            }
+                            if (nid != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
+                                P_D[nid].noalias() = P_b[nid] * d_mat;
+                            }
+                        } else {
+                            Mat4X& d_mat = D[nid];
+                            d_mat.setOnes();
+                            std::fill_n(sc_nid, n_pat, 0.0);
+                            for (int32_t cid : node.children) {
+                                d_mat.array() *= P_D[cid].array();
+                                const double* c_sc = d_sc.data() + static_cast<size_t>(cid) * n_pat;
+                                for (size_t p = 0; p < n_pat; ++p) sc_nid[p] += c_sc[p];
+                                row_buf.noalias() = d_mat.colwise().maxCoeff();
+                                for (size_t p = 0; p < n_pat; ++p) {
+                                    Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                                    if (mx > 0.0 && mx < 1e-100) {
+                                        d_mat.col(static_cast<Eigen::Index>(p)) /= mx;
+                                        sc_nid[p] += std::log(mx);
+                                    }
+                                }
+                            }
+                            if (nid != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
+                                P_D[nid].noalias() = P_b[nid] * d_mat;
+                            }
+                        }
+                    }
+                }
+
+                void rescale_cols(Mat4X& m) {
+                    row_buf.noalias() = m.colwise().maxCoeff();
+                    for (size_t p = 0; p < n_pat; ++p) {
+                        Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                        if (mx > 0.0 && mx < 1e-100) {
+                            m.col(static_cast<Eigen::Index>(p)) /= mx;
+                        }
+                    }
+                }
+
+                Scalar operator()(const Vector& y, Vector& grad) {
+                    for (size_t i = 0; i < brs.size(); ++i) {
+                        int32_t bid = brs[i];
+                        Scalar t = std::exp(y(static_cast<Eigen::Index>(i)));
+                        bl[bid] = t;
+                        P_b[bid] = gtr_ref.transition_matrix(t);
+                        dP_b[bid].noalias() = gtr_ref.Q * P_b[bid];
+                        if (!has_active_below[static_cast<size_t>(bid)]) {
+                            P_D[bid].noalias() = P_b[bid] * D[bid];
+                        }
+                    }
+
+                    // Bottom-up pass strictly along Steiner active ancestors
+                    for (int32_t nid : active_ancestors_post) {
+                        const auto& node = tree_ref.nodes[nid];
+                        Mat4X& d_mat = D[nid];
+                        double* sc_nid = d_sc.data() + static_cast<size_t>(nid) * n_pat;
+                        d_mat.setOnes();
+                        std::fill_n(sc_nid, n_pat, 0.0);
+                        for (int32_t cid : node.children) {
+                            d_mat.array() *= P_D[cid].array();
+                            const double* c_sc = d_sc.data() + static_cast<size_t>(cid) * n_pat;
+                            for (size_t p = 0; p < n_pat; ++p) sc_nid[p] += c_sc[p];
+                            row_buf.noalias() = d_mat.colwise().maxCoeff();
+                            for (size_t p = 0; p < n_pat; ++p) {
+                                Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                                if (mx > 0.0 && mx < 1e-100) {
+                                    d_mat.col(static_cast<Eigen::Index>(p)) /= mx;
+                                    sc_nid[p] += std::log(mx);
+                                }
+                            }
+                        }
+                        if (nid != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
+                            P_D[nid].noalias() = P_b[nid] * d_mat;
+                        }
+                    }
+
+                    row_buf.noalias() = gtr_ref.pi.transpose() * D[tree_ref.root_id];
+                    const double* root_sc = d_sc.data() + static_cast<size_t>(tree_ref.root_id) * n_pat;
+                    Scalar total_ll = 0.0;
+                    Scalar ll_comp = 0.0;
+                    for (size_t p = 0; p < n_pat; ++p) {
+                        Scalar pat_l = row_buf(static_cast<Eigen::Index>(p));
+                        Scalar pl = (pat_l > 0.0) ? (pat_weights[p] * (std::log(pat_l) + root_sc[p])) : (pat_weights[p] * (-1e20));
+                        LikelihoodEngine::neumaier_acc(total_ll, ll_comp, pl);
+                    }
+                    total_ll += ll_comp;
+
+                    std::vector<Scalar> dL_dt(n_nodes, 0.0);
+                    U[tree_ref.root_id].colwise() = gtr_ref.pi;
+                    for (auto it = active_ancestors_post.rbegin(); it != active_ancestors_post.rend(); ++it) {
+                        int32_t uid = *it;
+                        const auto& node = tree_ref.nodes[uid];
+                        size_t num_children = node.children.size();
+                        for (size_t i = 0; i < num_children; ++i) {
+                            int32_t vid = node.children[i];
+                            if (vid < 0 || !need_outside[static_cast<size_t>(vid)]) continue;
+                            v_msg_buf = U[uid];
+                            for (size_t j = 0; j < num_children; ++j) {
+                                if (i != j) {
+                                    v_msg_buf.array() *= P_D[node.children[j]].array();
+                                    rescale_cols(v_msg_buf);
+                                }
+                            }
+                            if (num_children == 1) rescale_cols(v_msg_buf);
+
+                            if (is_active_branch[static_cast<size_t>(vid)]) {
+                                // Scale-invariant identity: weights / (v_msg^T * P_D[vid]) * v_msg
+                                row_buf.noalias() = (v_msg_buf.cwiseProduct(P_D[vid])).colwise().sum();
+                                for (size_t p = 0; p < n_pat; ++p) {
+                                    Eigen::Index ep = static_cast<Eigen::Index>(p);
+                                    Scalar denom = row_buf(ep);
+                                    if (denom > 0.0) {
+                                        v_scaled_buf.col(ep).noalias() = (pat_weights[p] / denom) * v_msg_buf.col(ep);
+                                    } else {
+                                        v_scaled_buf.col(ep).setZero();
+                                    }
+                                }
+                                Matrix4 A_vid = v_scaled_buf * D[vid].transpose();
+                                dL_dt[static_cast<size_t>(vid)] = (dP_b[vid].cwiseProduct(A_vid)).sum();
+                            }
+                            if (has_active_below[static_cast<size_t>(vid)]) {
+                                U[vid].noalias() = P_b[vid].transpose() * v_msg_buf;
+                                rescale_cols(U[vid]);
+                            }
+                        }
+                    }
+
+                    grad.resize(static_cast<Eigen::Index>(brs.size()));
+                    for (size_t i = 0; i < brs.size(); ++i) {
+                        int32_t bid = brs[i];
+                        Scalar t = bl[bid];
+                        grad(static_cast<Eigen::Index>(i)) = -t * dL_dt[static_cast<size_t>(bid)];
+                    }
+                    return -total_ll;
+                }
+            };
+
+            FastGTRBranchObjective obj{tree, aln, gtr, branches, leaf_to_taxon, num_nodes, num_patterns};
+
+            Vector y(n_b), lb(n_b), ub(n_b);
+            for (size_t i = 0; i < n_b; ++i) {
+                Scalar t = std::clamp(tree.nodes[branches[i]].branch_length, 1e-6, 50.0);
+                y(static_cast<Eigen::Index>(i)) = std::log(t);
+                lb(static_cast<Eigen::Index>(i)) = -14.0;
+                ub(static_cast<Eigen::Index>(i)) = 4.5;
+            }
+
+            LBFGSpp::LBFGSBParam<Scalar> opt_param;
+            opt_param.m = std::max<int>(3, std::min<int>(6, static_cast<int>(n_b)));
+            opt_param.epsilon = epsilon;
+            opt_param.max_iterations = static_cast<int>(max_iterations);
+
+            LBFGSpp::LBFGSBSolver<Scalar> solver(opt_param);
+            Scalar fx = 0.0;
+            try {
+                solver.minimize(obj, y, fx, lb, ub);
+            } catch (...) {}
+
+            for (size_t i = 0; i < n_b; ++i) {
+                tree.nodes[branches[i]].branch_length = std::exp(y(static_cast<Eigen::Index>(i)));
+            }
+            return -fx;
+        }
+
         struct GTRBranchObjective {
             const Tree& tree_ref;
             const Alignment& aln_ref;
@@ -885,30 +1137,273 @@ public:
         GTRMatrix& gtr_model,
         GTRParameters& gtr_params
     ) {
-        auto opt_rate = [&](Scalar& r_ref) {
-            auto rate_obj = [&](Scalar val) -> Scalar {
-                Scalar old_val = r_ref;
-                r_ref = val;
-                GTRMatrix temp_mat;
-                temp_mat.update(gtr_params, aln.nuc_frequencies);
-                Scalar lnl = LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, temp_mat);
-                r_ref = old_val;
-                return -lnl;
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
+        Scalar init_ll = LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, gtr_model, &leaf_to_taxon);
+
+        auto run_brent_passes = [&](int n_passes) -> Scalar {
+            auto opt_rate = [&](Scalar& r_ref) {
+                auto rate_obj = [&](Scalar val) -> Scalar {
+                    Scalar old_val = r_ref;
+                    r_ref = val;
+                    GTRMatrix temp_mat;
+                    temp_mat.update(gtr_params, aln.nuc_frequencies);
+                    Scalar lnl = LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, temp_mat, &leaf_to_taxon);
+                    r_ref = old_val;
+                    return -lnl;
+                };
+                auto [best_r, _] = opt::Brent1D::minimize(rate_obj, 1e-4, r_ref, 30.0, 1e-3, 20);
+                r_ref = best_r;
+                gtr_model.update(gtr_params, aln.nuc_frequencies);
             };
-            auto [best_r, _] = opt::Brent1D::minimize(rate_obj, 1e-4, r_ref, 30.0, 1e-3, 20);
-            r_ref = best_r;
-            gtr_model.update(gtr_params, aln.nuc_frequencies);
+            for (int pass = 0; pass < n_passes; ++pass) {
+                opt_rate(gtr_params.theta_AC);
+                opt_rate(gtr_params.theta_AT);
+                opt_rate(gtr_params.theta_CG);
+                opt_rate(gtr_params.theta_CT);
+                opt_rate(gtr_params.theta_GT);
+            }
+            return LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, gtr_model, &leaf_to_taxon);
         };
 
-        for (int pass = 0; pass < 2; ++pass) {
-            opt_rate(gtr_params.theta_AC);
-            opt_rate(gtr_params.theta_AT);
-            opt_rate(gtr_params.theta_CG);
-            opt_rate(gtr_params.theta_CT);
-            opt_rate(gtr_params.theta_GT);
+        if (!tree.bridges.empty() || aln.patterns.empty() || tree.num_nodes() == 0) {
+            return run_brent_passes(2);
         }
 
-        return LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, gtr_model);
+        using Mat4X = Eigen::Matrix<Scalar, 4, Eigen::Dynamic>;
+        using RowVec = Eigen::Matrix<Scalar, 1, Eigen::Dynamic>;
+
+        const size_t n_nodes = tree.num_nodes();
+        const size_t n_pat = aln.patterns.size();
+        const Eigen::Index P_idx = static_cast<Eigen::Index>(n_pat);
+
+        std::vector<Scalar> pat_weights(n_pat, 0.0);
+        for (size_t p = 0; p < n_pat; ++p) {
+            pat_weights[p] = static_cast<Scalar>(aln.patterns[p].weight);
+        }
+        std::vector<Mat4X> leaf_D(n_nodes);
+        for (int32_t nid : tree.post_order) {
+            if (tree.nodes[nid].is_leaf) {
+                leaf_D[nid].resize(4, P_idx);
+                size_t t_idx = leaf_to_taxon[nid];
+                for (size_t p = 0; p < n_pat; ++p) {
+                    int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
+                    Eigen::Index ep = static_cast<Eigen::Index>(p);
+                    if (s >= 0 && s < 4) {
+                        leaf_D[nid].col(ep).setZero();
+                        leaf_D[nid](s, ep) = 1.0;
+                    } else {
+                        leaf_D[nid].col(ep).setOnes();
+                    }
+                }
+            }
+        }
+
+        std::vector<Mat4X> D(n_nodes, Mat4X(4, P_idx));
+        std::vector<Mat4X> P_D(n_nodes, Mat4X(4, P_idx));
+        std::vector<Mat4X> U(n_nodes, Mat4X(4, P_idx));
+        std::vector<double> d_sc(n_nodes * n_pat, 0.0);
+        Mat4X v_msg_buf(4, P_idx);
+        Mat4X v_scaled_buf(4, P_idx);
+        RowVec row_buf(P_idx);
+
+        Scalar best_ll = init_ll;
+        GTRParameters best_params = gtr_params;
+
+        auto rescale_cols = [&](Mat4X& m) {
+            row_buf.noalias() = m.colwise().maxCoeff();
+            for (size_t p = 0; p < n_pat; ++p) {
+                Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                if (mx > 0.0 && mx < 1e-100) {
+                    m.col(static_cast<Eigen::Index>(p)) /= mx;
+                }
+            }
+        };
+
+        auto rate_lbfgs_obj = [&](const Vector& x, Vector& grad) -> Scalar {
+            GTRParameters cand_p;
+            cand_p.theta_AC = std::clamp<Scalar>(std::exp(x(0)), 1e-4, 30.0);
+            cand_p.theta_AT = std::clamp<Scalar>(std::exp(x(1)), 1e-4, 30.0);
+            cand_p.theta_CG = std::clamp<Scalar>(std::exp(x(2)), 1e-4, 30.0);
+            cand_p.theta_CT = std::clamp<Scalar>(std::exp(x(3)), 1e-4, 30.0);
+            cand_p.theta_GT = std::clamp<Scalar>(std::exp(x(4)), 1e-4, 30.0);
+
+            GTRMatrix cand_gtr;
+            cand_gtr.update(cand_p, aln.nuc_frequencies);
+
+            std::vector<Matrix4> P_b(n_nodes, Matrix4::Identity());
+            for (const auto& nd : tree.nodes) {
+                if (nd.id != tree.root_id && nd.parent_id != INVALID_INDEX) {
+                    P_b[nd.id] = cand_gtr.transition_matrix(nd.branch_length);
+                }
+            }
+
+            // Inside pass
+            for (int32_t nid : tree.post_order) {
+                const auto& node = tree.nodes[nid];
+                double* sc_nid = d_sc.data() + static_cast<size_t>(nid) * n_pat;
+                if (node.is_leaf) {
+                    D[nid] = leaf_D[nid];
+                    if (nid != tree.root_id && node.parent_id != INVALID_INDEX) {
+                        P_D[nid].noalias() = P_b[nid] * D[nid];
+                    }
+                } else {
+                    Mat4X& d_mat = D[nid];
+                    d_mat.setOnes();
+                    std::fill_n(sc_nid, n_pat, 0.0);
+                    for (int32_t cid : node.children) {
+                        d_mat.array() *= P_D[cid].array();
+                        const double* c_sc = d_sc.data() + static_cast<size_t>(cid) * n_pat;
+                        for (size_t p = 0; p < n_pat; ++p) sc_nid[p] += c_sc[p];
+                        row_buf.noalias() = d_mat.colwise().maxCoeff();
+                        for (size_t p = 0; p < n_pat; ++p) {
+                            Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                            if (mx > 0.0 && mx < 1e-100) {
+                                d_mat.col(static_cast<Eigen::Index>(p)) /= mx;
+                                sc_nid[p] += std::log(mx);
+                            }
+                        }
+                    }
+                    if (nid != tree.root_id && node.parent_id != INVALID_INDEX) {
+                        P_D[nid].noalias() = P_b[nid] * d_mat;
+                    }
+                }
+            }
+
+            row_buf.noalias() = cand_gtr.pi.transpose() * D[tree.root_id];
+            const double* root_sc = d_sc.data() + static_cast<size_t>(tree.root_id) * n_pat;
+            Scalar total_ll = 0.0;
+            Scalar ll_comp = 0.0;
+            for (size_t p = 0; p < n_pat; ++p) {
+                Scalar pat_l = row_buf(static_cast<Eigen::Index>(p));
+                Scalar pl = (pat_l > 0.0) ? (pat_weights[p] * (std::log(pat_l) + root_sc[p])) : (pat_weights[p] * (-1e20));
+                LikelihoodEngine::neumaier_acc(total_ll, ll_comp, pl);
+            }
+            total_ll += ll_comp;
+
+            if (total_ll > best_ll) {
+                best_ll = total_ll;
+                best_params = cand_p;
+            }
+
+            // Outside pass accumulating Loewner-Frechet spectral derivative M_tot = sum_b L(t_b) o (U_pi^T * A_b * V_pi^T)
+            Matrix4 M_tot = Matrix4::Zero();
+            const Matrix4 U_pi_T = cand_gtr.U_pi.transpose();
+            const Matrix4 V_pi_T = cand_gtr.V_pi.transpose();
+
+            U[tree.root_id].colwise() = cand_gtr.pi;
+            for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
+                int32_t uid = *it;
+                const auto& node = tree.nodes[uid];
+                if (node.is_leaf) continue;
+                size_t num_children = node.children.size();
+                for (size_t i = 0; i < num_children; ++i) {
+                    int32_t vid = node.children[i];
+                    v_msg_buf = U[uid];
+                    for (size_t j = 0; j < num_children; ++j) {
+                        if (i != j) {
+                            v_msg_buf.array() *= P_D[node.children[j]].array();
+                            rescale_cols(v_msg_buf);
+                        }
+                    }
+                    if (num_children == 1) rescale_cols(v_msg_buf);
+
+                    row_buf.noalias() = (v_msg_buf.cwiseProduct(P_D[vid])).colwise().sum();
+                    for (size_t p = 0; p < n_pat; ++p) {
+                        Eigen::Index ep = static_cast<Eigen::Index>(p);
+                        Scalar denom = row_buf(ep);
+                        if (denom > 0.0) {
+                            v_scaled_buf.col(ep).noalias() = (pat_weights[p] / denom) * v_msg_buf.col(ep);
+                        } else {
+                            v_scaled_buf.col(ep).setZero();
+                        }
+                    }
+                    Matrix4 A_vid = v_scaled_buf * D[vid].transpose();
+                    Matrix4 S_vid = U_pi_T * A_vid * V_pi_T;
+
+                    Scalar tb = tree.nodes[vid].branch_length;
+                    Matrix4 L_loewner;
+                    for (int r = 0; r < 4; ++r) {
+                        Scalar lr = cand_gtr.eigenvalues(r);
+                        Scalar er = std::exp(tb * lr);
+                        L_loewner(r, r) = tb * er;
+                        for (int s = r + 1; s < 4; ++s) {
+                            Scalar ls = cand_gtr.eigenvalues(s);
+                            Scalar diff = lr - ls;
+                            Scalar val;
+                            if (std::abs(tb * diff) < 1e-6) {
+                                Scalar l_mid = Scalar(0.5) * (lr + ls);
+                                Scalar z = tb * diff;
+                                val = tb * std::exp(tb * l_mid) * (Scalar(1.0) + (z * z) / Scalar(24.0));
+                            } else {
+                                Scalar es = std::exp(tb * ls);
+                                val = (er - es) / diff;
+                            }
+                            L_loewner(r, s) = val;
+                            L_loewner(s, r) = val;
+                        }
+                    }
+                    M_tot.noalias() += L_loewner.cwiseProduct(S_vid);
+
+                    if (!tree.nodes[vid].is_leaf) {
+                        U[vid].noalias() = P_b[vid].transpose() * v_msg_buf;
+                        rescale_cols(U[vid]);
+                    }
+                }
+            }
+
+            Matrix4 G_Q = V_pi_T * M_tot * U_pi_T;
+            Scalar q_dot = (G_Q.cwiseProduct(cand_gtr.Q)).sum();
+            const Vector4& pi = cand_gtr.pi;
+
+            const std::array<std::pair<int, int>, 5> pairs = {{{0, 1}, {0, 3}, {1, 2}, {1, 3}, {2, 3}}};
+            const std::array<Scalar, 5> thetas = {
+                cand_p.theta_AC, cand_p.theta_AT, cand_p.theta_CG, cand_p.theta_CT, cand_p.theta_GT
+            };
+            grad.resize(5);
+            for (int k = 0; k < 5; ++k) {
+                int a = pairs[static_cast<size_t>(k)].first;
+                int b = pairs[static_cast<size_t>(k)].second;
+                Scalar d_raw = pi(b) * (G_Q(a, b) - G_Q(a, a)) + pi(a) * (G_Q(b, a) - G_Q(b, b));
+                Scalar dlnL_dtheta = (d_raw - Scalar(2.0) * pi(a) * pi(b) * q_dot) / cand_gtr.scale_factor;
+                grad(k) = -thetas[static_cast<size_t>(k)] * dlnL_dtheta;
+            }
+            return -total_ll;
+        };
+
+        Vector x(5), lb(5), ub(5);
+        x << std::log(std::clamp<Scalar>(gtr_params.theta_AC, 1e-4, 30.0)),
+             std::log(std::clamp<Scalar>(gtr_params.theta_AT, 1e-4, 30.0)),
+             std::log(std::clamp<Scalar>(gtr_params.theta_CG, 1e-4, 30.0)),
+             std::log(std::clamp<Scalar>(gtr_params.theta_CT, 1e-4, 30.0)),
+             std::log(std::clamp<Scalar>(gtr_params.theta_GT, 1e-4, 30.0));
+        lb.setConstant(std::log(Scalar(1e-4)));
+        ub.setConstant(std::log(Scalar(30.0)));
+
+        LBFGSpp::LBFGSBParam<Scalar> param;
+        param.m = 5;
+        param.epsilon = 1e-4;
+        param.max_iterations = 25;
+        LBFGSpp::LBFGSBSolver<Scalar> solver(param);
+        Scalar fx = -init_ll;
+        try {
+            solver.minimize(rate_lbfgs_obj, x, fx, lb, ub);
+        } catch (...) {}
+
+        if (best_ll > init_ll + 1e-6) {
+            gtr_params = best_params;
+            gtr_model.update(gtr_params, aln.nuc_frequencies);
+            return best_ll;
+        }
+
+        // Monotonicity fallback: run 1 coordinate Brent pass if L-BFGS-B did not strictly improve
+        GTRParameters pre_brent_params = gtr_params;
+        Scalar brent_ll = run_brent_passes(1);
+        if (brent_ll >= init_ll) {
+            return brent_ll;
+        }
+        gtr_params = pre_brent_params;
+        gtr_model.update(gtr_params, aln.nuc_frequencies);
+        return init_ll;
     }
 
     // =========================================================================
@@ -967,10 +1462,11 @@ public:
         size_t resolved_count = 0;
         size_t num_nodes = tree.num_nodes();
         size_t num_patterns = aln.patterns.size();
+        if (num_nodes == 0 || num_patterns == 0) return 0;
         std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
-        // Precompute P and dP for current branch lengths
-        std::vector<Matrix4> P_b(num_nodes);
+        // Precompute P for current branch lengths
+        std::vector<Matrix4> P_b(num_nodes, Matrix4::Identity());
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
                 P_b[node.id] = gtr.transition_matrix(node.branch_length);
@@ -987,119 +1483,148 @@ public:
 
         if (polytomies.empty()) return 0;
 
-        // Inside-Outside pass to get partials at all nodes
-        std::vector<Vector4> D_all(num_nodes);
-        std::vector<Vector4> V_all(num_nodes);
-        std::vector<double> node_log_scale(num_nodes, 0.0);
-        std::vector<Vector4> P_D(num_nodes);
-        std::vector<int> boost_counts(num_nodes, 0);
+        using Mat4X = Eigen::Matrix<Scalar, 4, Eigen::Dynamic>;
+        using RowVec = Eigen::Matrix<Scalar, 1, Eigen::Dynamic>;
+        const Eigen::Index P_idx = static_cast<Eigen::Index>(num_patterns);
 
-        for (int32_t poly_id : polytomies) {
+        std::vector<Scalar> pat_weights(num_patterns, 0.0);
+        for (size_t p = 0; p < num_patterns; ++p) {
+            pat_weights[p] = static_cast<Scalar>(aln.patterns[p].weight);
+        }
+
+        std::vector<Mat4X> D_mat(num_nodes, Mat4X::Ones(4, P_idx));
+        std::vector<Mat4X> P_D_mat(num_nodes, Mat4X::Ones(4, P_idx));
+        std::vector<Mat4X> U_mat(num_nodes, Mat4X::Zero(4, P_idx));
+        std::vector<Mat4X> V_mat(num_nodes, Mat4X::Zero(4, P_idx));
+        RowVec row_buf(P_idx);
+
+        auto rescale_cols = [&](Mat4X& m) {
+            row_buf.noalias() = m.colwise().maxCoeff();
+            for (size_t p = 0; p < num_patterns; ++p) {
+                Scalar mx = row_buf(static_cast<Eigen::Index>(p));
+                if (mx > 0.0 && mx < 1e-100) {
+                    m.col(static_cast<Eigen::Index>(p)) /= mx;
+                }
+            }
+        };
+
+        auto recompute_io = [&]() {
+            D_mat.resize(num_nodes, Mat4X::Ones(4, P_idx));
+            P_D_mat.resize(num_nodes, Mat4X::Ones(4, P_idx));
+            U_mat.resize(num_nodes, Mat4X::Zero(4, P_idx));
+            V_mat.resize(num_nodes, Mat4X::Zero(4, P_idx));
+
+            for (int32_t nid : tree.post_order) {
+                const auto& node = tree.nodes[nid];
+                if (node.is_leaf) {
+                    size_t t_idx = leaf_to_taxon[nid];
+                    Mat4X& dm = D_mat[nid];
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
+                        Eigen::Index ep = static_cast<Eigen::Index>(p);
+                        if (s >= 0 && s < 4) {
+                            dm.col(ep).setZero();
+                            dm(s, ep) = 1.0;
+                        } else {
+                            dm.col(ep).setOnes();
+                        }
+                    }
+                    if (nid != tree.root_id && node.parent_id != INVALID_INDEX) {
+                        P_D_mat[nid].noalias() = P_b[nid] * dm;
+                    }
+                } else {
+                    Mat4X& dm = D_mat[nid];
+                    dm.setOnes();
+                    for (int32_t cid : node.children) {
+                        dm.array() *= P_D_mat[cid].array();
+                        rescale_cols(dm);
+                    }
+                    if (nid != tree.root_id && node.parent_id != INVALID_INDEX) {
+                        P_D_mat[nid].noalias() = P_b[nid] * dm;
+                    }
+                }
+            }
+
+            U_mat[tree.root_id].colwise() = gtr.pi;
+            Mat4X v_msg(4, P_idx);
+            for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
+                int32_t uid = *it;
+                const auto& node = tree.nodes[uid];
+                if (node.is_leaf) continue;
+                size_t num_children = node.children.size();
+                for (size_t i = 0; i < num_children; ++i) {
+                    int32_t vid = node.children[i];
+                    v_msg = U_mat[uid];
+                    for (size_t j = 0; j < num_children; ++j) {
+                        if (i != j) {
+                            v_msg.array() *= P_D_mat[node.children[j]].array();
+                            rescale_cols(v_msg);
+                        }
+                    }
+                    if (num_children == 1) rescale_cols(v_msg);
+                    V_mat[vid] = v_msg;
+                    U_mat[vid].noalias() = P_b[vid].transpose() * v_msg;
+                    rescale_cols(U_mat[vid]);
+                }
+            }
+        };
+
+        bool io_dirty = true;
+        Mat4X pref_i(4, P_idx), mid_ij(4, P_idx), D_pair(4, P_idx), V_pair(4, P_idx), QD_pair(4, P_idx);
+        RowVec denom_row(P_idx), num_row(P_idx);
+
+        for (size_t poly_idx = 0; poly_idx < polytomies.size(); ++poly_idx) {
+            int32_t poly_id = polytomies[poly_idx];
             const std::vector<int32_t> p_children = tree.nodes[poly_id].children;
             size_t k = p_children.size();
             if (k < 3) continue;
 
-            // Evaluate directional derivatives for all pairs of children (ci, cj)
+            if (io_dirty) {
+                recompute_io();
+                io_dirty = false;
+            }
+
+            Mat4X V_poly(4, P_idx);
+            if (poly_id == tree.root_id) {
+                V_poly.colwise() = gtr.pi;
+            } else {
+                V_poly = V_mat[poly_id];
+            }
+
+            // Precompute O(k * P) suffix products across p_children for O(k^2 * P) pair scoring
+            std::vector<Mat4X> suff(k + 1, Mat4X::Ones(4, P_idx));
+            for (size_t m = k; m > 0; --m) {
+                suff[m - 1] = suff[m].cwiseProduct(P_D_mat[p_children[m - 1]]);
+                rescale_cols(suff[m - 1]);
+            }
+
             Scalar best_grad = -1e9;
             size_t best_i = 0, best_j = 1;
 
-            for (size_t p = 0; p < num_patterns; ++p) {
-                const auto& pattern = aln.patterns[p];
-
-                // Inside pass for pattern
-                for (int32_t nid : tree.post_order) {
-                    const auto& node = tree.nodes[nid];
-                    if (node.is_leaf) {
-                        size_t t_idx = leaf_to_taxon[nid];
-                        if (t_idx != static_cast<size_t>(-1)) {
-                            int8_t s = pattern.states[t_idx];
-                            if (s >= 0 && s < 4) {
-                                D_all[nid].setZero();
-                                D_all[nid](s) = 1.0;
-                            } else {
-                                D_all[nid].setOnes();
-                            }
-                        } else {
-                            D_all[nid].setOnes();
-                        }
-                        node_log_scale[nid] = 0.0;
-                        boost_counts[nid] = 0;
-                    } else {
-                        double child_scale_sum = 0.0;
-                        for (int32_t cid : node.children) {
-                            P_D[cid] = P_b[cid] * D_all[cid];
-                        }
-                        int boost_cnt = 0;
-                        const std::vector<std::array<Matrix4, 3>>* no_bridges = nullptr;
-                        tree.eval_internal_node_with_model(nid, P_b, gtr, D_all, node_log_scale, D_all[nid], child_scale_sum, 1.0, nullptr, no_bridges, &boost_cnt);
-                        boost_counts[nid] = boost_cnt;
-                        node_log_scale[nid] = child_scale_sum;
-                    }
+            pref_i = V_poly;
+            for (size_t i = 0; i < k; ++i) {
+                int32_t ci = p_children[i];
+                if (i > 0) {
+                    pref_i.array() *= P_D_mat[p_children[i - 1]].array();
+                    rescale_cols(pref_i);
                 }
-
-                Scalar pat_l = gtr.pi.dot(D_all[tree.root_id]);
-                if (pat_l <= 0.0) continue;
-                Scalar inv_L = pattern.weight / pat_l;
-
-                // Outside pass
-                const double SCALER_THRESH = 1e-150;
-                const double SCALER_UP = 1e150;
-                const double SCALER_DOWN = 1e-150;
-                std::vector<Vector4> U(num_nodes, Vector4::Zero());
-                U[tree.root_id] = gtr.pi;
-                for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
-                    int32_t uid = *it;
-                    const auto& node = tree.nodes[uid];
-                    if (node.is_leaf) continue;
-
-                    size_t num_children = node.children.size();
-                    for (size_t i = 0; i < num_children; ++i) {
-                        int32_t vid = node.children[i];
-                        Vector4 v_msg = U[uid];
-                        int sib_boost = 0;
-                        for (size_t j = 0; j < num_children; ++j) {
-                            if (i != j) {
-                                v_msg.array() *= P_D[node.children[j]].array();
-                                double cur_max = v_msg.maxCoeff();
-                                while (cur_max < SCALER_THRESH && cur_max > 0.0) {
-                                    v_msg *= SCALER_UP;
-                                    cur_max *= SCALER_UP;
-                                    sib_boost++;
-                                }
-                            }
-                        }
-                        int net_boost = boost_counts[uid] - sib_boost;
-                        while (net_boost > 0) {
-                            v_msg *= SCALER_UP;
-                            net_boost--;
-                        }
-                        while (net_boost < 0) {
-                            v_msg *= SCALER_DOWN;
-                            net_boost++;
-                        }
-                        V_all[vid] = v_msg;
-                        U[vid] = P_b[vid].transpose() * v_msg;
+                mid_ij = pref_i;
+                for (size_t j = i + 1; j < k; ++j) {
+                    int32_t cj = p_children[j];
+                    if (j > i + 1) {
+                        mid_ij.array() *= P_D_mat[p_children[j - 1]].array();
+                        rescale_cols(mid_ij);
                     }
-                }
+                    V_pair.noalias() = mid_ij.cwiseProduct(suff[j + 1]);
+                    D_pair.noalias() = P_D_mat[ci].cwiseProduct(P_D_mat[cj]);
+                    QD_pair.noalias() = gtr.Q * D_pair;
 
-                Vector4 V_poly = (poly_id == tree.root_id) ? gtr.pi : V_all[poly_id];
-
-                // Screen all pairs of children
-                for (size_t i = 0; i < k; ++i) {
-                    for (size_t j = i + 1; j < k; ++j) {
-                        int32_t ci = p_children[i];
-                        int32_t cj = p_children[j];
-
-                        Vector4 D_pair = P_D[ci].cwiseProduct(P_D[cj]);
-                        Vector4 V_pair = V_poly;
-                        for (size_t m = 0; m < k; ++m) {
-                            if (m != i && m != j) {
-                                V_pair.array() *= P_D[p_children[m]].array();
-                            }
-                        }
-                        Scalar dL = V_pair.dot(gtr.Q * D_pair);
-                        Scalar grad = inv_L * dL;
-
+                    denom_row.noalias() = V_pair.cwiseProduct(D_pair).colwise().sum();
+                    num_row.noalias() = V_pair.cwiseProduct(QD_pair).colwise().sum();
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        Eigen::Index ep = static_cast<Eigen::Index>(p);
+                        if (denom_row(ep) <= 0.0) continue;
+                        Scalar grad = pat_weights[p] * (num_row(ep) / denom_row(ep));
                         if (grad > best_grad) {
                             best_grad = grad;
                             best_i = i;
@@ -1136,13 +1661,9 @@ public:
                 // Keep working buffers and post-order synchronized for subsequent polytomies in this pass
                 num_nodes = tree.num_nodes();
                 P_b.push_back(gtr.transition_matrix(0.01));
-                D_all.resize(num_nodes, Vector4::Zero());
-                V_all.resize(num_nodes, Vector4::Zero());
-                node_log_scale.resize(num_nodes, 0.0);
-                P_D.resize(num_nodes, Vector4::Zero());
-                boost_counts.resize(num_nodes, 0);
                 leaf_to_taxon.resize(num_nodes, static_cast<size_t>(-1));
                 tree.compute_post_order();
+                io_dirty = true;
 
                 resolved_count++;
             }
@@ -1154,6 +1675,98 @@ public:
     // =========================================================================
     // 4b. Topological Rearrangement via Ohmic Resistance-Bounded SPR & Port Grounding
     // =========================================================================
+    struct TreeEulerTour {
+        std::vector<uint32_t> tin;
+        std::vector<uint32_t> tout;
+        std::vector<uint32_t> leaf_start;
+        std::vector<uint32_t> leaf_count;
+        std::vector<size_t> euler_leaves;
+        size_t num_nodes = 0;
+
+        static TreeEulerTour build(const Tree& tree, const Alignment* aln = nullptr) {
+            TreeEulerTour t;
+            t.num_nodes = tree.nodes.size();
+            t.tin.assign(t.num_nodes, 1);
+            t.tout.assign(t.num_nodes, 0);
+            t.leaf_start.assign(t.num_nodes, 0);
+            t.leaf_count.assign(t.num_nodes, 0);
+            if (t.num_nodes == 0 || tree.root_id == INVALID_INDEX ||
+                static_cast<size_t>(tree.root_id) >= t.num_nodes) {
+                return t;
+            }
+            if (aln != nullptr) {
+                t.euler_leaves.reserve(aln->num_taxa);
+            }
+
+            uint32_t timer = 1;
+            struct Frame {
+                int32_t nid;
+                size_t child_idx;
+            };
+            std::vector<Frame> stack;
+            stack.reserve(t.num_nodes);
+            stack.push_back({tree.root_id, 0});
+            t.tin[tree.root_id] = timer++;
+            t.leaf_start[tree.root_id] = 0;
+
+            while (!stack.empty()) {
+                Frame& fr = stack.back();
+                int32_t u = fr.nid;
+                const auto& node = tree.nodes[u];
+                if (node.is_leaf) {
+                    if (aln != nullptr) {
+                        size_t tid = LikelihoodEngine::find_taxon_index(*aln, node.name);
+                        if (tid < aln->num_taxa) {
+                            t.euler_leaves.push_back(tid);
+                        }
+                    }
+                    t.leaf_count[u] = static_cast<uint32_t>(t.euler_leaves.size()) - t.leaf_start[u];
+                    t.tout[u] = timer - 1;
+                    stack.pop_back();
+                } else if (fr.child_idx < node.children.size()) {
+                    int32_t c = node.children[fr.child_idx++];
+                    if (c >= 0 && static_cast<size_t>(c) < t.num_nodes) {
+                        t.tin[c] = timer++;
+                        t.leaf_start[c] = static_cast<uint32_t>(t.euler_leaves.size());
+                        stack.push_back({c, 0});
+                    }
+                } else {
+                    t.leaf_count[u] = static_cast<uint32_t>(t.euler_leaves.size()) - t.leaf_start[u];
+                    t.tout[u] = timer - 1;
+                    stack.pop_back();
+                }
+            }
+            return t;
+        }
+
+        bool is_reachable(int32_t u) const {
+            return u >= 0 && static_cast<size_t>(u) < num_nodes &&
+                   tin[static_cast<size_t>(u)] <= tout[static_cast<size_t>(u)];
+        }
+
+        bool is_in_subtree(int32_t query, int32_t root) const {
+            if (query < 0 || root < 0 ||
+                static_cast<size_t>(query) >= num_nodes ||
+                static_cast<size_t>(root) >= num_nodes) {
+                return false;
+            }
+            uint32_t qt = tin[static_cast<size_t>(query)];
+            uint32_t rt_in = tin[static_cast<size_t>(root)];
+            uint32_t rt_out = tout[static_cast<size_t>(root)];
+            return qt >= rt_in && qt <= rt_out && rt_in <= rt_out;
+        }
+
+        const size_t* leaves_data(int32_t u) const {
+            if (u < 0 || static_cast<size_t>(u) >= num_nodes) return nullptr;
+            return euler_leaves.data() + leaf_start[static_cast<size_t>(u)];
+        }
+
+        size_t num_leaves(int32_t u) const {
+            if (u < 0 || static_cast<size_t>(u) >= num_nodes) return 0;
+            return leaf_count[static_cast<size_t>(u)];
+        }
+    };
+
     static bool is_in_subtree(const Tree& tree, int32_t query, int32_t root) {
         if (query == root) return true;
         int32_t curr = query;
@@ -1292,32 +1905,12 @@ public:
 
         Scalar current_best_ll = LikelihoodEngine::compute_gtr_log_likelihood(tree, aln, gtr);
 
-        auto compute_node_leaves = [&]() {
-            std::vector<std::vector<size_t>> leaves(tree.nodes.size());
-            for (int32_t nid : tree.post_order) {
-                if (nid == INVALID_INDEX || static_cast<size_t>(nid) >= tree.nodes.size()) continue;
-                if (tree.nodes[nid].is_leaf) {
-                    size_t tid = LikelihoodEngine::find_taxon_index(aln, tree.nodes[nid].name);
-                    if (tid != static_cast<size_t>(-1) && tid < N) {
-                        leaves[nid].push_back(tid);
-                    }
-                } else {
-                    for (int32_t c : tree.nodes[nid].children) {
-                        if (c != INVALID_INDEX && static_cast<size_t>(c) < leaves.size()) {
-                            leaves[nid].insert(leaves[nid].end(), leaves[c].begin(), leaves[c].end());
-                        }
-                    }
-                }
-            }
-            return leaves;
-        };
-
-        std::vector<std::vector<size_t>> node_leaves = compute_node_leaves();
+        TreeEulerTour tour = TreeEulerTour::build(tree, &aln);
 
         std::vector<int32_t> internal_clades;
         for (const auto& node : tree.nodes) {
             if (!node.is_leaf && node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
-                if (static_cast<size_t>(node.id) < node_leaves.size() && node_leaves[node.id].size() >= 4) {
+                if (tour.num_leaves(node.id) >= 4) {
                     internal_clades.push_back(node.id);
                 }
             }
@@ -1329,24 +1922,28 @@ public:
         });
 
         for (int32_t u : internal_clades) {
-            if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size() || static_cast<size_t>(u) >= node_leaves.size()) continue;
+            if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size()) continue;
             if (tree.nodes[u].is_leaf || tree.nodes[u].parent_id == INVALID_INDEX || u == tree.root_id) continue;
             // Verify u is still reachable from root_id
-            if (!is_in_subtree(tree, u, tree.root_id)) continue;
-            if (node_leaves[u].size() < 4) continue;
-
-            const std::vector<size_t> leaves_u = node_leaves[u];
+            if (!tour.is_reachable(u)) continue;
+            size_t n_leaves_u = tour.num_leaves(u);
+            if (n_leaves_u < 4) continue;
+            const size_t* leaves_u_ptr = tour.leaves_data(u);
 
             // Identify external reference leaves (prefer sibling leaves of u, else all outside leaves)
             std::vector<uint8_t> in_u(N, 0);
-            for (size_t lu : leaves_u) {
+            for (size_t idx = 0; idx < n_leaves_u; ++idx) {
+                size_t lu = leaves_u_ptr[idx];
                 if (lu < N) in_u[lu] = 1;
             }
 
             std::vector<size_t> ext_leaves;
             int32_t p_u = tree.nodes[u].parent_id;
-            if (p_u != INVALID_INDEX && p_u >= 0 && static_cast<size_t>(p_u) < node_leaves.size()) {
-                for (size_t lp : node_leaves[p_u]) {
+            if (p_u != INVALID_INDEX && p_u >= 0 && static_cast<size_t>(p_u) < tree.nodes.size()) {
+                const size_t* lp_ptr = tour.leaves_data(p_u);
+                size_t lp_n = tour.num_leaves(p_u);
+                for (size_t idx = 0; idx < lp_n; ++idx) {
+                    size_t lp = lp_ptr[idx];
                     if (lp < N && !in_u[lp]) ext_leaves.push_back(lp);
                 }
             }
@@ -1366,14 +1963,16 @@ public:
             auto collect_internal = [&](int32_t nid, auto& self) -> void {
                 for (int32_t c : tree.nodes[nid].children) {
                     if (c == INVALID_INDEX || static_cast<size_t>(c) >= tree.nodes.size()) continue;
-                    if (!tree.nodes[c].is_leaf && static_cast<size_t>(c) < node_leaves.size() && !node_leaves[c].empty()) {
+                    size_t nc = tour.num_leaves(c);
+                    if (!tree.nodes[c].is_leaf && nc > 0) {
+                        const size_t* lc_ptr = tour.leaves_data(c);
                         Scalar min_r = 1e9;
                         Scalar sum_r = 0.0;
                         size_t cnt = 0;
-                        size_t step_c = std::max<size_t>(1, node_leaves[c].size() / 4);
+                        size_t step_c = std::max<size_t>(1, nc / 4);
                         size_t step_e = std::max<size_t>(1, ext_leaves.size() / 6);
-                        for (size_t ic = 0; ic < node_leaves[c].size(); ic += step_c) {
-                            size_t lc = node_leaves[c][ic];
+                        for (size_t ic = 0; ic < nc; ic += step_c) {
+                            size_t lc = lc_ptr[ic];
                             for (size_t ie = 0; ie < ext_leaves.size(); ie += step_e) {
                                 size_t le = ext_leaves[ie];
                                 Scalar r = Omega(static_cast<Eigen::Index>(lc), static_cast<Eigen::Index>(le));
@@ -1408,7 +2007,7 @@ public:
                 if (cand_ll > current_best_ll + 0.05) {
                     current_best_ll = cand_ll;
                     tree = std::move(cand_tree);
-                    node_leaves = compute_node_leaves();
+                    tour = TreeEulerTour::build(tree, &aln);
                     accepted_regroundings++;
                     break;
                 }
@@ -1525,14 +2124,20 @@ public:
         const Alignment& aln,
         GTRMatrix& gtr,
         size_t max_rounds = 4,
-        size_t max_candidates = 16
+        size_t max_candidates = 16,
+        const Matrix* precomputed_tn93 = nullptr
     ) {
         size_t accepted_moves = 0;
         size_t N = aln.num_taxa;
         if (N < 4) return 0;
 
-        // Compute N x N Foster effective resistance matrix Omega
-        Matrix D = NeighborJoining::compute_tn93_distances(aln);
+        // Compute N x N Foster effective resistance matrix Omega (reuse TN93 distances if provided)
+        Matrix local_D;
+        const Matrix& D = (precomputed_tn93 != nullptr &&
+                           precomputed_tn93->rows() == static_cast<Eigen::Index>(N) &&
+                           precomputed_tn93->cols() == static_cast<Eigen::Index>(N))
+            ? *precomputed_tn93
+            : (local_D = NeighborJoining::compute_tn93_distances(aln));
         Scalar sigma = 0.05;
         std::vector<Scalar> p_d;
         for (size_t i = 0; i < N; ++i) {
@@ -1559,10 +2164,15 @@ public:
             }
         }
         Vector inv_sqrt_deg(N);
+        Vector sqrt_deg(N);
         for (size_t i = 0; i < N; ++i) {
-            inv_sqrt_deg(static_cast<Eigen::Index>(i)) = (deg(static_cast<Eigen::Index>(i)) > 1e-12)
-                ? (1.0 / std::sqrt(deg(static_cast<Eigen::Index>(i)))) : 1.0;
+            Scalar di = deg(static_cast<Eigen::Index>(i));
+            inv_sqrt_deg(static_cast<Eigen::Index>(i)) = (di > 1e-12) ? (1.0 / std::sqrt(di)) : 1.0;
+            sqrt_deg(static_cast<Eigen::Index>(i)) = (di > 1e-12) ? std::sqrt(di) : 1.0;
         }
+        Vector u0 = sqrt_deg;
+        Scalar u0_norm = u0.norm();
+        if (u0_norm > 0.0) u0 /= u0_norm;
 
         Matrix L_norm = Matrix::Identity(N, N);
         for (size_t i = 0; i < N; ++i) {
@@ -1575,17 +2185,8 @@ public:
             }
         }
 
-        Eigen::SelfAdjointEigenSolver<Matrix> es(L_norm);
         Matrix L_pinv = Matrix::Zero(N, N);
-        if (es.info() == Eigen::Success) {
-            for (int k = 1; k < static_cast<int>(N); ++k) {
-                Scalar lambda = es.eigenvalues()(k);
-                if (lambda > 1e-8) {
-                    Vector vk = es.eigenvectors().col(k);
-                    L_pinv.noalias() += (1.0 / lambda) * (vk * vk.transpose());
-                }
-            }
-        }
+        OhmicNetwork::compute_connected_laplacian_pinv(L_norm, L_pinv, &u0);
 
         Matrix Omega = Matrix::Zero(N, N);
         for (size_t i = 0; i < N; ++i) {
@@ -1611,30 +2212,8 @@ public:
                 current_best_ll = optimize_branches_gtr(tree, aln, gtr, 10, 1e-3);
             }
 
-            auto compute_node_leaves = [&]() {
-                std::vector<std::vector<size_t>> leaves(tree.nodes.size());
-                for (int32_t nid : tree.post_order) {
-                    if (nid == INVALID_INDEX || static_cast<size_t>(nid) >= tree.nodes.size()) continue;
-                    if (tree.nodes[nid].is_leaf) {
-                        size_t tid = LikelihoodEngine::find_taxon_index(aln, tree.nodes[nid].name);
-                        if (tid != static_cast<size_t>(-1) && tid < N) {
-                            leaves[nid].push_back(tid);
-                        }
-                    } else {
-                        for (int32_t c : tree.nodes[nid].children) {
-                            if (c != INVALID_INDEX && static_cast<size_t>(c) < leaves.size()) {
-                                leaves[nid].insert(leaves[nid].end(),
-                                                   leaves[c].begin(),
-                                                   leaves[c].end());
-                            }
-                        }
-                    }
-                }
-                return leaves;
-            };
-
-            // Single linear pass over post_order to compute descendant leaves for every node
-            std::vector<std::vector<size_t>> node_leaves = compute_node_leaves();
+            // Single linear Euler tour to provide O(1) subtree checks & contiguous leaf slices
+            TreeEulerTour tour = TreeEulerTour::build(tree, &aln);
 
             // Snapshot candidate nodes to avoid iterator invalidation during structural SPR updates
             std::vector<int32_t> candidate_nodes;
@@ -1646,10 +2225,11 @@ public:
             }
 
             for (int32_t u : candidate_nodes) {
-                if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size() || static_cast<size_t>(u) >= node_leaves.size()) continue;
-                if (tree.nodes[u].parent_id == INVALID_INDEX || node_leaves[u].empty()) continue;
+                if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size()) continue;
+                size_t nu = tour.num_leaves(u);
+                if (tree.nodes[u].parent_id == INVALID_INDEX || nu == 0) continue;
 
-                const std::vector<size_t> leaves_u = node_leaves[u];
+                const size_t* lu_ptr = tour.leaves_data(u);
 
                 struct TargetCandidate {
                     int32_t v;
@@ -1661,19 +2241,20 @@ public:
                 for (const auto& v_node : tree.nodes) {
                     int32_t v = v_node.id;
                     if (v == tree.root_id || v == INVALID_INDEX || v == u) continue;
-                    if (v < 0 || static_cast<size_t>(v) >= node_leaves.size()) continue;
-                    if (is_in_subtree(tree, v, u)) continue;
-                    if (node_leaves[v].empty()) continue;
+                    size_t nv = tour.num_leaves(v);
+                    if (nv == 0) continue;
+                    if (tour.is_in_subtree(v, u)) continue;
 
+                    const size_t* lv_ptr = tour.leaves_data(v);
                     Scalar min_r = 1e9;
                     Scalar sum_r = 0.0;
                     size_t count_r = 0;
-                    size_t step_u = std::max<size_t>(1, leaves_u.size() / 3);
-                    size_t step_v = std::max<size_t>(1, node_leaves[v].size() / 3);
-                    for (size_t iu = 0; iu < leaves_u.size(); iu += step_u) {
-                        size_t lu = leaves_u[iu];
-                        for (size_t iv = 0; iv < node_leaves[v].size(); iv += step_v) {
-                            size_t lv = node_leaves[v][iv];
+                    size_t step_u = std::max<size_t>(1, nu / 3);
+                    size_t step_v = std::max<size_t>(1, nv / 3);
+                    for (size_t iu = 0; iu < nu; iu += step_u) {
+                        size_t lu = lu_ptr[iu];
+                        for (size_t iv = 0; iv < nv; iv += step_v) {
+                            size_t lv = lv_ptr[iv];
                             if (lu < N && lv < N) {
                                 Scalar r = Omega(static_cast<Eigen::Index>(lu), static_cast<Eigen::Index>(lv));
                                 if (r < min_r) min_r = r;
@@ -1735,7 +2316,7 @@ public:
                     if (cand_ll > current_best_ll + 0.05) {
                         current_best_ll = cand_ll;
                         tree = std::move(cand_tree);
-                        node_leaves = compute_node_leaves();
+                        tour = TreeEulerTour::build(tree, &aln);
                         accepted_moves++;
                         improved_in_round = true;
                         break; // Move accepted for node u; advance to next u
@@ -1804,13 +2385,27 @@ public:
         size_t min_island_size = 4,
         size_t max_island_size = 14
     ) {
+        std::vector<size_t> sub_leaves(tree.nodes.size(), 0);
+        for (int32_t nid : tree.post_order) {
+            if (nid < 0 || static_cast<size_t>(nid) >= tree.nodes.size()) continue;
+            if (tree.nodes[nid].is_leaf) {
+                sub_leaves[static_cast<size_t>(nid)] = 1;
+            } else {
+                size_t sum = 0;
+                for (int32_t c : tree.nodes[nid].children) {
+                    if (c >= 0 && static_cast<size_t>(c) < sub_leaves.size()) {
+                        sum += sub_leaves[static_cast<size_t>(c)];
+                    }
+                }
+                sub_leaves[static_cast<size_t>(nid)] = sum;
+            }
+        }
+
         std::vector<int32_t> island_roots;
-
         auto traverse = [&](int32_t u, auto& self) -> void {
-            if (tree.nodes[u].is_leaf) return;
+            if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size() || tree.nodes[u].is_leaf) return;
 
-            auto leaves = get_subtree_leaf_names(tree, u);
-            size_t m = leaves.size();
+            size_t m = sub_leaves[static_cast<size_t>(u)];
 
             // If this subtree is within the target island size, and not the entire root tree
             if (m <= max_island_size && u != tree.root_id) {
@@ -2078,8 +2673,10 @@ public:
         if (!settings.quiet) {
             std::cout << Console::brand("[1/4] Constructing Spectral Tree Scaffold from Ohmic Conductance...\n");
         }
-        Tree tree = build_spectral_scaffold(
-            nuc_aln,
+        Matrix D_tn93 = NeighborJoining::compute_tn93_distances(nuc_aln);
+        Tree tree = build_spectral_scaffold_from_distances(
+            D_tn93,
+            nuc_aln.taxon_names,
             settings.allow_polytomies,
             settings.spectral_star_threshold,
             settings.spectral_gap_ratio
@@ -2148,7 +2745,7 @@ public:
             }
             size_t spr_rounds = settings.spr_max_rounds;
             size_t spr_moves = run_resistance_bounded_spr(
-                tree, nuc_aln, gtr_model, spr_rounds, settings.spr_max_candidates
+                tree, nuc_aln, gtr_model, spr_rounds, settings.spr_max_candidates, &D_tn93
             );
             res.num_spr_moves_accepted = dnc_moves + spr_moves;
             if (spr_moves > 0) {

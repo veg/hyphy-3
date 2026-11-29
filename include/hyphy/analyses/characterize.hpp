@@ -3022,20 +3022,75 @@ private:
                     P_base[nd.id] = mg94_base.transition_matrix(nd.branch_length * conv);
                 }
             }
-            std::vector<SitePattern> site_pats(C);
-            for (size_t c = 0; c < C; ++c) {
-                site_pats[c].states.resize(N);
-                for (size_t t = 0; t < N; ++t) site_pats[c].states[t] = aln.sequences[t].codons[c];
-                site_pats[c].weight = 1;
+            // Deduplicate codon site columns once for batched BLAS matrix likelihood across Stage 2 SPR screening
+            Alignment uniq_aln;
+            uniq_aln.taxon_names = aln.taxon_names;
+            uniq_aln.num_taxa = N;
+            uniq_aln.num_codons = C;
+            std::vector<size_t> col_to_pat(C, 0);
+            {
+                std::unordered_map<std::string, size_t> pat_map;
+                pat_map.reserve(C);
+                std::string key(N, '\0');
+                for (size_t c = 0; c < C; ++c) {
+                    for (size_t t = 0; t < N; ++t) {
+                        key[t] = static_cast<char>(aln.sequences[t].codons[c] + 2);
+                    }
+                    auto [it, inserted] = pat_map.emplace(key, uniq_aln.patterns.size());
+                    if (inserted) {
+                        SitePattern pat;
+                        pat.states.resize(N);
+                        for (size_t t = 0; t < N; ++t) pat.states[t] = aln.sequences[t].codons[c];
+                        pat.weight = 1;
+                        uniq_aln.patterns.push_back(std::move(pat));
+                    }
+                    col_to_pat[c] = it->second;
+                }
             }
-            std::vector<Scalar> base_site_ll(C, 0.0);
-            std::vector<Vector> node_L(work_tree.num_nodes(), Vector::Zero(S));
-            std::vector<double> node_sc(work_tree.num_nodes(), 0.0);
-            for (size_t c = 0; c < C; ++c) {
-                base_site_ll[c] = FELAnalyzer::compute_pattern_log_likelihood(
-                    work_tree, site_pats[c], leaf_to_taxon, mg94_base, P_base, node_L, node_sc
-                );
-            }
+            const size_t U_pats = uniq_aln.patterns.size();
+            LikelihoodEngine::BatchedInsideWorkspace loc_ws;
+            std::vector<Scalar> loc_pat_ll(U_pats, 0.0);
+            std::vector<Vector> loc_tmp_L;
+            std::vector<double> loc_tmp_sc;
+
+            auto eval_cols_batched = [&](const Tree& tr,
+                                         const std::vector<size_t>& l2t_tr,
+                                         const std::vector<Matrix>& P_tr,
+                                         std::vector<Scalar>& out_ll) {
+                out_ll.resize(C);
+                if (U_pats == 0) {
+                    std::fill(out_ll.begin(), out_ll.end(), 0.0);
+                    return;
+                }
+                if (tr.bridges.empty()) {
+                    const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, U_pats));
+                    loc_ws.init(tr.num_nodes(), S, tile_size);
+                    for (size_t p_start = 0; p_start < U_pats; p_start += tile_size) {
+                        size_t p_end = std::min(U_pats, p_start + tile_size);
+                        LikelihoodEngine::compute_inside_batch_in_place(
+                            tr, uniq_aln, p_start, p_end, l2t_tr, P_tr, mg94_base.pi, S, loc_ws, nullptr
+                        );
+                        for (size_t p = p_start; p < p_end; ++p) {
+                            loc_pat_ll[p] = loc_ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                        }
+                    }
+                } else {
+                    loc_tmp_L.assign(tr.num_nodes(), Vector::Zero(S));
+                    loc_tmp_sc.assign(tr.num_nodes(), 0.0);
+                    for (size_t p = 0; p < U_pats; ++p) {
+                        loc_pat_ll[p] = FELAnalyzer::compute_pattern_log_likelihood(
+                            tr, uniq_aln.patterns[p], l2t_tr, mg94_base, P_tr, loc_tmp_L, loc_tmp_sc
+                        );
+                    }
+                }
+                for (size_t c = 0; c < C; ++c) {
+                    out_ll[c] = loc_pat_ll[col_to_pat[c]];
+                }
+            };
+
+            std::vector<Scalar> base_site_ll;
+            eval_cols_batched(work_tree, leaf_to_taxon, P_base, base_site_ll);
+            std::vector<Scalar> ll_b2_vec(C, 0.0), ll_r1_vec(C, 0.0), ll_r2_vec(C, 0.0);
 
             // Build work_tree-native candidate SPR moves (u -> v):
             // Map each node on work_tree to its representative leaf taxon index and subtree leaf set.
@@ -3397,26 +3452,16 @@ private:
                 }
 
                 auto l2t_br = LikelihoodEngine::build_leaf_to_taxon_map(br_tree, aln);
-                std::vector<Vector> nL_br(br_tree.num_nodes(), Vector::Zero(S));
-                std::vector<double> nS_br(br_tree.num_nodes(), 0.0);
+                eval_cols_batched(work_tree, leaf_to_taxon, P_base_short, ll_b2_vec);
+                eval_cols_batched(br_tree, l2t_br, P_br, ll_r1_vec);
+                eval_cols_batched(br_tree, l2t_br, P_br_short, ll_r2_vec);
 
                 std::vector<Scalar> site_diffs(C, 0.0);
                 Scalar best_sum = 0.0, cur_sum = 0.0;
                 size_t best_s = 0, best_e = 0, cur_s = 0;
                 for (size_t c = 0; c < C; ++c) {
-                    Scalar ll_b1 = base_site_ll[c];
-                    Scalar ll_b2 = FELAnalyzer::compute_pattern_log_likelihood(
-                        work_tree, site_pats[c], leaf_to_taxon, mg94_base, P_base_short, node_L, node_sc
-                    );
-                    Scalar ll_base_sym = std::max(ll_b1, ll_b2);
-
-                    Scalar ll_r1 = FELAnalyzer::compute_pattern_log_likelihood(
-                        br_tree, site_pats[c], l2t_br, mg94_base, P_br, nL_br, nS_br
-                    );
-                    Scalar ll_r2 = FELAnalyzer::compute_pattern_log_likelihood(
-                        br_tree, site_pats[c], l2t_br, mg94_base, P_br_short, nL_br, nS_br
-                    );
-                    Scalar ll_br_sym = std::max(ll_r1, ll_r2);
+                    Scalar ll_base_sym = std::max(base_site_ll[c], ll_b2_vec[c]);
+                    Scalar ll_br_sym = std::max(ll_r1_vec[c], ll_r2_vec[c]);
 
                     Scalar diff = ll_br_sym - ll_base_sym;
                     site_diffs[c] = diff;
@@ -3480,6 +3525,8 @@ private:
                         Scalar orig_tv = std::max<Scalar>(1e-4, work_tree.nodes[v_id].branch_length);
                         Scalar best_seg_ll = -1e30;
                         Scalar best_tu = orig_tu, best_tv = 0.5 * orig_tv, best_tw = 0.5 * orig_tv;
+                        std::vector<Vector> nL_br(br_tree.num_nodes(), Vector::Zero(S));
+                        std::vector<double> nS_br(br_tree.num_nodes(), 0.0);
                         for (Scalar v_split : {Scalar(0.15), Scalar(0.50)}) {
                             P_br[v_id] = mg94_base.transition_matrix(v_split * orig_tv * conv);
                             P_br[w_id] = mg94_base.transition_matrix((1.0 - v_split) * orig_tv * conv);
@@ -3489,7 +3536,7 @@ private:
                                 Scalar seg_ll = 0.0;
                                 for (size_t c = best_s; c <= best_e && c < C; ++c) {
                                     seg_ll += FELAnalyzer::compute_pattern_log_likelihood(
-                                        br_tree, site_pats[c], l2t_br, mg94_base, P_br, nL_br, nS_br
+                                        br_tree, uniq_aln.patterns[col_to_pat[c]], l2t_br, mg94_base, P_br, nL_br, nS_br
                                     );
                                 }
                                 if (seg_ll > best_seg_ll) {
@@ -3799,43 +3846,53 @@ private:
             }
             return P_mix.cwiseMax(1e-15);
         };
-        auto branch_grid_apply_P = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec) -> Vector {
+        auto branch_grid_apply_P_into = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec, Vector& out, Vector& exp_d, Vector& tmp_s) {
             Scalar t_pos = std::max<Scalar>(0.0, eff_t);
             if (num_k_regimes == 1 || !dfel_analyzer || bid < 0 || bid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
                 const auto& sd = regime_spectral_grids[0][g_idx];
-                Vector exp_d = (sd.evals.array() * t_pos).exp();
-                Vector out = sd.R * (exp_d.cwiseProduct(sd.L * vec));
-                return out.cwiseMax(1e-15);
+                exp_d.array() = (sd.evals.array() * t_pos).exp();
+                tmp_s.noalias() = sd.L * vec;
+                tmp_s.array() *= exp_d.array();
+                out.noalias() = sd.R * tmp_s;
+                out = out.cwiseMax(1e-15);
+                return;
             }
             const auto& w_vec = dfel_analyzer->branch_regime_weights[bid];
-            Vector out = Vector::Zero(S);
+            out.setZero(S);
             for (size_t k_reg = 0; k_reg < 3; ++k_reg) {
                 Scalar wk = (k_reg < w_vec.size()) ? w_vec[k_reg] : (k_reg == 1 ? 1.0 : 0.0);
                 if (wk <= 1e-6) continue;
                 const auto& sd = regime_spectral_grids[k_reg][g_idx];
-                Vector exp_d = (sd.evals.array() * t_pos).exp();
-                out.noalias() += wk * (sd.R * (exp_d.cwiseProduct(sd.L * vec)));
+                exp_d.array() = (sd.evals.array() * t_pos).exp();
+                tmp_s.noalias() = sd.L * vec;
+                tmp_s.array() *= exp_d.array();
+                out.noalias() += wk * (sd.R * tmp_s);
             }
-            return out.cwiseMax(1e-15);
+            out = out.cwiseMax(1e-15);
         };
-        auto branch_grid_apply_PT = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec) -> Vector {
+        auto branch_grid_apply_PT_into = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec, Vector& out, Vector& exp_d, Vector& tmp_s) {
             Scalar t_pos = std::max<Scalar>(0.0, eff_t);
             if (num_k_regimes == 1 || !dfel_analyzer || bid < 0 || bid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
                 const auto& sd = regime_spectral_grids[0][g_idx];
-                Vector exp_d = (sd.evals.array() * t_pos).exp();
-                Vector out = sd.L.transpose() * (exp_d.cwiseProduct(sd.R.transpose() * vec));
-                return out.cwiseMax(1e-15);
+                exp_d.array() = (sd.evals.array() * t_pos).exp();
+                tmp_s.noalias() = sd.R.transpose() * vec;
+                tmp_s.array() *= exp_d.array();
+                out.noalias() = sd.L.transpose() * tmp_s;
+                out = out.cwiseMax(1e-15);
+                return;
             }
             const auto& w_vec = dfel_analyzer->branch_regime_weights[bid];
-            Vector out = Vector::Zero(S);
+            out.setZero(S);
             for (size_t k_reg = 0; k_reg < 3; ++k_reg) {
                 Scalar wk = (k_reg < w_vec.size()) ? w_vec[k_reg] : (k_reg == 1 ? 1.0 : 0.0);
                 if (wk <= 1e-6) continue;
                 const auto& sd = regime_spectral_grids[k_reg][g_idx];
-                Vector exp_d = (sd.evals.array() * t_pos).exp();
-                out.noalias() += wk * (sd.L.transpose() * (exp_d.cwiseProduct(sd.R.transpose() * vec)));
+                exp_d.array() = (sd.evals.array() * t_pos).exp();
+                tmp_s.noalias() = sd.R.transpose() * vec;
+                tmp_s.array() *= exp_d.array();
+                out.noalias() += wk * (sd.L.transpose() * tmp_s);
             }
-            return out.cwiseMax(1e-15);
+            out = out.cwiseMax(1e-15);
         };
 
         // Compute Inside L_{v, c} and Outside U_{u, c} for every site c in contiguous branch-major S x C matrices,
@@ -3965,11 +4022,98 @@ private:
             emp_grid_prior[g] = (g <= 8) ? 1.0 : (emp_grid_prior[g] / std::max<Scalar>(1.0, max_emp_grid_count));
         }
 
+        struct ColumnRealization {
+            std::vector<int> codons;
+            Scalar prior_weight = 1.0;
+            Scalar log_l = -1e30;
+            Scalar post_weight = 0.0;
+            std::vector<Vector> loc_in;
+            std::vector<Vector> loc_out;
+        };
+
+        struct SiteCavityScratch {
+            std::vector<ColumnRealization> realizations;
+            std::vector<int> map_col;
+            std::vector<int> alt1_col;
+            std::vector<int> alt2_col;
+            std::vector<Scalar> cand_log_priors;
+            std::vector<Scalar> log_sc;
+            std::vector<Vector> node_post;
+            std::vector<uint8_t> outside_done;
+            std::vector<Vector> child_msgs;
+            std::vector<Vector> pref_prod;
+            std::vector<Vector> suff_prod;
+            std::vector<int32_t> extra_ch;
+            Vector exp_d;
+            Vector tmp_s;
+            Vector msg_buf;
+            Vector prod_buf;
+            Vector cav_buf;
+            Vector post_buf;
+            Vector w_abc;
+            Vector m_a;
+            Vector m_b;
+            Vector m_c;
+            Vector m_rest;
+            Vector u_hub;
+            Vector pb0;
+            Vector pb1;
+            Vector pb2;
+            Vector qt0;
+            Vector qt1;
+            Vector qt2;
+            Vector va;
+            Vector vb;
+            Vector vc;
+
+            void init(size_t n_taxa, size_t max_nodes, int S_dim) {
+                if (realizations.size() < 3) realizations.resize(3);
+                for (auto& r : realizations) {
+                    if (r.codons.size() < n_taxa) r.codons.resize(n_taxa, -1);
+                    if (r.loc_in.size() < max_nodes) r.loc_in.resize(max_nodes, Vector::Ones(S_dim));
+                    if (r.loc_out.size() < max_nodes) r.loc_out.resize(max_nodes, Vector::Zero(S_dim));
+                }
+                if (map_col.size() < n_taxa) map_col.resize(n_taxa, -1);
+                if (alt1_col.size() < n_taxa) alt1_col.resize(n_taxa, -1);
+                if (alt2_col.size() < n_taxa) alt2_col.resize(n_taxa, -1);
+                cand_log_priors.reserve(3);
+                if (log_sc.size() < max_nodes) log_sc.resize(max_nodes, 0.0);
+                if (node_post.size() < max_nodes) node_post.resize(max_nodes, Vector::Zero(S_dim));
+                if (outside_done.size() < max_nodes) outside_done.resize(max_nodes, 0);
+                extra_ch.reserve(16);
+                if (exp_d.size() != S_dim) {
+                    exp_d.resize(S_dim);
+                    tmp_s.resize(S_dim);
+                    msg_buf.resize(S_dim);
+                    prod_buf.resize(S_dim);
+                    cav_buf.resize(S_dim);
+                    post_buf.resize(S_dim);
+                    w_abc.resize(S_dim);
+                    m_a.resize(S_dim);
+                    m_b.resize(S_dim);
+                    m_c.resize(S_dim);
+                    m_rest.resize(S_dim);
+                    u_hub.resize(S_dim);
+                    pb0.resize(S_dim);
+                    pb1.resize(S_dim);
+                    pb2.resize(S_dim);
+                    qt0.resize(S_dim);
+                    qt1.resize(S_dim);
+                    qt2.resize(S_dim);
+                    va.resize(S_dim);
+                    vb.resize(S_dim);
+                    vc.resize(S_dim);
+                }
+            }
+        };
+
+        const Vector flat_uniform = Vector::Ones(S) / static_cast<Scalar>(S);
+
         // Per-site Inside-Outside cavity builder. When node_mask_gamma != nullptr (Pass 1 recalculation on sites
         // where a branch error-sink tract was detected), any edge `ch` with mask gamma_ch > 0 has its upward
         // message blended toward the flat missing-data vector 1: (1 - gamma_ch)*(P_ch * L_ch) + gamma_ch * 1,
         // severing corrupted subtrees so sibling and ancestor Outside vectors are recomputed cleanly.
-        auto compute_site_cavity = [&](size_t c, const std::vector<Scalar>* node_mask_gamma) {
+        auto compute_site_cavity = [&](size_t c, const std::vector<Scalar>* node_mask_gamma, SiteCavityScratch& sc_ws) {
             Scalar alpha_c = site_alpha[c];
             size_t g_near = site_g_near[c];
 
@@ -3979,22 +4123,25 @@ private:
             const auto& active_l2t = (r_idx >= 0) ? routed_spr_trees[r_idx].leaf_to_taxon : leaf_to_taxon;
 
             size_t act_nodes = std::max(max_tree_nodes, active_tree.num_nodes());
-            auto apply_site_P = [&](int32_t nid, const Vector& v) -> Vector {
-                return branch_grid_apply_P(nid, g_near, alpha_c * active_tree.nodes[nid].branch_length * conv, v);
+            sc_ws.init(N, act_nodes, S);
+
+            auto apply_site_P_into = [&](int32_t nid, const Vector& v, Vector& out) {
+                branch_grid_apply_P_into(nid, g_near, alpha_c * active_tree.nodes[nid].branch_length * conv, v, out, sc_ws.exp_d, sc_ws.tmp_s);
             };
-            auto apply_site_PT = [&](int32_t nid, const Vector& u) -> Vector {
-                return branch_grid_apply_PT(nid, g_near, alpha_c * active_tree.nodes[nid].branch_length * conv, u);
+            auto apply_site_PT_into = [&](int32_t nid, const Vector& u, Vector& out) {
+                branch_grid_apply_PT_into(nid, g_near, alpha_c * active_tree.nodes[nid].branch_length * conv, u, out, sc_ws.exp_d, sc_ws.tmp_s);
             };
 
             auto edge_mask_gamma = [&](int32_t nid) -> Scalar {
                 if (!node_mask_gamma || nid < 0 || static_cast<size_t>(nid) >= node_mask_gamma->size()) return 0.0;
                 return (*node_mask_gamma)[nid];
             };
-            auto masked_upward_msg = [&](int32_t nid, const Vector& loc_in_nid) -> Vector {
-                Vector raw_m = apply_site_P(nid, loc_in_nid);
+            auto masked_upward_msg_into = [&](int32_t nid, const Vector& loc_in_nid, Vector& out) {
+                apply_site_P_into(nid, loc_in_nid, out);
                 Scalar gm = edge_mask_gamma(nid);
-                if (gm <= 1e-6) return raw_m;
-                return (1.0 - gm) * raw_m + gm * Vector::Ones(S);
+                if (gm > 1e-6) {
+                    out = ((Scalar(1.0) - gm) * out.array() + gm).matrix();
+                }
             };
             auto masked_upward_sc = [&](int32_t nid, Scalar raw_sc) -> Scalar {
                 Scalar gm = edge_mask_gamma(nid);
@@ -4005,16 +4152,8 @@ private:
             // candidate placements (`window_taxon_results`) with exact transducer log-posteriors (zero hardcoded weights)
             Scalar pp_c = (c < res.joint_align.site_homology_posteriors.size())
                         ? res.joint_align.site_homology_posteriors[c] : 1.0;
-            struct ColumnRealization {
-                std::vector<int> codons;
-                Scalar prior_weight;
-                Scalar log_l = -1e30;
-                Scalar post_weight = 0.0;
-                std::vector<Vector> loc_in;
-                std::vector<Vector> loc_out;
-            };
-            std::vector<ColumnRealization> realizations;
-            std::vector<int> map_col(N, -1);
+            size_t num_real = 0;
+            auto& map_col = sc_ws.map_col;
             for (size_t t = 0; t < N; ++t) map_col[t] = aln.sequences[t].codons[c];
 
             int wi = site_to_win[c];
@@ -4026,13 +4165,18 @@ private:
             );
 
             if (pp_c >= 0.99) {
-                realizations.push_back({map_col, 1.0, -1e30, 1.0, {}, {}});
+                auto& r0 = sc_ws.realizations[0];
+                std::copy_n(map_col.data(), N, r0.codons.data());
+                r0.prior_weight = 1.0;
+                r0.log_l = -1e30;
+                r0.post_weight = 1.0;
+                num_real = 1;
             } else if (has_transducer_cands) {
                 size_t w_off = site_to_win_offset[c];
                 const auto& win_tr = res.joint_align.window_taxon_results[wi];
-                std::vector<Scalar> cand_log_priors;
+                sc_ws.cand_log_priors.clear();
                 for (size_t rank = 0; rank < 3; ++rank) {
-                    std::vector<int> col_r(N, -1);
+                    auto& col_r = sc_ws.alt1_col;
                     Scalar log_prior_r = 0.0;
                     for (size_t t = 0; t < N; ++t) {
                         const auto& cands = win_tr[t].top_candidates;
@@ -4049,30 +4193,40 @@ private:
                         }
                     }
                     bool duplicate = false;
-                    for (const auto& ex : realizations) {
-                        if (ex.codons == col_r) { duplicate = true; break; }
+                    for (size_t ex_i = 0; ex_i < num_real; ++ex_i) {
+                        if (std::equal(col_r.begin(), col_r.begin() + static_cast<ptrdiff_t>(N), sc_ws.realizations[ex_i].codons.begin())) {
+                            duplicate = true;
+                            break;
+                        }
                     }
                     if (!duplicate) {
-                        realizations.push_back({std::move(col_r), 1.0, -1e30, 0.0, {}, {}});
-                        cand_log_priors.push_back(log_prior_r);
+                        auto& rm = sc_ws.realizations[num_real];
+                        std::copy_n(col_r.data(), N, rm.codons.data());
+                        rm.prior_weight = 1.0;
+                        rm.log_l = -1e30;
+                        rm.post_weight = 0.0;
+                        sc_ws.cand_log_priors.push_back(log_prior_r);
+                        num_real++;
                     }
                 }
-                if (!cand_log_priors.empty()) {
-                    Scalar max_lp = *std::max_element(cand_log_priors.begin(), cand_log_priors.end());
+                if (!sc_ws.cand_log_priors.empty()) {
+                    Scalar max_lp = *std::max_element(sc_ws.cand_log_priors.begin(), sc_ws.cand_log_priors.end());
                     Scalar sum_pw = 0.0;
-                    for (size_t m = 0; m < realizations.size(); ++m) {
-                        realizations[m].prior_weight = std::exp(std::clamp<Scalar>(cand_log_priors[m] - max_lp, -50.0, 0.0));
-                        sum_pw += realizations[m].prior_weight;
+                    for (size_t m = 0; m < num_real; ++m) {
+                        sc_ws.realizations[m].prior_weight = std::exp(std::clamp<Scalar>(sc_ws.cand_log_priors[m] - max_lp, -50.0, 0.0));
+                        sum_pw += sc_ws.realizations[m].prior_weight;
                     }
                     if (sum_pw > 0.0) {
-                        for (auto& r : realizations) r.prior_weight /= sum_pw;
+                        for (size_t m = 0; m < num_real; ++m) sc_ws.realizations[m].prior_weight /= sum_pw;
                     }
                 }
             } else {
                 // Fallback when window_taxon_results was compacted: uniform prior (1.0) so posterior weights
                 // are governed strictly by the exact phylogenetic column likelihood exp(ell_c^{(m)})
-                std::vector<int> alt1_col = map_col;
-                std::vector<int> alt2_col = map_col;
+                auto& alt1_col = sc_ws.alt1_col;
+                auto& alt2_col = sc_ws.alt2_col;
+                std::copy_n(map_col.data(), N, alt1_col.data());
+                std::copy_n(map_col.data(), N, alt2_col.data());
                 for (size_t t = 0; t < N; ++t) {
                     if (has_init_aln && init_aln.sequences[t].codons[c] != map_col[t]) {
                         alt1_col[t] = init_aln.sequences[t].codons[c];
@@ -4085,21 +4239,32 @@ private:
                         alt2_col[t] = -1;
                     }
                 }
-                realizations.push_back({map_col, 1.0, -1e30, 0.0, {}, {}});
-                if (alt1_col != map_col) {
-                    realizations.push_back({alt1_col, 1.0, -1e30, 0.0, {}, {}});
+                auto add_real = [&](const std::vector<int>& vec) {
+                    auto& rm = sc_ws.realizations[num_real++];
+                    std::copy_n(vec.data(), N, rm.codons.data());
+                    rm.prior_weight = 1.0;
+                    rm.log_l = -1e30;
+                    rm.post_weight = 0.0;
+                };
+                add_real(map_col);
+                if (!std::equal(alt1_col.begin(), alt1_col.begin() + static_cast<ptrdiff_t>(N), map_col.begin())) {
+                    add_real(alt1_col);
                 }
-                if (alt2_col != map_col && alt2_col != alt1_col) {
-                    realizations.push_back({alt2_col, 1.0, -1e30, 0.0, {}, {}});
+                if (!std::equal(alt2_col.begin(), alt2_col.begin() + static_cast<ptrdiff_t>(N), map_col.begin()) &&
+                    !std::equal(alt2_col.begin(), alt2_col.begin() + static_cast<ptrdiff_t>(N), alt1_col.begin())) {
+                    add_real(alt2_col);
                 }
             }
-            site_ensemble_k[c] = realizations.size();
+            site_ensemble_k[c] = num_real;
 
             Scalar max_realiz_ll = -1e30;
-            for (auto& realiz : realizations) {
-                realiz.loc_in.assign(act_nodes, Vector::Ones(S));
-                realiz.loc_out.assign(act_nodes, Vector::Zero(S));
-                std::vector<Scalar> log_sc(act_nodes, 0.0);
+            for (size_t m = 0; m < num_real; ++m) {
+                auto& realiz = sc_ws.realizations[m];
+                for (size_t nid = 0; nid < act_nodes; ++nid) {
+                    realiz.loc_in[nid].setOnes();
+                    realiz.loc_out[nid].setZero();
+                }
+                std::fill_n(sc_ws.log_sc.data(), act_nodes, 0.0);
 
                 for (int32_t nid : active_tree.post_order) {
                     const auto& nd = active_tree.nodes[nid];
@@ -4120,68 +4285,72 @@ private:
                         int32_t id_C = wh.children[2];
                         int32_t v_id = wh.bridge_v;
 
-                        Vector M_A = masked_upward_msg(id_A, realiz.loc_in[id_A]);
-                        Vector M_B = masked_upward_msg(id_B, realiz.loc_in[id_B]);
-                        Vector M_C = masked_upward_msg(id_C, realiz.loc_in[id_C]);
-                        Scalar sc = masked_upward_sc(id_A, log_sc[id_A])
-                                  + masked_upward_sc(id_B, log_sc[id_B])
-                                  + masked_upward_sc(id_C, log_sc[id_C]);
+                        masked_upward_msg_into(id_A, realiz.loc_in[id_A], sc_ws.m_a);
+                        masked_upward_msg_into(id_B, realiz.loc_in[id_B], sc_ws.m_b);
+                        masked_upward_msg_into(id_C, realiz.loc_in[id_C], sc_ws.m_c);
+                        Scalar sc = masked_upward_sc(id_A, sc_ws.log_sc[id_A])
+                                  + masked_upward_sc(id_B, sc_ws.log_sc[id_B])
+                                  + masked_upward_sc(id_C, sc_ws.log_sc[id_C]);
 
-                        Vector W_abc = Vector::Zero(S);
+                        sc_ws.w_abc.setZero();
                         if (wh.weights[0] > 0.0) {
                             Matrix P0 = branch_grid_transition_matrix(v_id, g_near, alpha_c * wh.branch_lengths[0] * conv);
-                            W_abc.noalias() += wh.weights[0] * (P0 * M_A.cwiseProduct(M_B)).cwiseProduct(M_C);
+                            sc_ws.w_abc.noalias() += wh.weights[0] * (P0 * sc_ws.m_a.cwiseProduct(sc_ws.m_b)).cwiseProduct(sc_ws.m_c);
                         }
                         if (wh.weights[1] > 0.0) {
                             Matrix P1 = branch_grid_transition_matrix(v_id, g_near, alpha_c * wh.branch_lengths[1] * conv);
-                            W_abc.noalias() += wh.weights[1] * (P1 * M_A.cwiseProduct(M_C)).cwiseProduct(M_B);
+                            sc_ws.w_abc.noalias() += wh.weights[1] * (P1 * sc_ws.m_a.cwiseProduct(sc_ws.m_c)).cwiseProduct(sc_ws.m_b);
                         }
                         if (wh.weights[2] > 0.0) {
                             Matrix P2 = branch_grid_transition_matrix(v_id, g_near, alpha_c * wh.branch_lengths[2] * conv);
-                            W_abc.noalias() += wh.weights[2] * (P2 * M_B.cwiseProduct(M_C)).cwiseProduct(M_A);
+                            sc_ws.w_abc.noalias() += wh.weights[2] * (P2 * sc_ws.m_b.cwiseProduct(sc_ws.m_c)).cwiseProduct(sc_ws.m_a);
                         }
 
-                        Vector prod = W_abc;
+                        sc_ws.prod_buf = sc_ws.w_abc;
                         for (int32_t ch : nd.children) {
                             if (ch != v_id && ch != id_A && ch != id_B && ch != id_C) {
-                                prod.array() *= masked_upward_msg(ch, realiz.loc_in[ch]).array();
-                                sc += masked_upward_sc(ch, log_sc[ch]);
+                                masked_upward_msg_into(ch, realiz.loc_in[ch], sc_ws.msg_buf);
+                                sc_ws.prod_buf.array() *= sc_ws.msg_buf.array();
+                                sc += masked_upward_sc(ch, sc_ws.log_sc[ch]);
                             }
                         }
-                        Scalar mx = prod.maxCoeff();
+                        Scalar mx = sc_ws.prod_buf.maxCoeff();
                         if (mx > 0.0) {
-                            prod /= mx;
+                            sc_ws.prod_buf /= mx;
                             sc += std::log(mx);
                         }
-                        realiz.loc_in[nid] = prod;
-                        log_sc[nid] = sc;
+                        realiz.loc_in[nid] = sc_ws.prod_buf;
+                        sc_ws.log_sc[nid] = sc;
                     } else {
-                        Vector prod = Vector::Ones(S);
+                        sc_ws.prod_buf.setOnes();
                         Scalar sc = 0.0;
                         for (int32_t ch : nd.children) {
-                            prod.array() *= masked_upward_msg(ch, realiz.loc_in[ch]).array();
-                            sc += masked_upward_sc(ch, log_sc[ch]);
+                            masked_upward_msg_into(ch, realiz.loc_in[ch], sc_ws.msg_buf);
+                            sc_ws.prod_buf.array() *= sc_ws.msg_buf.array();
+                            sc += masked_upward_sc(ch, sc_ws.log_sc[ch]);
                         }
-                        Scalar mx = prod.maxCoeff();
+                        Scalar mx = sc_ws.prod_buf.maxCoeff();
                         if (mx > 0.0) {
-                            prod /= mx;
+                            sc_ws.prod_buf /= mx;
                             sc += std::log(mx);
                         }
-                        realiz.loc_in[nid] = prod;
-                        log_sc[nid] = sc;
+                        realiz.loc_in[nid] = sc_ws.prod_buf;
+                        sc_ws.log_sc[nid] = sc;
                     }
                 }
                 Scalar root_dot = std::max<Scalar>(1e-300, root_pi.dot(realiz.loc_in[active_tree.root_id]));
-                realiz.log_l = log_sc[active_tree.root_id] + std::log(root_dot);
+                realiz.log_l = sc_ws.log_sc[active_tree.root_id] + std::log(root_dot);
                 if (realiz.log_l > max_realiz_ll) max_realiz_ll = realiz.log_l;
 
-                std::vector<Vector> node_post(act_nodes, Vector::Zero(S));
-                std::vector<bool> outside_done(act_nodes, false);
-                node_post[active_tree.root_id] = root_pi;
+                for (size_t nid = 0; nid < act_nodes; ++nid) {
+                    sc_ws.node_post[nid].setZero();
+                }
+                std::fill_n(sc_ws.outside_done.data(), act_nodes, 0);
+                sc_ws.node_post[active_tree.root_id] = root_pi;
                 for (auto it = active_tree.post_order.rbegin(); it != active_tree.post_order.rend(); ++it) {
                     int32_t uid = *it;
                     const auto& u_nd = active_tree.nodes[uid];
-                    if (u_nd.children.empty() || outside_done[uid]) continue;
+                    if (u_nd.children.empty() || sc_ws.outside_done[uid]) continue;
 
                     if (r_idx < 0 && uid >= 0 && static_cast<size_t>(uid) < wt_wheatstone_hubs.size() &&
                         wt_wheatstone_hubs[uid].hub_u == uid) {
@@ -4191,9 +4360,9 @@ private:
                         int32_t id_C = wh.children[2];
                         int32_t v_id = wh.bridge_v;
 
-                        Vector M_A = masked_upward_msg(id_A, realiz.loc_in[id_A]);
-                        Vector M_B = masked_upward_msg(id_B, realiz.loc_in[id_B]);
-                        Vector M_C = masked_upward_msg(id_C, realiz.loc_in[id_C]);
+                        masked_upward_msg_into(id_A, realiz.loc_in[id_A], sc_ws.m_a);
+                        masked_upward_msg_into(id_B, realiz.loc_in[id_B], sc_ws.m_b);
+                        masked_upward_msg_into(id_C, realiz.loc_in[id_C], sc_ws.m_c);
 
                         Matrix P0 = branch_grid_transition_matrix(v_id, g_near, alpha_c * wh.branch_lengths[0] * conv);
                         Matrix P1 = (wh.weights[1] > 0.0)
@@ -4203,146 +4372,154 @@ private:
                                   ? branch_grid_transition_matrix(v_id, g_near, alpha_c * wh.branch_lengths[2] * conv)
                                   : Matrix::Identity(S, S);
 
-                        Vector PB0 = P0 * M_A.cwiseProduct(M_B);
-                        Vector PB1 = (wh.weights[1] > 0.0) ? Vector(P1 * M_A.cwiseProduct(M_C)) : Vector(Vector::Zero(S));
-                        Vector PB2 = (wh.weights[2] > 0.0) ? Vector(P2 * M_B.cwiseProduct(M_C)) : Vector(Vector::Zero(S));
-                        Vector W_abc = wh.weights[0] * PB0.cwiseProduct(M_C)
-                                     + wh.weights[1] * PB1.cwiseProduct(M_B)
-                                     + wh.weights[2] * PB2.cwiseProduct(M_A);
+                        sc_ws.pb0.noalias() = P0 * sc_ws.m_a.cwiseProduct(sc_ws.m_b);
+                        if (wh.weights[1] > 0.0) sc_ws.pb1.noalias() = P1 * sc_ws.m_a.cwiseProduct(sc_ws.m_c);
+                        else sc_ws.pb1.setZero();
+                        if (wh.weights[2] > 0.0) sc_ws.pb2.noalias() = P2 * sc_ws.m_b.cwiseProduct(sc_ws.m_c);
+                        else sc_ws.pb2.setZero();
+                        sc_ws.w_abc = wh.weights[0] * sc_ws.pb0.cwiseProduct(sc_ws.m_c)
+                                    + wh.weights[1] * sc_ws.pb1.cwiseProduct(sc_ws.m_b)
+                                    + wh.weights[2] * sc_ws.pb2.cwiseProduct(sc_ws.m_a);
 
-                        std::vector<int32_t> extra_ch;
+                        sc_ws.extra_ch.clear();
                         for (int32_t ch : u_nd.children) {
                             if (ch != v_id && ch != id_A && ch != id_B && ch != id_C) {
-                                extra_ch.push_back(ch);
+                                sc_ws.extra_ch.push_back(ch);
                             }
                         }
-                        Vector M_rest = Vector::Ones(S);
-                        for (int32_t d : extra_ch) {
-                            M_rest.array() *= masked_upward_msg(d, realiz.loc_in[d]).array();
+                        sc_ws.m_rest.setOnes();
+                        for (int32_t d : sc_ws.extra_ch) {
+                            masked_upward_msg_into(d, realiz.loc_in[d], sc_ws.msg_buf);
+                            sc_ws.m_rest.array() *= sc_ws.msg_buf.array();
                         }
-                        for (size_t idx = 0; idx < extra_ch.size(); ++idx) {
-                            int32_t d = extra_ch[idx];
-                            Vector cav_d = node_post[uid].cwiseProduct(W_abc);
-                            for (size_t j = 0; j < extra_ch.size(); ++j) {
+                        for (size_t idx = 0; idx < sc_ws.extra_ch.size(); ++idx) {
+                            int32_t d = sc_ws.extra_ch[idx];
+                            sc_ws.cav_buf = sc_ws.node_post[uid].cwiseProduct(sc_ws.w_abc);
+                            for (size_t j = 0; j < sc_ws.extra_ch.size(); ++j) {
                                 if (j != idx) {
-                                    int32_t dj = extra_ch[j];
-                                    cav_d.array() *= masked_upward_msg(dj, realiz.loc_in[dj]).array();
+                                    int32_t dj = sc_ws.extra_ch[j];
+                                    masked_upward_msg_into(dj, realiz.loc_in[dj], sc_ws.msg_buf);
+                                    sc_ws.cav_buf.array() *= sc_ws.msg_buf.array();
                                 }
                             }
-                            Scalar s_sum = cav_d.sum();
-                            if (s_sum > 0.0) cav_d /= s_sum;
-                            else cav_d = root_pi;
-                            realiz.loc_out[d] = cav_d;
+                            Scalar s_sum = sc_ws.cav_buf.sum();
+                            if (s_sum > 0.0) sc_ws.cav_buf /= s_sum;
+                            else sc_ws.cav_buf = root_pi;
+                            realiz.loc_out[d] = sc_ws.cav_buf;
 
-                            Vector post_d = apply_site_PT(d, cav_d);
-                            Scalar pd_sum = post_d.sum();
-                            if (pd_sum > 0.0) post_d /= pd_sum;
-                            else post_d = root_pi;
-                            node_post[d] = post_d;
+                            apply_site_PT_into(d, sc_ws.cav_buf, sc_ws.post_buf);
+                            Scalar pd_sum = sc_ws.post_buf.sum();
+                            if (pd_sum > 0.0) sc_ws.post_buf /= pd_sum;
+                            else sc_ws.post_buf = root_pi;
+                            sc_ws.node_post[d] = sc_ws.post_buf;
                         }
 
-                        Vector U_hub = node_post[uid].cwiseProduct(M_rest);
+                        sc_ws.u_hub = sc_ws.node_post[uid].cwiseProduct(sc_ws.m_rest);
 
                         if (v_id != uid && v_id >= 0 && static_cast<size_t>(v_id) < act_nodes) {
-                            Vector cav_v = U_hub.cwiseProduct(M_C);
-                            Scalar sv = cav_v.sum();
-                            if (sv > 0.0) cav_v /= sv;
-                            else cav_v = root_pi;
-                            realiz.loc_out[v_id] = cav_v;
+                            sc_ws.cav_buf = sc_ws.u_hub.cwiseProduct(sc_ws.m_c);
+                            Scalar sv = sc_ws.cav_buf.sum();
+                            if (sv > 0.0) sc_ws.cav_buf /= sv;
+                            else sc_ws.cav_buf = root_pi;
+                            realiz.loc_out[v_id] = sc_ws.cav_buf;
 
-                            Vector post_v = P0.transpose() * cav_v;
-                            Scalar pv_s = post_v.sum();
-                            if (pv_s > 0.0) post_v /= pv_s;
-                            else post_v = root_pi;
-                            node_post[v_id] = post_v;
-                            outside_done[v_id] = true;
+                            sc_ws.post_buf.noalias() = P0.transpose() * sc_ws.cav_buf;
+                            Scalar pv_s = sc_ws.post_buf.sum();
+                            if (pv_s > 0.0) sc_ws.post_buf /= pv_s;
+                            else sc_ws.post_buf = root_pi;
+                            sc_ws.node_post[v_id] = sc_ws.post_buf;
+                            sc_ws.outside_done[v_id] = 1;
                         }
 
-                        Vector QT0 = P0.transpose() * U_hub.cwiseProduct(M_C);
-                        Vector QT1 = (wh.weights[1] > 0.0) ? Vector(P1.transpose() * U_hub.cwiseProduct(M_B)) : Vector(Vector::Zero(S));
-                        Vector QT2 = (wh.weights[2] > 0.0) ? Vector(P2.transpose() * U_hub.cwiseProduct(M_A)) : Vector(Vector::Zero(S));
+                        sc_ws.qt0.noalias() = P0.transpose() * sc_ws.u_hub.cwiseProduct(sc_ws.m_c);
+                        if (wh.weights[1] > 0.0) sc_ws.qt1.noalias() = P1.transpose() * sc_ws.u_hub.cwiseProduct(sc_ws.m_b);
+                        else sc_ws.qt1.setZero();
+                        if (wh.weights[2] > 0.0) sc_ws.qt2.noalias() = P2.transpose() * sc_ws.u_hub.cwiseProduct(sc_ws.m_a);
+                        else sc_ws.qt2.setZero();
 
-                        Vector V_A = wh.weights[0] * QT0.cwiseProduct(M_B)
-                                   + wh.weights[1] * QT1.cwiseProduct(M_C)
-                                   + wh.weights[2] * U_hub.cwiseProduct(PB2);
-                        Vector V_B = wh.weights[0] * QT0.cwiseProduct(M_A)
-                                   + wh.weights[1] * U_hub.cwiseProduct(PB1)
-                                   + wh.weights[2] * QT2.cwiseProduct(M_C);
-                        Vector V_C = wh.weights[0] * U_hub.cwiseProduct(PB0)
-                                   + wh.weights[1] * QT1.cwiseProduct(M_A)
-                                   + wh.weights[2] * QT2.cwiseProduct(M_B);
+                        sc_ws.va = wh.weights[0] * sc_ws.qt0.cwiseProduct(sc_ws.m_b)
+                                 + wh.weights[1] * sc_ws.qt1.cwiseProduct(sc_ws.m_c)
+                                 + wh.weights[2] * sc_ws.u_hub.cwiseProduct(sc_ws.pb2);
+                        sc_ws.vb = wh.weights[0] * sc_ws.qt0.cwiseProduct(sc_ws.m_a)
+                                 + wh.weights[1] * sc_ws.u_hub.cwiseProduct(sc_ws.pb1)
+                                 + wh.weights[2] * sc_ws.qt2.cwiseProduct(sc_ws.m_c);
+                        sc_ws.vc = wh.weights[0] * sc_ws.u_hub.cwiseProduct(sc_ws.pb0)
+                                 + wh.weights[1] * sc_ws.qt1.cwiseProduct(sc_ws.m_a)
+                                 + wh.weights[2] * sc_ws.qt2.cwiseProduct(sc_ws.m_b);
 
                         std::array<int32_t, 3> q_ids = {id_A, id_B, id_C};
-                        std::array<Vector, 3> q_Vs = {std::move(V_A), std::move(V_B), std::move(V_C)};
+                        std::array<const Vector*, 3> q_Vs = {&sc_ws.va, &sc_ws.vb, &sc_ws.vc};
                         for (int q = 0; q < 3; ++q) {
                             int32_t qid = q_ids[q];
-                            Vector cav_q = std::move(q_Vs[q]);
-                            Scalar sq = cav_q.sum();
-                            if (sq > 0.0) cav_q /= sq;
-                            else cav_q = root_pi;
-                            realiz.loc_out[qid] = cav_q;
+                            sc_ws.cav_buf = *q_Vs[q];
+                            Scalar sq = sc_ws.cav_buf.sum();
+                            if (sq > 0.0) sc_ws.cav_buf /= sq;
+                            else sc_ws.cav_buf = root_pi;
+                            realiz.loc_out[qid] = sc_ws.cav_buf;
 
-                            Vector post_q = apply_site_PT(qid, cav_q);
-                            Scalar pq_s = post_q.sum();
-                            if (pq_s > 0.0) post_q /= pq_s;
-                            else post_q = root_pi;
-                            node_post[qid] = post_q;
+                            apply_site_PT_into(qid, sc_ws.cav_buf, sc_ws.post_buf);
+                            Scalar pq_s = sc_ws.post_buf.sum();
+                            if (pq_s > 0.0) sc_ws.post_buf /= pq_s;
+                            else sc_ws.post_buf = root_pi;
+                            sc_ws.node_post[qid] = sc_ws.post_buf;
                         }
                         continue;
                     }
 
                     const size_t n_ch = u_nd.children.size();
-                    std::vector<Vector> child_msgs(n_ch);
+                    if (sc_ws.child_msgs.size() < n_ch) sc_ws.child_msgs.resize(n_ch, Vector::Zero(S));
                     for (size_t k = 0; k < n_ch; ++k) {
                         int32_t vid = u_nd.children[k];
-                        child_msgs[k] = masked_upward_msg(vid, realiz.loc_in[vid]);
+                        masked_upward_msg_into(vid, realiz.loc_in[vid], sc_ws.child_msgs[k]);
                     }
                     // Use O(n_ch * S) prefix/suffix products on polytomies to avoid O(n_ch^2 * S) loops
-                    std::vector<Vector> pref_prod, suff_prod;
                     if (n_ch > 4) {
-                        pref_prod.resize(n_ch + 1, Vector::Ones(S));
-                        suff_prod.resize(n_ch + 1, Vector::Ones(S));
+                        if (sc_ws.pref_prod.size() < n_ch + 1) sc_ws.pref_prod.resize(n_ch + 1, Vector::Ones(S));
+                        if (sc_ws.suff_prod.size() < n_ch + 1) sc_ws.suff_prod.resize(n_ch + 1, Vector::Ones(S));
+                        sc_ws.pref_prod[0].setOnes();
+                        sc_ws.suff_prod[n_ch].setOnes();
                         for (size_t k = 0; k < n_ch; ++k) {
-                            pref_prod[k + 1] = pref_prod[k].cwiseProduct(child_msgs[k]);
+                            sc_ws.pref_prod[k + 1] = sc_ws.pref_prod[k].cwiseProduct(sc_ws.child_msgs[k]);
                         }
                         for (size_t k = n_ch; k > 0; --k) {
-                            suff_prod[k - 1] = suff_prod[k].cwiseProduct(child_msgs[k - 1]);
+                            sc_ws.suff_prod[k - 1] = sc_ws.suff_prod[k].cwiseProduct(sc_ws.child_msgs[k - 1]);
                         }
                     }
                     for (size_t k = 0; k < n_ch; ++k) {
                         int32_t vid = u_nd.children[k];
-                        Vector cav_u = node_post[uid];
+                        sc_ws.cav_buf = sc_ws.node_post[uid];
                         if (n_ch > 4) {
-                            cav_u.array() *= pref_prod[k].array() * suff_prod[k + 1].array();
+                            sc_ws.cav_buf.array() *= sc_ws.pref_prod[k].array() * sc_ws.suff_prod[k + 1].array();
                         } else {
                             for (size_t j = 0; j < n_ch; ++j) {
-                                if (j != k) cav_u.array() *= child_msgs[j].array();
+                                if (j != k) sc_ws.cav_buf.array() *= sc_ws.child_msgs[j].array();
                             }
                         }
-                        Scalar s_sum = cav_u.sum();
-                        if (s_sum > 0.0) cav_u /= s_sum;
-                        else cav_u = root_pi;
-                        realiz.loc_out[vid] = cav_u;
+                        Scalar s_sum = sc_ws.cav_buf.sum();
+                        if (s_sum > 0.0) sc_ws.cav_buf /= s_sum;
+                        else sc_ws.cav_buf = root_pi;
+                        realiz.loc_out[vid] = sc_ws.cav_buf;
 
-                        Vector post_v = apply_site_PT(vid, cav_u);
-                        Scalar pv_sum = post_v.sum();
-                        if (pv_sum > 0.0) post_v /= pv_sum;
-                        else post_v = root_pi;
-                        node_post[vid] = post_v;
+                        apply_site_PT_into(vid, sc_ws.cav_buf, sc_ws.post_buf);
+                        Scalar pv_sum = sc_ws.post_buf.sum();
+                        if (pv_sum > 0.0) sc_ws.post_buf /= pv_sum;
+                        else sc_ws.post_buf = root_pi;
+                        sc_ws.node_post[vid] = sc_ws.post_buf;
                     }
                 }
             }
 
             // Bayes-update the realization weights: w_m \propto w_m^{prior} * exp(log_l_m - max_ll)
             Scalar sum_post_w = 0.0;
-            for (auto& realiz : realizations) {
+            for (size_t m = 0; m < num_real; ++m) {
+                auto& realiz = sc_ws.realizations[m];
                 realiz.post_weight = realiz.prior_weight * std::exp(std::clamp<Scalar>(realiz.log_l - max_realiz_ll, -50.0, 0.0));
                 sum_post_w += realiz.post_weight;
             }
             if (sum_post_w > 0.0) {
-                for (auto& realiz : realizations) realiz.post_weight /= sum_post_w;
+                for (size_t m = 0; m < num_real; ++m) sc_ws.realizations[m].post_weight /= sum_post_w;
             } else {
-                realizations[0].post_weight = 1.0;
+                sc_ws.realizations[0].post_weight = 1.0;
             }
 
             const Eigen::Index ec = static_cast<Eigen::Index>(c);
@@ -4351,8 +4528,8 @@ private:
                 branch_outside[nid].col(ec).setZero();
             }
             Scalar acc_ll = 0.0;
-            const Vector flat_uniform = Vector::Ones(S) / static_cast<Scalar>(S);
-            for (const auto& realiz : realizations) {
+            for (size_t m = 0; m < num_real; ++m) {
+                const auto& realiz = sc_ws.realizations[m];
                 if (realiz.post_weight <= 1e-9) continue;
                 acc_ll += realiz.post_weight * realiz.log_l;
                 for (size_t nid = 0; nid < max_tree_nodes; ++nid) {
@@ -4375,11 +4552,23 @@ private:
             site_base_ll[c] = acc_ll;
         };
 
-        #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 4)
-        #endif
-        for (size_t c = 0; c < C; ++c) {
-            compute_site_cavity(c, nullptr);
+#ifdef _OPENMP
+        if (!omp_in_parallel() && C >= 4) {
+            #pragma omp parallel
+            {
+                SiteCavityScratch sc_ws;
+                #pragma omp for schedule(dynamic, 4)
+                for (size_t c = 0; c < C; ++c) {
+                    compute_site_cavity(c, nullptr, sc_ws);
+                }
+            }
+        } else
+#endif
+        {
+            SiteCavityScratch sc_ws;
+            for (size_t c = 0; c < C; ++c) {
+                compute_site_cavity(c, nullptr, sc_ws);
+            }
         }
 
         // Phase 4.4: Erlang-3 Minimum-Duration Baum-Welch Markov Error-Sink HMM with Schwarz BIC Selection
@@ -4682,23 +4871,50 @@ private:
 
         // Pass 1 Cavity Recalculation: Only executed when at least one branch triggered the Schwarz BIC error-sink gate
         if (any_branch_sink_detected) {
-            #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic, 4)
-            #endif
-            for (size_t c = 0; c < C; ++c) {
-                bool site_has_mask = false;
-                std::vector<Scalar> node_mask(max_tree_nodes, 0.0);
-                for (size_t bi = 0; bi < B; ++bi) {
-                    if (markov_sink_gamma[c][bi] > 1e-3) {
-                        int32_t bid = active_branches[bi];
-                        if (bid >= 0 && static_cast<size_t>(bid) < max_tree_nodes) {
-                            node_mask[bid] = markov_sink_gamma[c][bi];
-                            site_has_mask = true;
+#ifdef _OPENMP
+            if (!omp_in_parallel() && C >= 4) {
+                #pragma omp parallel
+                {
+                    SiteCavityScratch sc_ws;
+                    std::vector<Scalar> node_mask(max_tree_nodes, 0.0);
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t c = 0; c < C; ++c) {
+                        bool site_has_mask = false;
+                        for (size_t bi = 0; bi < B; ++bi) {
+                            if (markov_sink_gamma[c][bi] > 1e-3) {
+                                int32_t bid = active_branches[bi];
+                                if (bid >= 0 && static_cast<size_t>(bid) < max_tree_nodes) {
+                                    node_mask[bid] = markov_sink_gamma[c][bi];
+                                    site_has_mask = true;
+                                }
+                            }
+                        }
+                        if (site_has_mask) {
+                            compute_site_cavity(c, &node_mask, sc_ws);
+                            std::fill(node_mask.begin(), node_mask.end(), 0.0);
                         }
                     }
                 }
-                if (site_has_mask) {
-                    compute_site_cavity(c, &node_mask);
+            } else
+#endif
+            {
+                SiteCavityScratch sc_ws;
+                std::vector<Scalar> node_mask(max_tree_nodes, 0.0);
+                for (size_t c = 0; c < C; ++c) {
+                    bool site_has_mask = false;
+                    for (size_t bi = 0; bi < B; ++bi) {
+                        if (markov_sink_gamma[c][bi] > 1e-3) {
+                            int32_t bid = active_branches[bi];
+                            if (bid >= 0 && static_cast<size_t>(bid) < max_tree_nodes) {
+                                node_mask[bid] = markov_sink_gamma[c][bi];
+                                site_has_mask = true;
+                            }
+                        }
+                    }
+                    if (site_has_mask) {
+                        compute_site_cavity(c, &node_mask, sc_ws);
+                        std::fill(node_mask.begin(), node_mask.end(), 0.0);
+                    }
                 }
             }
 
@@ -5024,8 +5240,9 @@ private:
                     std::vector<int8_t> t_exact_st(active_tree.num_nodes(), -1);
                     Vector sp_tmp1(S), sp_tmpp(S), sp_msg(S), sp_e122(2 * S);
                     Matrix sp_P_mix(S, S), sp_P_floor(S, S);
-                    Matrix sp_R122_0(S, 2 * S), sp_L122_0(2 * S, S);
-                    Matrix sp_R122_k(S, 2 * S), sp_L122_k(2 * S, S), sp_L122_sc(2 * S, S);
+                    std::vector<Matrix> sp_R122_reg(num_k_regimes, Matrix(S, 2 * S));
+                    std::vector<Matrix> sp_L122_reg(num_k_regimes, Matrix(2 * S, S));
+                    Matrix sp_L122_sc(2 * S, S);
                     std::vector<Matrix> P_br(active_tree.bridges.empty() ? 0 : active_tree.num_nodes());
                     std::vector<SpectralDecomp> sd1_reg(num_k_regimes), sdp_reg(num_k_regimes);
                     Scalar cached_w1 = -1.0, cached_wp = -1.0;
@@ -5055,10 +5272,12 @@ private:
                         if (active_tree.bridges.empty()) {
                             const bool single_reg_mode = (num_k_regimes == 1 || !dfel_analyzer);
                             if (!pair_122_valid) {
-                                sp_R122_0.leftCols(S)  = sd1_reg[0].R;
-                                sp_R122_0.rightCols(S) = sdp_reg[0].R;
-                                sp_L122_0.topRows(S)    = sd1_reg[0].L;
-                                sp_L122_0.bottomRows(S) = sdp_reg[0].L;
+                                for (size_t k_reg = 0; k_reg < num_k_regimes; ++k_reg) {
+                                    sp_R122_reg[k_reg].leftCols(S)  = sd1_reg[k_reg].R;
+                                    sp_R122_reg[k_reg].rightCols(S) = sdp_reg[k_reg].R;
+                                    sp_L122_reg[k_reg].topRows(S)    = sd1_reg[k_reg].L;
+                                    sp_L122_reg[k_reg].bottomRows(S) = sdp_reg[k_reg].L;
+                                }
                                 pair_122_valid = true;
                             }
                             Scalar cached_int_eff_t = -1.0;
@@ -5068,8 +5287,8 @@ private:
                             auto build_single_reg_P = [&](Scalar eff_t, Matrix& dst_P) {
                                 sp_e122.head(S) = ((sd1_reg[0].evals.array() * eff_t).exp() * p1_val).matrix();
                                 sp_e122.tail(S) = ((sdp_reg[0].evals.array() * eff_t).exp() * p_plus_wt).matrix();
-                                sp_L122_sc.noalias() = sp_e122.asDiagonal() * sp_L122_0;
-                                dst_P.noalias() = sp_R122_0 * sp_L122_sc;
+                                sp_L122_sc.noalias() = sp_e122.asDiagonal() * sp_L122_reg[0];
+                                dst_P.noalias() = sp_R122_reg[0] * sp_L122_sc;
                                 dst_P = dst_P.cwiseMax(1e-15);
                             };
 
@@ -5130,14 +5349,10 @@ private:
                                     for (size_t k_reg = 0; k_reg < 3; ++k_reg) {
                                         Scalar wk = (k_reg < w_vec.size()) ? w_vec[k_reg] : (k_reg == 1 ? 1.0 : 0.0);
                                         if (wk <= 1e-6) continue;
-                                        sp_R122_k.leftCols(S)  = sd1_reg[k_reg].R;
-                                        sp_R122_k.rightCols(S) = sdp_reg[k_reg].R;
                                         sp_e122.head(S) = ((sd1_reg[k_reg].evals.array() * eff_t).exp() * (wk * p1_val)).matrix();
                                         sp_e122.tail(S) = ((sdp_reg[k_reg].evals.array() * eff_t).exp() * (wk * p_plus_wt)).matrix();
-                                        sp_L122_k.topRows(S)    = sd1_reg[k_reg].L;
-                                        sp_L122_k.bottomRows(S) = sdp_reg[k_reg].L;
-                                        sp_L122_sc.noalias()    = sp_e122.asDiagonal() * sp_L122_k;
-                                        sp_P_mix.noalias()     += sp_R122_k * sp_L122_sc;
+                                        sp_L122_sc.noalias() = sp_e122.asDiagonal() * sp_L122_reg[k_reg];
+                                        sp_P_mix.noalias()  += sp_R122_reg[k_reg] * sp_L122_sc;
                                     }
                                     sp_P_mix = sp_P_mix.cwiseMax(1e-15);
                                     out.noalias() = sp_P_mix * v;
@@ -5450,15 +5665,26 @@ private:
                     }
                 }
                 std::vector<EMGridRes> null_res(null_pairs.size());
-                #ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic, 1)
-                #endif
+#ifdef _OPENMP
+                {
+                    int n_threads = omp_in_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(null_pairs.size(), 1);
+                    (void)n_threads;
+                    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_threads > 1)
+                    for (size_t qi = 0; qi < null_pairs.size(); ++qi) {
+                        auto [g1, g2] = null_pairs[qi];
+                        null_res[qi].g1 = g1;
+                        null_res[qi].g2 = g2;
+                        null_res[qi].ll = run_em(g1, g2, 8, false, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
+                    }
+                }
+#else
                 for (size_t qi = 0; qi < null_pairs.size(); ++qi) {
                     auto [g1, g2] = null_pairs[qi];
                     null_res[qi].g1 = g1;
                     null_res[qi].g2 = g2;
                     null_res[qi].ll = run_em(g1, g2, 8, false, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
                 }
+#endif
 
                 out_null_ll = -1e18;
                 out_null_w = {0.75, 0.25, 0.0};
@@ -5489,9 +5715,20 @@ private:
                     }
                 }
                 std::vector<EMGridRes> alt_res(alt_triples.size());
-                #ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic, 1)
-                #endif
+#ifdef _OPENMP
+                {
+                    int n_threads = omp_in_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(alt_triples.size(), 1);
+                    (void)n_threads;
+                    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_threads > 1)
+                    for (size_t qi = 0; qi < alt_triples.size(); ++qi) {
+                        auto [g1, g2, g3] = alt_triples[qi];
+                        alt_res[qi].g1 = g1;
+                        alt_res[qi].g2 = g2;
+                        alt_res[qi].g3 = g3;
+                        alt_res[qi].ll = run_em(g1, g2, g3, true, 0.015, &out_null_w, alt_res[qi].w, alt_res[qi].w_err);
+                    }
+                }
+#else
                 for (size_t qi = 0; qi < alt_triples.size(); ++qi) {
                     auto [g1, g2, g3] = alt_triples[qi];
                     alt_res[qi].g1 = g1;
@@ -5499,6 +5736,7 @@ private:
                     alt_res[qi].g3 = g3;
                     alt_res[qi].ll = run_em(g1, g2, g3, true, 0.015, &out_null_w, alt_res[qi].w, alt_res[qi].w_err);
                 }
+#endif
 
                 out_alt_ll = out_null_ll;
                 best_w = out_null_w;
@@ -5979,10 +6217,7 @@ private:
                     for (int cl = 0; cl < 3; ++cl) {
                         brk[cl] = make_omega_bracket(std::pow(std::max<Scalar>(0.01, res.gene_wide.omega_classes[cl]), K_val));
                     }
-                    #ifdef _OPENMP
-                    #pragma omp parallel for schedule(static)
-                    #endif
-                    for (size_t c = 0; c < C; ++c) {
+                    auto eval_relax_col = [&](size_t c) {
                         Scalar pp = res.site_atlas[c].column_homology_posterior;
                         Scalar c_ll = 0.0;
                         for (size_t bi : members) {
@@ -5992,7 +6227,19 @@ private:
                             c_ll += std::log(std::max<Scalar>(1e-30, m));
                         }
                         site_ll_buf[c] = pp * c_ll;
+                    };
+#ifdef _OPENMP
+                    int n_threads = omp_in_parallel() ? 1 : LikelihoodEngine::optimal_omp_threads(C, 64);
+                    (void)n_threads;
+                    #pragma omp parallel for schedule(static) num_threads(n_threads) if(n_threads > 1)
+                    for (size_t c = 0; c < C; ++c) {
+                        eval_relax_col(c);
                     }
+#else
+                    for (size_t c = 0; c < C; ++c) {
+                        eval_relax_col(c);
+                    }
+#endif
                     Scalar ll = 0.0;
                     for (size_t c = 0; c < C; ++c) ll += site_ll_buf[c];
                     return ll;
@@ -6493,19 +6740,20 @@ private:
                         }
                     }
 
+                    Vector U_b(S), L_b(S), Pb_L(S), PTb_U(S), asr_exp_d(S), asr_tmp_s(S);
                     for (size_t bi = 0; bi < B; ++bi) {
                         int32_t bid = active_branches[bi];
                         Scalar eff_t = std::max<Scalar>(1e-4, entry.alpha * work_tree.nodes[bid].branch_length * conv);
-                        Vector U = branch_outside[bid].col(ec);
-                        Vector L = branch_inside[bid].col(ec);
-                        Vector Pb_L = branch_grid_apply_P(bid, g_near, eff_t, L);
-                        Vector PTb_U = branch_grid_apply_PT(bid, g_near, eff_t, U);
-                        Scalar Z_b = std::max<Scalar>(1e-30, U.dot(Pb_L));
+                        U_b = branch_outside[bid].col(ec);
+                        L_b = branch_inside[bid].col(ec);
+                        branch_grid_apply_P_into(bid, g_near, eff_t, L_b, Pb_L, asr_exp_d, asr_tmp_s);
+                        branch_grid_apply_PT_into(bid, g_near, eff_t, U_b, PTb_U, asr_exp_d, asr_tmp_s);
+                        Scalar Z_b = std::max<Scalar>(1e-30, U_b.dot(Pb_L));
                         cached_Z_b[bi] = Z_b;
-                        node_post_codon[bid] = (PTb_U.array() * L.array()) / Z_b;
+                        node_post_codon[bid] = (PTb_U.array() * L_b.array()) / Z_b;
                         int32_t pid = work_tree.nodes[bid].parent_id;
                         if (pid == work_tree.root_id && pid >= 0 && static_cast<size_t>(pid) < num_tree_nodes) {
-                            node_post_codon[pid] = (U.array() * Pb_L.array()) / Z_b;
+                            node_post_codon[pid] = (U_b.array() * Pb_L.array()) / Z_b;
                         }
                     }
 

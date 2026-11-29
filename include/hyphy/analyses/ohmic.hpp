@@ -255,23 +255,64 @@ private:
         auto leaf_map = LikelihoodEngine::build_leaf_to_taxon_map(result.network.collapsed_tree, nuc_aln);
 
         // 2. Refine Wheatstone bridge branch lengths and shunt weights under GTR via exact O(N * L) spectral-cavity DFS
+        std::vector<Scalar> pat_ohm, pat_single;
         if (!result.network.bridges.empty() && (settings.optimize_branch_lengths || settings.optimize_bridge_weights)) {
             Tree& tree = result.network.collapsed_tree;
             size_t num_nodes = tree.num_nodes();
             size_t num_bridges = result.network.bridges.size();
             size_t num_patterns = nuc_aln.patterns.size();
+            using Mat4X = Eigen::Matrix<Scalar, 4, Eigen::Dynamic>;
 
-            std::vector<std::vector<Vector4>> D(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones()));
-            std::vector<std::vector<Vector4>> P_D(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones()));
-            std::vector<std::vector<Vector4>> U(num_nodes, std::vector<Vector4>(num_patterns, Vector4::Ones()));
+            std::vector<Mat4X> D(num_nodes, Mat4X::Ones(4, static_cast<Eigen::Index>(num_patterns)));
+            std::vector<Mat4X> P_D(num_nodes, Mat4X::Ones(4, static_cast<Eigen::Index>(num_patterns)));
+            std::vector<Mat4X> U(num_nodes, Mat4X::Ones(4, static_cast<Eigen::Index>(num_patterns)));
             std::vector<Matrix4> P_branch(num_nodes, Matrix4::Identity());
             std::vector<std::array<Matrix4, 3>> P_bridges(num_bridges);
 
-            std::vector<Vector4> c_spec(num_patterns);
+            for (int32_t nid : tree.post_order) {
+                const auto& node = tree.nodes[nid];
+                if (node.is_leaf) {
+                    size_t t_idx = leaf_map[nid];
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        const Eigen::Index ep = static_cast<Eigen::Index>(p);
+                        int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
+                        if (state >= 0 && state < 4) {
+                            D[nid].col(ep).setZero();
+                            D[nid](state, ep) = 1.0;
+                        } else {
+                            D[nid].col(ep).setOnes();
+                        }
+                    }
+                }
+            }
+
+            std::vector<Scalar> pat_weights(num_patterns, 1.0);
+            for (size_t p = 0; p < num_patterns; ++p) {
+                pat_weights[p] = static_cast<Scalar>(nuc_aln.patterns[p].weight);
+            }
+
+            Mat4X c_spec(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X Y_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X W_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X PY1_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X PY2_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X Z1_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X Z2_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Mat4X V_tmp(4, static_cast<Eigen::Index>(num_patterns));
+            std::vector<Mat4X> u_below(num_nodes, Mat4X(4, static_cast<Eigen::Index>(num_patterns)));
+            Mat4X u_c_buf(4, static_cast<Eigen::Index>(num_patterns));
+            Eigen::Matrix<Scalar, 1, Eigen::Dynamic> lk_row(static_cast<Eigen::Index>(num_patterns));
             std::vector<Scalar> base_vec(num_patterns, 0.0);
             std::vector<Scalar> p1_vec(num_patterns, 0.0);
             std::vector<Scalar> p2_vec(num_patterns, 0.0);
-            std::vector<Vector4> u_below(num_patterns);
+
+            auto normalize_cols_underflow = [&](Mat4X& M) {
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    const Eigen::Index ep = static_cast<Eigen::Index>(p);
+                    Scalar mx = M.col(ep).maxCoeff();
+                    if (mx > 0.0 && mx < 1e-100) M.col(ep) /= mx;
+                }
+            };
 
             for (int pass = 0; pass < 2; ++pass) {
                 for (const auto& node : tree.nodes) {
@@ -291,68 +332,55 @@ private:
                 for (int32_t nid : tree.post_order) {
                     const auto& node = tree.nodes[nid];
                     if (node.is_leaf) {
-                        size_t t_idx = leaf_map[nid];
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
-                            if (state >= 0 && state < 4) {
-                                D[nid][p].setZero();
-                                D[nid][p](state) = 1.0;
-                            } else {
-                                D[nid][p].setOnes();
-                            }
-                            if (nid != tree.root_id) {
-                                P_D[nid][p] = P_branch[nid] * D[nid][p];
-                            }
+                        if (nid != tree.root_id) {
+                            P_D[nid].noalias() = P_branch[nid] * D[nid];
                         }
                     } else {
                         int32_t b_idx = (static_cast<size_t>(nid) < result.network.node_to_bridge_idx.size())
                             ? result.network.node_to_bridge_idx[nid] : -1;
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            Vector4 d_vec = Vector4::Zero();
-                            if (b_idx >= 0) {
-                                const auto& wb = result.network.bridges[static_cast<size_t>(b_idx)];
-                                const Vector4& M_A = P_D[wb.children[0]][p];
-                                const Vector4& M_B = P_D[wb.children[1]][p];
-                                const Vector4& M_C = P_D[wb.children[2]][p];
-                                if (wb.weights[0] > 0.0) {
-                                    d_vec.noalias() += wb.weights[0] * (P_bridges[b_idx][0] * M_A.cwiseProduct(M_B)).cwiseProduct(M_C);
-                                }
-                                if (wb.weights[1] > 0.0) {
-                                    d_vec.noalias() += wb.weights[1] * (P_bridges[b_idx][1] * M_A.cwiseProduct(M_C)).cwiseProduct(M_B);
-                                }
-                            } else {
-                                d_vec.setOnes();
-                                for (int32_t cid : node.children) {
-                                    d_vec.array() *= P_D[cid][p].array();
-                                    Scalar mx_c = d_vec.maxCoeff();
-                                    if (mx_c > 0.0 && mx_c < 1e-100) d_vec /= mx_c;
-                                }
+                        if (b_idx >= 0) {
+                            const auto& wb = result.network.bridges[static_cast<size_t>(b_idx)];
+                            const Mat4X& M_A = P_D[wb.children[0]];
+                            const Mat4X& M_B = P_D[wb.children[1]];
+                            const Mat4X& M_C = P_D[wb.children[2]];
+                            D[nid].setZero();
+                            if (wb.weights[0] > 0.0) {
+                                Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                                PY1_buf.noalias() = P_bridges[b_idx][0] * Y_buf;
+                                D[nid].noalias() += wb.weights[0] * PY1_buf.cwiseProduct(M_C);
                             }
-                            Scalar mx = d_vec.maxCoeff();
-                            if (mx > 0.0 && mx < 1e-100) d_vec /= mx;
-                            D[nid][p] = d_vec;
-                            if (nid != tree.root_id) {
-                                P_D[nid][p] = P_branch[nid] * d_vec;
+                            if (wb.weights[1] > 0.0) {
+                                Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                                PY2_buf.noalias() = P_bridges[b_idx][1] * Y_buf;
+                                D[nid].noalias() += wb.weights[1] * PY2_buf.cwiseProduct(M_B);
                             }
+                            normalize_cols_underflow(D[nid]);
+                        } else {
+                            D[nid].setOnes();
+                            for (int32_t cid : node.children) {
+                                D[nid].array() *= P_D[cid].array();
+                                normalize_cols_underflow(D[nid]);
+                            }
+                        }
+                        if (nid != tree.root_id) {
+                            P_D[nid].noalias() = P_branch[nid] * D[nid];
                         }
                     }
                 }
 
-                for (size_t p = 0; p < num_patterns; ++p) {
-                    U[tree.root_id][p] = gtr.pi;
-                }
+                U[tree.root_id].colwise() = gtr.pi;
 
                 std::function<void(int32_t)> dfs_bridge = [&](int32_t uid) {
                     const auto& node = tree.nodes[uid];
                     if (node.is_leaf || node.children.empty()) return;
 
-                    for (size_t p = 0; p < num_patterns; ++p) {
-                        u_below[p] = (uid == tree.root_id)
-                            ? gtr.pi
-                            : (P_branch[uid].transpose() * U[uid][p]);
-                        Scalar mx = u_below[p].maxCoeff();
-                        if (mx > 0.0 && mx < 1e-100) u_below[p] /= mx;
+                    Mat4X& u_bel = u_below[uid];
+                    if (uid == tree.root_id) {
+                        u_bel.colwise() = gtr.pi;
+                    } else {
+                        u_bel.noalias() = P_branch[uid].transpose() * U[uid];
                     }
+                    normalize_cols_underflow(u_bel);
 
                     int32_t b_idx = (static_cast<size_t>(uid) < result.network.node_to_bridge_idx.size())
                         ? result.network.node_to_bridge_idx[uid] : -1;
@@ -366,23 +394,28 @@ private:
 
                         // 1. Optimize secondary bridge length t_{k,2}
                         if (settings.optimize_branch_lengths && wb.weights[1] > 0.0) {
+                            const Mat4X& M_A = P_D[id_A];
+                            const Mat4X& M_B = P_D[id_B];
+                            const Mat4X& M_C = P_D[id_C];
+                            Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                            PY1_buf.noalias() = P_bridges[k][0] * Y_buf;
+                            W_buf.noalias() = PY1_buf.cwiseProduct(M_C);
+                            lk_row.noalias() = wb.weights[0] * (u_bel.cwiseProduct(W_buf)).colwise().sum();
                             for (size_t p = 0; p < num_patterns; ++p) {
-                                const Vector4& M_A = P_D[id_A][p];
-                                const Vector4& M_B = P_D[id_B][p];
-                                const Vector4& M_C = P_D[id_C][p];
-                                Vector4 Y1 = M_A.cwiseProduct(M_B);
-                                base_vec[p] = wb.weights[0] * u_below[p].dot((P_bridges[k][0] * Y1).cwiseProduct(M_C));
-                                Vector4 Y2 = M_A.cwiseProduct(M_C);
-                                Vector4 W2 = wb.weights[1] * u_below[p].cwiseProduct(M_B);
-                                c_spec[p] = (gtr.U_pi.transpose() * W2).cwiseProduct(gtr.V_pi * Y2);
+                                base_vec[p] = lk_row(static_cast<Eigen::Index>(p));
                             }
+                            Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                            W_buf.noalias() = wb.weights[1] * u_bel.cwiseProduct(M_B);
+                            c_spec.noalias() = (gtr.U_pi.transpose() * W_buf).cwiseProduct(gtr.V_pi * Y_buf);
+
                             Scalar init_t2 = wb.branch_lengths[1];
                             auto t2_obj = [&](Scalar t2) -> Scalar {
                                 Vector4 exp_lam = (gtr.eigenvalues * t2).array().exp();
+                                lk_row.noalias() = exp_lam.transpose() * c_spec;
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
-                                    Scalar lk = base_vec[p] + c_spec[p].dot(exp_lam);
-                                    lnl += nuc_aln.patterns[p].weight * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    Scalar lk = base_vec[p] + lk_row(static_cast<Eigen::Index>(p));
+                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
                                 }
                                 return -lnl;
                             };
@@ -393,23 +426,28 @@ private:
 
                         // 2. Optimize primary bridge length t_{k,1}
                         if (settings.optimize_branch_lengths) {
+                            const Mat4X& M_A = P_D[id_A];
+                            const Mat4X& M_B = P_D[id_B];
+                            const Mat4X& M_C = P_D[id_C];
+                            Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                            PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
+                            W_buf.noalias() = PY2_buf.cwiseProduct(M_B);
+                            lk_row.noalias() = wb.weights[1] * (u_bel.cwiseProduct(W_buf)).colwise().sum();
                             for (size_t p = 0; p < num_patterns; ++p) {
-                                const Vector4& M_A = P_D[id_A][p];
-                                const Vector4& M_B = P_D[id_B][p];
-                                const Vector4& M_C = P_D[id_C][p];
-                                Vector4 Y2 = M_A.cwiseProduct(M_C);
-                                base_vec[p] = wb.weights[1] * u_below[p].dot((P_bridges[k][1] * Y2).cwiseProduct(M_B));
-                                Vector4 Y1 = M_A.cwiseProduct(M_B);
-                                Vector4 W1 = wb.weights[0] * u_below[p].cwiseProduct(M_C);
-                                c_spec[p] = (gtr.U_pi.transpose() * W1).cwiseProduct(gtr.V_pi * Y1);
+                                base_vec[p] = lk_row(static_cast<Eigen::Index>(p));
                             }
+                            Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                            W_buf.noalias() = wb.weights[0] * u_bel.cwiseProduct(M_C);
+                            c_spec.noalias() = (gtr.U_pi.transpose() * W_buf).cwiseProduct(gtr.V_pi * Y_buf);
+
                             Scalar init_t1 = wb.branch_lengths[0];
                             auto t1_obj = [&](Scalar t1) -> Scalar {
                                 Vector4 exp_lam = (gtr.eigenvalues * t1).array().exp();
+                                lk_row.noalias() = exp_lam.transpose() * c_spec;
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
-                                    Scalar lk = base_vec[p] + c_spec[p].dot(exp_lam);
-                                    lnl += nuc_aln.patterns[p].weight * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    Scalar lk = base_vec[p] + lk_row(static_cast<Eigen::Index>(p));
+                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
                                 }
                                 return -lnl;
                             };
@@ -420,20 +458,26 @@ private:
 
                         // 3. Optimize shunt weight w_{k,2} in [0, 0.99] via pure scalar mixture (zero matrix multiplies)
                         if (settings.optimize_bridge_weights) {
-                            for (size_t p = 0; p < num_patterns; ++p) {
-                                const Vector4& M_A = P_D[id_A][p];
-                                const Vector4& M_B = P_D[id_B][p];
-                                const Vector4& M_C = P_D[id_C][p];
-                                p1_vec[p] = u_below[p].dot((P_bridges[k][0] * M_A.cwiseProduct(M_B)).cwiseProduct(M_C));
-                                p2_vec[p] = u_below[p].dot((P_bridges[k][1] * M_A.cwiseProduct(M_C)).cwiseProduct(M_B));
-                            }
+                            const Mat4X& M_A = P_D[id_A];
+                            const Mat4X& M_B = P_D[id_B];
+                            const Mat4X& M_C = P_D[id_C];
+                            Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                            PY1_buf.noalias() = P_bridges[k][0] * Y_buf;
+                            lk_row.noalias() = (u_bel.cwiseProduct(PY1_buf.cwiseProduct(M_C))).colwise().sum();
+                            for (size_t p = 0; p < num_patterns; ++p) p1_vec[p] = lk_row(static_cast<Eigen::Index>(p));
+
+                            Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                            PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
+                            lk_row.noalias() = (u_bel.cwiseProduct(PY2_buf.cwiseProduct(M_B))).colwise().sum();
+                            for (size_t p = 0; p < num_patterns; ++p) p2_vec[p] = lk_row(static_cast<Eigen::Index>(p));
+
                             Scalar init_w2 = wb.weights[1];
                             auto w2_obj = [&](Scalar w2) -> Scalar {
                                 Scalar w1 = 1.0 - w2;
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
                                     Scalar lk = w1 * p1_vec[p] + w2 * p2_vec[p];
-                                    lnl += nuc_aln.patterns[p].weight * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
                                 }
                                 return -lnl;
                             };
@@ -446,117 +490,111 @@ private:
                             for (int c_idx = 0; c_idx < 3; ++c_idx) {
                                 int32_t cid = wb.children[c_idx];
                                 if (cid < 0) continue;
-                                for (size_t p = 0; p < num_patterns; ++p) {
-                                    const Vector4& M_A = P_D[id_A][p];
-                                    const Vector4& M_B = P_D[id_B][p];
-                                    const Vector4& M_C = P_D[id_C][p];
-                                    Vector4 v_c;
-                                    if (c_idx == 0) {
-                                        Vector4 Z1 = P_bridges[k][0].transpose() * u_below[p].cwiseProduct(M_C);
-                                        Vector4 Z2 = P_bridges[k][1].transpose() * u_below[p].cwiseProduct(M_B);
-                                        v_c = wb.weights[0] * Z1.cwiseProduct(M_B) + wb.weights[1] * Z2.cwiseProduct(M_C);
-                                    } else if (c_idx == 1) {
-                                        Vector4 Z1 = P_bridges[k][0].transpose() * u_below[p].cwiseProduct(M_C);
-                                        Vector4 PY2 = P_bridges[k][1] * M_A.cwiseProduct(M_C);
-                                        v_c = wb.weights[0] * Z1.cwiseProduct(M_A) + wb.weights[1] * u_below[p].cwiseProduct(PY2);
-                                    } else {
-                                        Vector4 PY1 = P_bridges[k][0] * M_A.cwiseProduct(M_B);
-                                        Vector4 Z2 = P_bridges[k][1].transpose() * u_below[p].cwiseProduct(M_B);
-                                        v_c = wb.weights[0] * u_below[p].cwiseProduct(PY1) + wb.weights[1] * Z2.cwiseProduct(M_A);
-                                    }
-                                    c_spec[p] = (gtr.U_pi.transpose() * v_c).cwiseProduct(gtr.V_pi * D[cid][p]);
+                                const Mat4X& M_A = P_D[id_A];
+                                const Mat4X& M_B = P_D[id_B];
+                                const Mat4X& M_C = P_D[id_C];
+                                if (c_idx == 0) {
+                                    W_buf.noalias() = u_bel.cwiseProduct(M_C);
+                                    Z1_buf.noalias() = P_bridges[k][0].transpose() * W_buf;
+                                    W_buf.noalias() = u_bel.cwiseProduct(M_B);
+                                    Z2_buf.noalias() = P_bridges[k][1].transpose() * W_buf;
+                                    V_tmp.noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_B) + wb.weights[1] * Z2_buf.cwiseProduct(M_C);
+                                } else if (c_idx == 1) {
+                                    W_buf.noalias() = u_bel.cwiseProduct(M_C);
+                                    Z1_buf.noalias() = P_bridges[k][0].transpose() * W_buf;
+                                    Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                                    PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
+                                    V_tmp.noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_A) + wb.weights[1] * u_bel.cwiseProduct(PY2_buf);
+                                } else {
+                                    Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                                    PY1_buf.noalias() = P_bridges[k][0] * Y_buf;
+                                    W_buf.noalias() = u_bel.cwiseProduct(M_B);
+                                    Z2_buf.noalias() = P_bridges[k][1].transpose() * W_buf;
+                                    V_tmp.noalias() = wb.weights[0] * u_bel.cwiseProduct(PY1_buf) + wb.weights[1] * Z2_buf.cwiseProduct(M_A);
                                 }
+                                c_spec.noalias() = (gtr.U_pi.transpose() * V_tmp).cwiseProduct(gtr.V_pi * D[cid]);
+
                                 Scalar init_bl = tree.nodes[cid].branch_length;
                                 auto c_obj = [&](Scalar bl) -> Scalar {
                                     Vector4 exp_lam = (gtr.eigenvalues * bl).array().exp();
+                                    lk_row.noalias() = exp_lam.transpose() * c_spec;
                                     Scalar lnl = 0.0;
                                     for (size_t p = 0; p < num_patterns; ++p) {
-                                        Scalar lk = c_spec[p].dot(exp_lam);
-                                        lnl += nuc_aln.patterns[p].weight * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                        Scalar lk = lk_row(static_cast<Eigen::Index>(p));
+                                        lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
                                     }
                                     return -lnl;
                                 };
                                 auto [best_c, _] = opt::Brent1D::minimize(c_obj, 1e-6, std::max<Scalar>(init_bl, 1e-4), 2.0, 1e-4, 15);
                                 tree.nodes[cid].branch_length = best_c;
                                 P_branch[cid] = gtr.transition_matrix(best_c);
-                                for (size_t p = 0; p < num_patterns; ++p) {
-                                    P_D[cid][p] = P_branch[cid] * D[cid][p];
-                                }
+                                P_D[cid].noalias() = P_branch[cid] * D[cid];
                             }
                         }
 
                         // Propagate upward cavity vectors U[id_A], U[id_B], U[id_C] and recurse into child subtrees
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            const Vector4& M_A = P_D[id_A][p];
-                            const Vector4& M_B = P_D[id_B][p];
-                            const Vector4& M_C = P_D[id_C][p];
-                            Vector4 Z1 = P_bridges[k][0].transpose() * u_below[p].cwiseProduct(M_C);
-                            Vector4 Z2 = P_bridges[k][1].transpose() * u_below[p].cwiseProduct(M_B);
-                            Vector4 PY1 = P_bridges[k][0] * M_A.cwiseProduct(M_B);
-                            Vector4 PY2 = P_bridges[k][1] * M_A.cwiseProduct(M_C);
+                        {
+                            const Mat4X& M_A = P_D[id_A];
+                            const Mat4X& M_B = P_D[id_B];
+                            const Mat4X& M_C = P_D[id_C];
+                            W_buf.noalias() = u_bel.cwiseProduct(M_C);
+                            Z1_buf.noalias() = P_bridges[k][0].transpose() * W_buf;
+                            W_buf.noalias() = u_bel.cwiseProduct(M_B);
+                            Z2_buf.noalias() = P_bridges[k][1].transpose() * W_buf;
+                            Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                            PY1_buf.noalias() = P_bridges[k][0] * Y_buf;
+                            Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                            PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
 
-                            Vector4 v_a = wb.weights[0] * Z1.cwiseProduct(M_B) + wb.weights[1] * Z2.cwiseProduct(M_C);
-                            Vector4 v_b = wb.weights[0] * Z1.cwiseProduct(M_A) + wb.weights[1] * u_below[p].cwiseProduct(PY2);
-                            Vector4 v_c = wb.weights[0] * u_below[p].cwiseProduct(PY1) + wb.weights[1] * Z2.cwiseProduct(M_A);
-
-                            Scalar mxa = v_a.maxCoeff(); if (mxa > 0.0 && mxa < 1e-100) v_a /= mxa;
-                            Scalar mxb = v_b.maxCoeff(); if (mxb > 0.0 && mxb < 1e-100) v_b /= mxb;
-                            Scalar mxc = v_c.maxCoeff(); if (mxc > 0.0 && mxc < 1e-100) v_c /= mxc;
-
-                            U[id_A][p] = v_a;
-                            U[id_B][p] = v_b;
-                            U[id_C][p] = v_c;
+                            U[id_A].noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_B) + wb.weights[1] * Z2_buf.cwiseProduct(M_C);
+                            U[id_B].noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_A) + wb.weights[1] * u_bel.cwiseProduct(PY2_buf);
+                            U[id_C].noalias() = wb.weights[0] * u_bel.cwiseProduct(PY1_buf) + wb.weights[1] * Z2_buf.cwiseProduct(M_A);
+                            normalize_cols_underflow(U[id_A]);
+                            normalize_cols_underflow(U[id_B]);
+                            normalize_cols_underflow(U[id_C]);
                         }
                         dfs_bridge(id_A);
                         dfs_bridge(id_B);
                         dfs_bridge(id_C);
 
                         // Refresh D[uid] and P_D[uid] after child subtrees return
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            const Vector4& M_A = P_D[id_A][p];
-                            const Vector4& M_B = P_D[id_B][p];
-                            const Vector4& M_C = P_D[id_C][p];
-                            Vector4 d_vec = wb.weights[0] * (P_bridges[k][0] * M_A.cwiseProduct(M_B)).cwiseProduct(M_C)
-                                          + wb.weights[1] * (P_bridges[k][1] * M_A.cwiseProduct(M_C)).cwiseProduct(M_B);
-                            Scalar mx = d_vec.maxCoeff();
-                            if (mx > 0.0 && mx < 1e-100) d_vec /= mx;
-                            D[uid][p] = d_vec;
+                        {
+                            const Mat4X& M_A = P_D[id_A];
+                            const Mat4X& M_B = P_D[id_B];
+                            const Mat4X& M_C = P_D[id_C];
+                            Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                            PY1_buf.noalias() = P_bridges[k][0] * Y_buf;
+                            Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                            PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
+                            D[uid].noalias() = wb.weights[0] * PY1_buf.cwiseProduct(M_C)
+                                             + wb.weights[1] * PY2_buf.cwiseProduct(M_B);
+                            normalize_cols_underflow(D[uid]);
                             if (uid != tree.root_id) {
-                                P_D[uid][p] = P_branch[uid] * d_vec;
+                                P_D[uid].noalias() = P_branch[uid] * D[uid];
                             }
                         }
                     } else {
                         size_t n_ch = node.children.size();
                         for (size_t i = 0; i < n_ch; ++i) {
                             int32_t cid = node.children[i];
-                            for (size_t p = 0; p < num_patterns; ++p) {
-                                Vector4 u_c = (uid == tree.root_id)
-                                    ? gtr.pi
-                                    : (P_branch[uid].transpose() * U[uid][p]);
-                                for (size_t j = 0; j < n_ch; ++j) {
-                                    if (j != i) {
-                                        u_c.array() *= P_D[node.children[j]][p].array();
-                                        Scalar mx_j = u_c.maxCoeff();
-                                        if (mx_j > 0.0 && mx_j < 1e-100) u_c /= mx_j;
-                                    }
+                            u_c_buf = u_below[uid];
+                            for (size_t j = 0; j < n_ch; ++j) {
+                                if (j != i) {
+                                    u_c_buf.array() *= P_D[node.children[j]].array();
+                                    normalize_cols_underflow(u_c_buf);
                                 }
-                                Scalar mx = u_c.maxCoeff();
-                                if (mx > 0.0 && mx < 1e-100) u_c /= mx;
-                                U[cid][p] = u_c;
                             }
+                            normalize_cols_underflow(u_c_buf);
+                            U[cid] = u_c_buf;
                             dfs_bridge(cid);
                         }
-                        for (size_t p = 0; p < num_patterns; ++p) {
-                            Vector4 d_vec = Vector4::Ones();
-                            for (int32_t cid : node.children) {
-                                d_vec.array() *= P_D[cid][p].array();
-                                Scalar mx_c = d_vec.maxCoeff();
-                                if (mx_c > 0.0 && mx_c < 1e-100) d_vec /= mx_c;
-                            }
-                            D[uid][p] = d_vec;
-                            if (uid != tree.root_id) {
-                                P_D[uid][p] = P_branch[uid] * d_vec;
-                            }
+                        D[uid].setOnes();
+                        for (int32_t cid : node.children) {
+                            D[uid].array() *= P_D[cid].array();
+                            normalize_cols_underflow(D[uid]);
+                        }
+                        if (uid != tree.root_id) {
+                            P_D[uid].noalias() = P_branch[uid] * D[uid];
                         }
                     }
                 };
@@ -566,7 +604,7 @@ private:
         }
 
         result.ohmic_log_l = WheatstoneLikelihood::compute_gtr_log_likelihood(
-            result.network, nuc_aln, gtr, 1.0, &leaf_map
+            result.network, nuc_aln, gtr, 1.0, &leaf_map, &pat_ohm
         );
         // Ensure Ohmic network is at least as good as the nested single-tree special case (w2 = 0)
         if (result.ohmic_log_l < result.single_tree_log_l) {
@@ -574,7 +612,7 @@ private:
                 wb.weights = {1.0, 0.0, 0.0};
             }
             result.ohmic_log_l = WheatstoneLikelihood::compute_gtr_log_likelihood(
-                result.network, nuc_aln, gtr, 1.0, &leaf_map
+                result.network, nuc_aln, gtr, 1.0, &leaf_map, &pat_ohm
             );
         }
 
@@ -592,8 +630,6 @@ private:
         result.delta_aicc = result.single_tree_aicc - result.ohmic_aicc;
 
         // Compute per-site log-likelihood profile (Ohmic vs Single-Tree)
-        std::vector<Scalar> pat_ohm, pat_single;
-        WheatstoneLikelihood::compute_gtr_log_likelihood(result.network, nuc_aln, gtr, 1.0, &leaf_map, &pat_ohm);
         OhmicNetwork single_net = result.network;
         for (auto& wb : single_net.bridges) wb.weights = {1.0, 0.0, 0.0};
         WheatstoneLikelihood::compute_gtr_log_likelihood(single_net, nuc_aln, gtr, 1.0, &leaf_map, &pat_single);
@@ -702,10 +738,13 @@ private:
             result.mg94_params.beta = std::exp(x(3 * K));
         }
 
-        auto final_g = WheatstoneLikelihood::compute_joint_frechet_gradients(
-            result.network, aln, result.mg94_params, &leaf_map
+        const GeneticCode& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+        MG94Matrix mg94;
+        mg94.update(result.mg94_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+        Scalar conv = 3.0 / std::max(mg94.scale_factor, Scalar(1e-12));
+        result.ohmic_log_l = WheatstoneLikelihood::compute_mg94_log_likelihood(
+            result.network, aln, mg94, conv, &leaf_map
         );
-        result.ohmic_log_l = final_g.log_likelihood;
 
         size_t n_obs = aln.num_codons * aln.num_taxa;
         size_t k_single = 6 + (2 * aln.num_taxa - 3);
@@ -721,9 +760,6 @@ private:
         result.delta_aicc = result.single_tree_aicc - result.ohmic_aicc;
 
         // Compute per-site log-likelihood profile (Ohmic vs Single-Tree)
-        const GeneticCode& gcode = *(aln.code ? aln.code : GeneticCode::universal());
-        MG94Matrix mg94;
-        mg94.update(result.mg94_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
         std::vector<Scalar> pat_ohm, pat_single;
         WheatstoneLikelihood::compute_mg94_log_likelihood(result.network, aln, mg94, 1.0, &leaf_map, &pat_ohm);
         OhmicNetwork single_net = result.network;

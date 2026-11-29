@@ -19,6 +19,9 @@
 #include <optional>
 #include <iostream>
 #include <iomanip>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace hyphy::analyses {
 
@@ -847,13 +850,12 @@ public:
         const double SCALER_THRESH = 1e-150;
         const double SCALER_UP = 1e150;
 
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(W >= 4 && N >= 32)
-#endif
-        for (size_t w = 0; w < W; ++w) {
+        auto process_col = [&](size_t w,
+                               std::vector<Vector>& D_node,
+                               std::vector<Vector>& P_D,
+                               std::vector<Vector>& U_node,
+                               Vector& v_msg) {
             size_t site = start_codon + w;
-            std::vector<Vector> D_node(num_nodes, Vector::Ones(S));
-            std::vector<Vector> P_D(num_nodes, Vector::Ones(S));
 
             // 1. Inside (Post-order) pass
             for (int32_t nid : tree.post_order) {
@@ -868,6 +870,8 @@ public:
                         } else {
                             D_node[nid].setOnes();
                         }
+                    } else {
+                        D_node[nid].setOnes();
                     }
                 } else {
                     D_node[nid].setOnes();
@@ -885,7 +889,6 @@ public:
 
             // 2. Outside (Pre-order) pass
             // U_node[u] is the state distribution at node u conditional on all data OUTSIDE subtree u
-            std::vector<Vector> U_node(num_nodes, Vector::Zero(S));
             U_node[tree.root_id] = mg94.pi;
 
             for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
@@ -894,7 +897,8 @@ public:
                 if (node.is_leaf) {
                     size_t t_idx = leaf_to_taxon[uid];
                     if (t_idx < N) {
-                        Vector u = U_node[uid].cwiseMax(1e-30);
+                        Vector& u = v_msg;
+                        u = U_node[uid].cwiseMax(1e-30);
                         Scalar sum_u = u.sum();
                         if (sum_u > 0.0) u /= sum_u;
                         else u = mg94.pi;
@@ -919,7 +923,7 @@ public:
                 size_t k_ch = node.children.size();
                 for (size_t i = 0; i < k_ch; ++i) {
                     int32_t vid = node.children[i];
-                    Vector v_msg = U_node[uid];
+                    v_msg = U_node[uid];
                     for (size_t j = 0; j < k_ch; ++j) {
                         if (i != j) {
                             v_msg.array() *= P_D[node.children[j]].array();
@@ -929,6 +933,31 @@ public:
                     if (max_v > 0.0) v_msg /= max_v;
                     U_node[vid].noalias() = P_branches[vid].transpose() * v_msg;
                 }
+            }
+        };
+
+#ifdef _OPENMP
+        if (!omp_in_parallel() && W >= 4 && N >= 32) {
+            #pragma omp parallel
+            {
+                std::vector<Vector> D_node(num_nodes, Vector::Ones(S));
+                std::vector<Vector> P_D(num_nodes, Vector::Ones(S));
+                std::vector<Vector> U_node(num_nodes, Vector::Zero(S));
+                Vector v_msg(S);
+                #pragma omp for schedule(static)
+                for (size_t w = 0; w < W; ++w) {
+                    process_col(w, D_node, P_D, U_node, v_msg);
+                }
+            }
+        } else
+#endif
+        {
+            std::vector<Vector> D_node(num_nodes, Vector::Ones(S));
+            std::vector<Vector> P_D(num_nodes, Vector::Ones(S));
+            std::vector<Vector> U_node(num_nodes, Vector::Zero(S));
+            Vector v_msg(S);
+            for (size_t w = 0; w < W; ++w) {
+                process_col(w, D_node, P_D, U_node, v_msg);
             }
         }
     }
@@ -1275,7 +1304,9 @@ public:
         const MG94Parameters& mg_params,
         const JointAlignSettings& settings,
         std::vector<Scalar>& out_site_homology_posteriors,
-        std::vector<std::vector<TransducerTaxonResult>>& out_window_taxon_results
+        std::vector<std::vector<TransducerTaxonResult>>& out_window_taxon_results,
+        OhmicNetwork* cached_ohm = nullptr,
+        bool* cached_ohm_valid = nullptr
     ) {
         size_t C = aln.num_codons;
         size_t N = aln.num_taxa;
@@ -1309,8 +1340,16 @@ public:
         // incorporate secondary Wheatstone reticulation shunts!
         OhmicSettings ohm_s;
         ohm_s.use_hyphaeon_transformer = false;
-        OhmicNetwork ohm_net = OhmicNetwork::infer(aln, ohm_s);
+        OhmicNetwork local_ohm_net;
+        OhmicNetwork& ohm_net = (cached_ohm != nullptr) ? *cached_ohm : local_ohm_net;
+        if (cached_ohm == nullptr || cached_ohm_valid == nullptr || !(*cached_ohm_valid)) {
+            ohm_net = OhmicNetwork::infer(aln, ohm_s);
+            if (cached_ohm != nullptr && cached_ohm_valid != nullptr) {
+                *cached_ohm_valid = true;
+            }
+        }
         const Matrix* omega_ptr = (ohm_net.Omega.rows() == static_cast<Eigen::Index>(N)) ? &ohm_net.Omega : nullptr;
+        bool stage1_modified = false;
 
         // Calibrate empirical phylogenetic branch-indel parameters (lam_open, eps_ext, pi_indel) from (tree, aln)
         size_t cal_gap_codons = 0;
@@ -1624,12 +1663,18 @@ public:
                 bool any_accepted = false;
                 // Forward pass: chain_start -> ... -> chain_end
                 for (size_t wi = chain_start; wi <= chain_end; ++wi) {
-                    if (step_single_window(wi)) any_accepted = true;
+                    if (step_single_window(wi)) {
+                        any_accepted = true;
+                        stage1_modified = true;
+                    }
                 }
                 // Backward pass across overlapping tiles: chain_end - 1 -> ... -> chain_start
                 if (chain_end > chain_start) {
                     for (size_t wi = chain_end; wi > chain_start; --wi) {
-                        if (step_single_window(wi - 1)) any_accepted = true;
+                        if (step_single_window(wi - 1)) {
+                            any_accepted = true;
+                            stage1_modified = true;
+                        }
                     }
                 }
                 if (!any_accepted) break;
@@ -1696,11 +1741,15 @@ public:
             }
             if (all_gap && aln.num_codons > 1) {
                 erase_alignment_column(col);
+                stage1_modified = true;
             }
         }
 
         // Re-finalize codon alignment patterns after any Stage 1 window updates
         aln.finalize(aln.code);
+        if (stage1_modified && cached_ohm_valid != nullptr) {
+            *cached_ohm_valid = false;
+        }
         if (summaries.size() > 0 && aln.num_codons != C) {
             // Re-detect clean window coordinates on the compacted alignment so Stage 2/4 indices stay valid
             auto new_wins = detect_indel_windows(aln, settings.window_flank_codons, settings.max_window_codons);
@@ -1733,7 +1782,9 @@ public:
         Alignment& aln,
         const MG94Parameters& mg_params,
         const std::vector<WindowRealignmentSummary>& windows,
-        const JointAlignSettings& settings
+        const JointAlignSettings& settings,
+        OhmicNetwork* cached_ohm = nullptr,
+        bool* cached_ohm_valid = nullptr
     ) {
         std::vector<CoupledMoveEvent> accepted_events;
         if (!settings.enable_coupled_topology_search || aln.num_taxa < 5) return accepted_events;
@@ -1753,16 +1804,21 @@ public:
         mg94.update(mg_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
         Scalar conv = (mg94.scale_factor > 1e-12) ? (3.0 / mg94.scale_factor) : 1.0;
 
-        // Compute Foster effective resistance network on current alignment
+        // Compute Foster effective resistance network on current alignment (or reuse cached network)
         OhmicSettings ohm_s;
         ohm_s.use_hyphaeon_transformer = false;
-        OhmicNetwork net = OhmicNetwork::infer(aln, ohm_s);
+        OhmicNetwork local_net;
+        OhmicNetwork& net = (cached_ohm != nullptr) ? *cached_ohm : local_net;
+        if (cached_ohm == nullptr || cached_ohm_valid == nullptr || !(*cached_ohm_valid)) {
+            net = OhmicNetwork::infer(aln, ohm_s);
+            if (cached_ohm != nullptr && cached_ohm_valid != nullptr) {
+                *cached_ohm_valid = true;
+            }
+        }
         size_t N = aln.num_taxa;
         const Matrix* omega_ptr = (net.Omega.rows() == static_cast<Eigen::Index>(N) &&
                                    net.Omega.cols() == static_cast<Eigen::Index>(N))
                                 ? &net.Omega : nullptr;
-
-        int S = gcode.num_sense_codons;
 
         // Calibrate empirical affine indel parameters on current alignment (matching Stage 1 Phase 3)
         size_t C = aln.num_codons;
@@ -1884,21 +1940,8 @@ public:
         };
 
         auto eval_total_mg94_lnl = [&](const Tree& t_cand, const Alignment& a_cand) -> Scalar {
-            std::vector<Matrix> P_br(t_cand.num_nodes());
-            for (const auto& nd : t_cand.nodes) {
-                if (nd.id != t_cand.root_id && nd.parent_id != INVALID_INDEX) {
-                    P_br[nd.id] = mg94.transition_matrix(nd.branch_length * conv);
-                }
-            }
             std::vector<size_t> l2t = LikelihoodEngine::build_leaf_to_taxon_map(t_cand, a_cand);
-            std::vector<Vector> node_L(t_cand.num_nodes(), Vector::Zero(S));
-            std::vector<double> node_scale(t_cand.num_nodes(), 0.0);
-            Scalar total = 0.0;
-            for (const auto& pat : a_cand.patterns) {
-                total += static_cast<Scalar>(pat.weight) * FELAnalyzer::compute_pattern_log_likelihood(
-                    t_cand, pat, l2t, mg94, P_br, node_L, node_scale
-                );
-            }
+            Scalar total = LikelihoodEngine::compute_mg94_log_likelihood(t_cand, a_cand, mg94, &l2t, conv);
             for (const auto& w_sum : windows) {
                 total += eval_window_indel_lnl(t_cand, a_cand, l2t, w_sum.window.start_codon, w_sum.window.end_codon);
             }
@@ -1906,39 +1949,23 @@ public:
         };
 
         Scalar current_mg94_ll = eval_total_mg94_lnl(tree, aln);
+        EmpiricalTwoStratumModel two_stratum = EmpiricalTwoStratumModel::from_alignment(aln);
 
-        // Identify clades C_u that carry indel variation inside at least one window
-        auto compute_node_leaves = [&]() {
-            std::vector<std::vector<size_t>> nl(tree.nodes.size());
-            for (int32_t nid : tree.post_order) {
-                if (nid < 0 || static_cast<size_t>(nid) >= tree.nodes.size()) continue;
-                if (tree.nodes[nid].is_leaf) {
-                    size_t tid = LikelihoodEngine::find_taxon_index(aln, tree.nodes[nid].name);
-                    if (tid < N) nl[nid].push_back(tid);
-                } else {
-                    for (int32_t c : tree.nodes[nid].children) {
-                        if (c >= 0 && static_cast<size_t>(c) < nl.size()) {
-                            nl[nid].insert(nl[nid].end(), nl[c].begin(), nl[c].end());
-                        }
-                    }
-                }
-            }
-            return nl;
-        };
-
-        std::vector<std::vector<size_t>> node_leaves = compute_node_leaves();
+        // Identify clades C_u that carry indel variation inside at least one window using TreeEulerTour
+        TreeEngine::TreeEulerTour tour = TreeEngine::TreeEulerTour::build(tree, &aln);
 
         auto compute_candidate_clades = [&]() {
             std::vector<int32_t> cands;
             for (const auto& nd : tree.nodes) {
-                if (nd.id < 0 || static_cast<size_t>(nd.id) >= node_leaves.size()) continue;
                 if (nd.id == tree.root_id || nd.parent_id == INVALID_INDEX) continue;
-                const auto& lvs = node_leaves[nd.id];
-                if (lvs.empty() || lvs.size() > N / 2) continue;
+                size_t nl = tour.num_leaves(nd.id);
+                if (nl == 0 || nl > N / 2) continue;
+                const size_t* lvs_ptr = tour.leaves_data(nd.id);
 
-                // Check if any taxon in lvs has internal gaps in any window
+                // Check if any taxon in clade has internal gaps in any window
                 bool has_indel = false;
-                for (size_t tid : lvs) {
+                for (size_t li = 0; li < nl; ++li) {
+                    size_t tid = lvs_ptr[li];
                     if (tid >= aln.sequences.size()) continue;
                     for (const auto& w : windows) {
                         for (size_t c = w.window.start_codon; c < w.window.end_codon && c < aln.sequences[tid].codons.size(); ++c) {
@@ -1969,12 +1996,13 @@ public:
         for (size_t ci = 0; ci < max_clades_to_probe; ++ci) {
             if (ci >= candidate_clades.size()) break;
             int32_t u = candidate_clades[ci];
-            if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size() || static_cast<size_t>(u) >= node_leaves.size()) continue;
+            if (u < 0 || static_cast<size_t>(u) >= tree.nodes.size()) continue;
             if (tree.nodes[u].parent_id == INVALID_INDEX || u == tree.root_id) continue;
-            if (!TreeEngine::is_in_subtree(tree, u, tree.root_id)) continue;
+            if (!tour.is_reachable(u)) continue;
 
-            const std::vector<size_t> leaves_u = node_leaves[u];
-            if (leaves_u.empty()) continue;
+            size_t nu = tour.num_leaves(u);
+            if (nu == 0) continue;
+            std::vector<size_t> leaves_u(tour.leaves_data(u), tour.leaves_data(u) + nu);
 
             // Find top Ohmic resistance-bounded SPR targets v for clade u
             struct TargetCand {
@@ -1985,14 +2013,15 @@ public:
             for (const auto& v_nd : tree.nodes) {
                 int32_t v = v_nd.id;
                 if (v == tree.root_id || v == INVALID_INDEX || v == u) continue;
-                if (v < 0 || static_cast<size_t>(v) >= node_leaves.size()) continue;
-                if (TreeEngine::is_in_subtree(tree, v, u)) continue;
-                if (node_leaves[v].empty()) continue;
+                size_t nv = tour.num_leaves(v);
+                if (nv == 0) continue;
+                if (tour.is_in_subtree(v, u)) continue;
 
+                const size_t* lv_ptr = tour.leaves_data(v);
                 Scalar min_r = 1e9;
-                for (size_t iu = 0; iu < leaves_u.size(); iu += std::max<size_t>(1, leaves_u.size() / 2)) {
-                    for (size_t iv = 0; iv < node_leaves[v].size(); iv += std::max<size_t>(1, node_leaves[v].size() / 2)) {
-                        Scalar r = net.taxon_effective_resistance(leaves_u[iu], node_leaves[v][iv]);
+                for (size_t iu = 0; iu < nu; iu += std::max<size_t>(1, nu / 2)) {
+                    for (size_t iv = 0; iv < nv; iv += std::max<size_t>(1, nv / 2)) {
+                        Scalar r = net.taxon_effective_resistance(leaves_u[iu], lv_ptr[iv]);
                         if (r < min_r) min_r = r;
                     }
                 }
@@ -2026,11 +2055,10 @@ public:
                 // If the move is within striking distance (delta_sub > -15.0), run coupled boundary realignment
                 // on the moved clade leaves_u under the new topology cand_tree!
                 if (delta_sub > -15.0) {
-                    Alignment cand_aln = aln;
+                    std::optional<Alignment> cand_aln_opt;
                     size_t clade_realigned = 0;
 
                     if (!windows.empty()) {
-                        EmpiricalTwoStratumModel two_stratum = EmpiricalTwoStratumModel::from_alignment(cand_aln);
                         std::vector<Matrix> P_br(cand_tree.num_nodes());
                         for (const auto& nd : cand_tree.nodes) {
                             if (nd.id != cand_tree.root_id && nd.parent_id != INVALID_INDEX) {
@@ -2044,18 +2072,20 @@ public:
                             size_t W = w_end - w_start;
 
                             std::vector<std::vector<Vector>> cav;
-                            compute_window_leaf_cavities(cand_tree, cand_aln, mg94, P_br, w_start, w_end, cav, omega_ptr, conv, &two_stratum);
+                            const Alignment& cur_a = cand_aln_opt ? *cand_aln_opt : aln;
+                            compute_window_leaf_cavities(cand_tree, cur_a, mg94, P_br, w_start, w_end, cav, omega_ptr, conv, &two_stratum);
 
                             for (size_t tid : leaves_u) {
-                                if (tid >= cand_aln.sequences.size()) continue;
+                                if (tid >= cur_a.sequences.size()) continue;
                                 auto tr = solve_codon_indel_transducer_for_taxon(
-                                    cand_aln.sequences[tid], w_start, w_end, tid, cav, settings
+                                    cur_a.sequences[tid], w_start, w_end, tid, cav, settings
                                 );
                                 if (tr.changed) {
+                                    if (!cand_aln_opt) cand_aln_opt = aln;
                                     for (size_t w = 0; w < W; ++w) {
-                                        cand_aln.sequences[tid].codons[w_start + w] = tr.map_codons[w];
+                                        cand_aln_opt->sequences[tid].codons[w_start + w] = tr.map_codons[w];
                                     }
-                                    cand_aln.sequences[tid].raw_seq.replace(3 * w_start, 3 * W, tr.map_raw_subseq);
+                                    cand_aln_opt->sequences[tid].raw_seq.replace(3 * w_start, 3 * W, tr.map_raw_subseq);
                                     clade_realigned++;
                                 }
                             }
@@ -2063,25 +2093,29 @@ public:
                     }
 
                     Alignment cand_nuc_aln;
-                    if (clade_realigned > 0) {
-                        cand_aln.finalize(cand_aln.code);
-                        cand_nuc_aln = cand_aln.to_nucleotide_alignment();
+                    if (clade_realigned > 0 && cand_aln_opt) {
+                        cand_aln_opt->finalize(cand_aln_opt->code);
+                        cand_nuc_aln = cand_aln_opt->to_nucleotide_alignment();
                         TreeEngine::optimize_branches_gtr(cand_tree, cand_nuc_aln, gtr, 3, 1e-2, &local_brs);
                     }
 
-                    Scalar joint_ll = (clade_realigned > 0) ? eval_total_mg94_lnl(cand_tree, cand_aln) : sub_only_ll;
+                    Scalar joint_ll = (clade_realigned > 0 && cand_aln_opt)
+                                    ? eval_total_mg94_lnl(cand_tree, *cand_aln_opt)
+                                    : sub_only_ll;
                     Scalar delta_joint = joint_ll - current_mg94_ll;
 
                     if (delta_joint > 0.10) {
                         current_mg94_ll = joint_ll;
                         tree = std::move(cand_tree);
-                        if (clade_realigned > 0) {
-                            aln = std::move(cand_aln);
+                        if (clade_realigned > 0 && cand_aln_opt) {
+                            aln = std::move(*cand_aln_opt);
                             nuc_aln = std::move(cand_nuc_aln);
+                            two_stratum = EmpiricalTwoStratumModel::from_alignment(aln);
+                            if (cached_ohm_valid != nullptr) *cached_ohm_valid = false;
                         }
-                        node_leaves = compute_node_leaves();
+                        tour = TreeEngine::TreeEulerTour::build(tree, &aln);
                         candidate_clades = compute_candidate_clades();
-                        max_clades_to_probe = std::min<size_t>(candidate_clades.size(), 16);
+                        max_clades_to_probe = std::min<size_t>(candidate_clades.size(), clade_cap);
                         CoupledMoveEvent ev;
                         ev.move_type = "Coupled_SPR";
                         ev.clade_node_id = u;
@@ -2971,6 +3005,8 @@ public:
                 "Inside-Outside EM • Ancestral Codon Profile Transducer"
             );
         }
+        OhmicNetwork cached_ohm;
+        bool cached_ohm_valid = false;
         std::vector<std::vector<TransducerTaxonResult>> window_taxon_results;
         res.windows = run_stage1_window_realignment(
             res.map_alignment,
@@ -2978,7 +3014,9 @@ public:
             mg_params,
             settings,
             res.site_homology_posteriors,
-            window_taxon_results
+            window_taxon_results,
+            &cached_ohm,
+            &cached_ohm_valid
         );
 
         for (const auto& w : res.windows) {
@@ -3021,7 +3059,9 @@ public:
             res.map_alignment,
             mg_params,
             res.windows,
-            settings
+            settings,
+            &cached_ohm,
+            &cached_ohm_valid
         );
         res.total_coupled_moves_accepted = res.coupled_moves.size();
 
@@ -3100,7 +3140,11 @@ public:
         {
             OhmicSettings ohm_s;
             ohm_s.use_hyphaeon_transformer = false;
-            res.ohmic_network = OhmicNetwork::infer(res.map_alignment, ohm_s);
+            if (cached_ohm_valid && !cached_ohm.backbone_tree.nodes.empty()) {
+                res.ohmic_network = std::move(cached_ohm);
+            } else {
+                res.ohmic_network = OhmicNetwork::infer(res.map_alignment, ohm_s);
+            }
             res.ohmic_network.backbone_tree = res.optimized_tree;
             res.ohmic_network.collapsed_tree = res.optimized_tree;
             OhmicNetwork::rebuild_bridges(res.ohmic_network, res.map_alignment, ohm_s);
@@ -3352,7 +3396,9 @@ public:
 
             // Build symmetric sparse adjacency list (all taxon-landmark edges + top knn_degree k-mer neighbors per taxon)
             std::vector<std::vector<size_t>> knn_lists(N);
-            #pragma omp parallel for schedule(static)
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(!omp_in_parallel() && N >= 32)
+#endif
             for (size_t u = 0; u < N; ++u) {
                 std::vector<std::pair<Scalar, size_t>> cand;
                 cand.reserve(N);
@@ -3372,6 +3418,15 @@ public:
                 }
             }
 
+            std::vector<std::vector<size_t>> rev_knn(N);
+            for (size_t v = 0; v < N; ++v) {
+                for (size_t w : knn_lists[v]) {
+                    if (v > w) {
+                        rev_knn[w].push_back(v);
+                    }
+                }
+            }
+
             for (size_t u = 0; u < N; ++u) {
                 if (g.is_landmark[u]) {
                     for (size_t v = u + 1; v < N; ++v) {
@@ -3385,10 +3440,8 @@ public:
                     for (size_t v : knn_lists[u]) {
                         if (v > u) nbrs.push_back(v);
                     }
-                    for (size_t v = u + 1; v < N; ++v) {
-                        for (size_t w : knn_lists[v]) {
-                            if (w == u) { nbrs.push_back(v); break; }
-                        }
+                    if (!rev_knn[u].empty()) {
+                        nbrs.insert(nbrs.end(), rev_knn[u].begin(), rev_knn[u].end());
                     }
                     std::sort(nbrs.begin(), nbrs.end());
                     nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
@@ -3851,14 +3904,15 @@ public:
             lm_graph = LandmarkKmerGraph::build(taxon_codons, *gcode, 8);
         }
 
-        Matrix D_tot  = Matrix::Zero(N, N);
         Matrix D_syn  = Matrix::Zero(N, N);
         Matrix D_ns   = Matrix::Zero(N, N);
         Matrix D_tn93 = Matrix::Zero(N, N);
         Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic> pair_eval =
             Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic>::Zero(N, N);
 
-        #pragma omp parallel for schedule(dynamic)
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel() && N >= 16)
+#endif
         for (size_t i = 0; i < N; ++i) {
             const auto& seq_i = taxon_codons[i];
             size_t Li = seq_i.size();
@@ -3872,7 +3926,6 @@ public:
                     );
                     Eigen::Index ii = static_cast<Eigen::Index>(i);
                     Eigen::Index jj = static_cast<Eigen::Index>(j);
-                    D_tot(ii, jj)  = D_tot(jj, ii)  = tr.d_tot;
                     D_syn(ii, jj)  = D_syn(jj, ii)  = tr.d_syn;
                     D_ns(ii, jj)   = D_ns(jj, ii)   = tr.d_ns;
                     D_tn93(ii, jj) = D_tn93(jj, ii) = tr.d_tn93;
@@ -3889,7 +3942,6 @@ public:
                     );
                     Eigen::Index ii = static_cast<Eigen::Index>(i);
                     Eigen::Index jj = static_cast<Eigen::Index>(j);
-                    D_tot(ii, jj)  = D_tot(jj, ii)  = tr.d_tot;
                     D_syn(ii, jj)  = D_syn(jj, ii)  = tr.d_syn;
                     D_ns(ii, jj)   = D_ns(jj, ii)   = tr.d_ns;
                     D_tn93(ii, jj) = D_tn93(jj, ii) = tr.d_tn93;
@@ -4027,16 +4079,8 @@ public:
             Matrix L_af = Matrix(deg_af.asDiagonal()) - W_af;
             L_af = 0.5 * (L_af + L_af.transpose());
 
-            Eigen::SelfAdjointEigenSolver<Matrix> eig_af(L_af);
-            if (eig_af.info() == Eigen::Success) {
-                const Vector& ev = eig_af.eigenvalues();
-                const Matrix& evec = eig_af.eigenvectors();
-                Matrix L_pinv = Matrix::Zero(N, N);
-                for (Eigen::Index m = 0; m < ev.size(); ++m) {
-                    if (ev(m) > 1e-10) {
-                        L_pinv.noalias() += (1.0 / ev(m)) * (evec.col(m) * evec.col(m).transpose());
-                    }
-                }
+            Matrix L_pinv = Matrix::Zero(N, N);
+            if (OhmicNetwork::compute_connected_laplacian_pinv(L_af, L_pinv)) {
                 for (size_t i = 0; i < N; ++i) {
                     for (size_t j = i + 1; j < N; ++j) {
                         Eigen::Index ii = static_cast<Eigen::Index>(i);
@@ -4067,16 +4111,8 @@ public:
             Matrix L_lm = Matrix(deg_lm.asDiagonal()) - W_lm;
             L_lm = 0.5 * (L_lm + L_lm.transpose());
             Matrix Omega_lm = Matrix::Zero(K, K);
-            Eigen::SelfAdjointEigenSolver<Matrix> eig_lm(L_lm);
-            if (eig_lm.info() == Eigen::Success) {
-                const Vector& ev = eig_lm.eigenvalues();
-                const Matrix& evec = eig_lm.eigenvectors();
-                Matrix L_pinv = Matrix::Zero(K, K);
-                for (Eigen::Index m = 0; m < ev.size(); ++m) {
-                    if (ev(m) > 1e-10) {
-                        L_pinv.noalias() += (1.0 / ev(m)) * (evec.col(m) * evec.col(m).transpose());
-                    }
-                }
+            Matrix L_pinv = Matrix::Zero(K, K);
+            if (OhmicNetwork::compute_connected_laplacian_pinv(L_lm, L_pinv)) {
                 for (size_t a = 0; a < K; ++a) {
                     for (size_t b = a + 1; b < K; ++b) {
                         Eigen::Index ea = static_cast<Eigen::Index>(a);
@@ -4171,7 +4207,7 @@ public:
         //    tax_pos stores sparse (taxon_idx, codon_pos) pairs for leaves in clade v so memory is O(L * N)
         //    rather than O(L * N^2), and child profiles are released immediately upon parent merge.
         struct NodeProfile {
-            std::vector<Vector> L;                                         // Felsenstein partial likelihoods \ell_c^{(v)}, size L_v x S
+            Matrix L;                                                      // Felsenstein partial likelihoods \ell_c^{(v)}, S x L_v
             std::vector<Scalar> occupancy;                                 // clade column occupancy o_c^{(v)} in (0, 1]
             std::vector<std::vector<std::pair<uint32_t, int32_t>>> tax_pos; // sparse (taxon_idx, codon_pos) per column
             size_t num_leaves = 0;
@@ -4188,37 +4224,31 @@ public:
         // the marginal likelihood ratio of homologous origin (single ancestor s ~ \pi at u) vs. independent
         // origins (s_L ~ \pi, s_R ~ \pi) is simply \sum_s \pi_s L_{i,s}^{(L)} L_{j,s}^{(R)}.
         const Scalar eps_floor = settings.transducer_laplace_floor;
-        auto homology_bayes_factor = [&](const Vector& L_left, const Vector& L_right) -> Scalar {
-            Scalar bf = 0.0;
-            for (int s = 0; s < S; ++s) {
-                bf += pi_codon(s) * L_left(s) * L_right(s);
-            }
-            return bf;
-        };
 
         auto align_two_profiles = [&](const NodeProfile& left, Scalar bl_left,
                                       const NodeProfile& right, Scalar bl_right) -> NodeProfile {
-            size_t L1 = left.L.size();
-            size_t L2 = right.L.size();
+            size_t L1 = static_cast<size_t>(left.L.cols());
+            size_t L2 = static_cast<size_t>(right.L.cols());
             if (L1 == 0) return right;
             if (L2 == 0) return left;
 
             Matrix P1 = branch_transition_matrix(bl_left);
             Matrix P2 = branch_transition_matrix(bl_right);
 
-            // Forward ancestor-to-child Felsenstein conditional likelihood vectors at parent u:
-            //   L1_fwd[i](s) = \sum_{x=1}^S P_{s,x}(t_L) \ell_{i,x}^{(L)}
-            //   L2_fwd[j](s) = \sum_{y=1}^S P_{s,y}(t_R) \ell_{j,y}^{(R)}
-            std::vector<Vector> L1_fwd(L1), L2_fwd(L2);
+            // Forward ancestor-to-child Felsenstein conditional likelihood matrices (S x L1, S x L2) via BLAS dgemm:
+            //   L1_fwd.col(i) = P(t_L) * left.L.col(i) / (pi^T * ...)
+            //   L2_fwd.col(j) = P(t_R) * right.L.col(j) / (pi^T * ...)
+            Matrix L1_fwd = P1 * left.L;
+            Matrix L2_fwd = P2 * right.L;
+            Eigen::Matrix<Scalar, 1, Eigen::Dynamic> z1 = pi_codon.transpose() * L1_fwd;
             for (size_t i = 0; i < L1; ++i) {
-                L1_fwd[i] = P1 * left.L[i];
-                Scalar z1 = pi_codon.dot(L1_fwd[i]);
-                if (z1 > 0.0) L1_fwd[i] /= z1;
+                Eigen::Index ei = static_cast<Eigen::Index>(i);
+                if (z1(ei) > 0.0) L1_fwd.col(ei) /= z1(ei);
             }
+            Eigen::Matrix<Scalar, 1, Eigen::Dynamic> z2 = pi_codon.transpose() * L2_fwd;
             for (size_t j = 0; j < L2; ++j) {
-                L2_fwd[j] = P2 * right.L[j];
-                Scalar z2 = pi_codon.dot(L2_fwd[j]);
-                if (z2 > 0.0) L2_fwd[j] /= z2;
+                Eigen::Index ej = static_cast<Eigen::Index>(j);
+                if (z2(ej) > 0.0) L2_fwd.col(ej) /= z2(ej);
             }
 
             // 3-State Affine Pair-HMM Codon Transducer (Gotoh's algorithm):
@@ -4233,13 +4263,15 @@ public:
             const bool use_corridor = (std::min(L1, L2) > settings.subquadratic_length_threshold);
             std::vector<size_t> row_lo(L1 + 1, 0), row_hi(L1 + 1, L2);
             if (use_corridor) {
-                auto modal_aa = [&](const std::vector<Vector>& L_prof) -> std::vector<int> {
-                    std::vector<int> res(L_prof.size(), -1);
-                    for (size_t k = 0; k < L_prof.size(); ++k) {
+                auto modal_aa = [&](const Matrix& L_prof) -> std::vector<int> {
+                    size_t n_cols = static_cast<size_t>(L_prof.cols());
+                    std::vector<int> res(n_cols, -1);
+                    for (size_t k = 0; k < n_cols; ++k) {
                         int best_s = -1;
                         Scalar best_w = -1.0;
+                        Eigen::Index ek = static_cast<Eigen::Index>(k);
                         for (int s = 0; s < S; ++s) {
-                            Scalar w = pi_codon(s) * L_prof[k](s);
+                            Scalar w = pi_codon(s) * L_prof(s, ek);
                             if (w > best_w) { best_w = w; best_s = s; }
                         }
                         if (best_s >= 0) {
@@ -4398,62 +4430,82 @@ public:
                 bt_D_buf[idx] = (j == 1) ? 0 : 2;
             }
 
-            for (size_t i = 1; i <= L1; ++i) {
-                size_t j_start = std::max<size_t>(1, row_lo[i]);
-                size_t j_end   = row_hi[i];
-                Scalar occ_L = std::max<Scalar>(0.50, left.occupancy[i - 1]);
-                Scalar eff_open_I = g_open * occ_L;
-                Scalar eff_ext_I  = g_ext  * occ_L;
-                for (size_t j = j_start; j <= j_end; ++j) {
-                    size_t idx = cell_idx(i, j);
-                    // 1. State I: align left[i-1] to gap, weighted by clade occupancy o_i^(L) (floored at 0.50)
-                    if (in_band(i - 1, j)) {
-                        Scalar i_from_m = get_M(i - 1, j) - eff_open_I;
-                        Scalar i_from_i = get_I(i - 1, j) - eff_ext_I;
-                        if (i_from_m >= i_from_i) {
-                            dp_I_buf[idx] = i_from_m;
-                            bt_I_buf[idx] = 0;
-                        } else {
-                            dp_I_buf[idx] = i_from_i;
-                            bt_I_buf[idx] = 1;
-                        }
+            Matrix L1_pi = pi_codon.asDiagonal() * L1_fwd;
+            Matrix BF_blk;
+            for (size_t r0 = 1; r0 <= L1; r0 += 64) {
+                size_t r1 = std::min(L1, r0 + 63);
+                size_t c_min = L2 + 1, c_max = 0;
+                for (size_t i = r0; i <= r1; ++i) {
+                    size_t js = std::max<size_t>(1, row_lo[i]);
+                    size_t je = row_hi[i];
+                    if (js <= je) {
+                        if (js < c_min) c_min = js;
+                        if (je > c_max) c_max = je;
                     }
+                }
+                if (c_min <= c_max) {
+                    BF_blk.noalias() =
+                        L1_pi.middleCols(static_cast<Eigen::Index>(r0 - 1), static_cast<Eigen::Index>(r1 - r0 + 1)).transpose() *
+                        L2_fwd.middleCols(static_cast<Eigen::Index>(c_min - 1), static_cast<Eigen::Index>(c_max - c_min + 1));
+                }
 
-                    // 2. State D: align right[j-1] to gap, weighted by clade occupancy o_j^(R) (floored at 0.50)
-                    if (in_band(i, j - 1)) {
-                        Scalar occ_R = std::max<Scalar>(0.50, right.occupancy[j - 1]);
-                        Scalar eff_open_D = g_open * occ_R;
-                        Scalar eff_ext_D  = g_ext  * occ_R;
-                        Scalar d_from_m = get_M(i, j - 1) - eff_open_D;
-                        Scalar d_from_d = get_D(i, j - 1) - eff_ext_D;
-                        if (d_from_m >= d_from_d) {
-                            dp_D_buf[idx] = d_from_m;
-                            bt_D_buf[idx] = 0;
-                        } else {
-                            dp_D_buf[idx] = d_from_d;
-                            bt_D_buf[idx] = 2;
+                for (size_t i = r0; i <= r1; ++i) {
+                    size_t j_start = std::max<size_t>(1, row_lo[i]);
+                    size_t j_end   = row_hi[i];
+                    Scalar occ_L = std::max<Scalar>(0.50, left.occupancy[i - 1]);
+                    Scalar eff_open_I = g_open * occ_L;
+                    Scalar eff_ext_I  = g_ext  * occ_L;
+                    for (size_t j = j_start; j <= j_end; ++j) {
+                        size_t idx = cell_idx(i, j);
+                        // 1. State I: align left[i-1] to gap, weighted by clade occupancy o_i^(L) (floored at 0.50)
+                        if (in_band(i - 1, j)) {
+                            Scalar i_from_m = get_M(i - 1, j) - eff_open_I;
+                            Scalar i_from_i = get_I(i - 1, j) - eff_ext_I;
+                            if (i_from_m >= i_from_i) {
+                                dp_I_buf[idx] = i_from_m;
+                                bt_I_buf[idx] = 0;
+                            } else {
+                                dp_I_buf[idx] = i_from_i;
+                                bt_I_buf[idx] = 1;
+                            }
                         }
-                    }
 
-                    // 3. State M: homologous Match of left[i-1] and right[j-1]
-                    if (in_band(i - 1, j - 1)) {
-                        Scalar bf = homology_bayes_factor(L1_fwd[i - 1], L2_fwd[j - 1]);
-                        Scalar emit = std::log(std::max<Scalar>(1e-4, bf + eps_floor));
-                        Scalar m0 = get_M(i - 1, j - 1);
-                        Scalar m1 = get_I(i - 1, j - 1);
-                        Scalar m2 = get_D(i - 1, j - 1);
-                        Scalar best_m = m0;
-                        uint8_t best_bt = 0;
-                        if (m1 > best_m) {
-                            best_m = m1;
-                            best_bt = 1;
+                        // 2. State D: align right[j-1] to gap, weighted by clade occupancy o_j^(R) (floored at 0.50)
+                        if (in_band(i, j - 1)) {
+                            Scalar occ_R = std::max<Scalar>(0.50, right.occupancy[j - 1]);
+                            Scalar eff_open_D = g_open * occ_R;
+                            Scalar eff_ext_D  = g_ext  * occ_R;
+                            Scalar d_from_m = get_M(i, j - 1) - eff_open_D;
+                            Scalar d_from_d = get_D(i, j - 1) - eff_ext_D;
+                            if (d_from_m >= d_from_d) {
+                                dp_D_buf[idx] = d_from_m;
+                                bt_D_buf[idx] = 0;
+                            } else {
+                                dp_D_buf[idx] = d_from_d;
+                                bt_D_buf[idx] = 2;
+                            }
                         }
-                        if (m2 > best_m) {
-                            best_m = m2;
-                            best_bt = 2;
+
+                        // 3. State M: homologous Match of left[i-1] and right[j-1]
+                        if (in_band(i - 1, j - 1)) {
+                            Scalar bf = BF_blk(static_cast<Eigen::Index>(i - r0), static_cast<Eigen::Index>(j - c_min));
+                            Scalar emit = std::log(std::max<Scalar>(1e-4, bf + eps_floor));
+                            Scalar m0 = get_M(i - 1, j - 1);
+                            Scalar m1 = get_I(i - 1, j - 1);
+                            Scalar m2 = get_D(i - 1, j - 1);
+                            Scalar best_m = m0;
+                            uint8_t best_bt = 0;
+                            if (m1 > best_m) {
+                                best_m = m1;
+                                best_bt = 1;
+                            }
+                            if (m2 > best_m) {
+                                best_m = m2;
+                                best_bt = 2;
+                            }
+                            dp_M_buf[idx] = best_m + emit;
+                            bt_M_buf[idx] = best_bt;
                         }
-                        dp_M_buf[idx] = best_m + emit;
-                        bt_M_buf[idx] = best_bt;
                     }
                 }
             }
@@ -4500,22 +4552,26 @@ public:
             NodeProfile parent;
             parent.num_leaves = left.num_leaves + right.num_leaves;
             size_t L_new = path.size();
-            parent.L.resize(L_new);
+            parent.L.resize(S, static_cast<Eigen::Index>(L_new));
             parent.occupancy.resize(L_new);
             parent.tax_pos.resize(L_new);
 
             Scalar w_left = static_cast<Scalar>(left.num_leaves) / static_cast<Scalar>(parent.num_leaves);
             Scalar w_right = static_cast<Scalar>(right.num_leaves) / static_cast<Scalar>(parent.num_leaves);
 
+            Vector prod_buf(S);
             for (size_t col = 0; col < L_new; ++col) {
                 const auto& st = path[col];
+                Eigen::Index ecol = static_cast<Eigen::Index>(col);
                 if (st.op == 0) {
-                    Vector prod = L1_fwd[st.i].cwiseProduct(L2_fwd[st.j]);
-                    Scalar bf = pi_codon.dot(prod);
+                    Eigen::Index ei = static_cast<Eigen::Index>(st.i);
+                    Eigen::Index ej = static_cast<Eigen::Index>(st.j);
+                    prod_buf.noalias() = L1_fwd.col(ei).cwiseProduct(L2_fwd.col(ej));
+                    Scalar bf = pi_codon.dot(prod_buf);
                     if (bf > 1e-12) {
-                        parent.L[col] = prod / bf;
+                        parent.L.col(ecol).noalias() = prod_buf / bf;
                     } else {
-                        parent.L[col] = w_left * L1_fwd[st.i] + w_right * L2_fwd[st.j];
+                        parent.L.col(ecol).noalias() = w_left * L1_fwd.col(ei) + w_right * L2_fwd.col(ej);
                     }
                     parent.occupancy[col] = w_left * left.occupancy[st.i] + w_right * right.occupancy[st.j];
                     const auto& l_tp = left.tax_pos[st.i];
@@ -4525,11 +4581,11 @@ public:
                     out_tp.insert(out_tp.end(), l_tp.begin(), l_tp.end());
                     out_tp.insert(out_tp.end(), r_tp.begin(), r_tp.end());
                 } else if (st.op == 1) {
-                    parent.L[col] = L1_fwd[st.i];
+                    parent.L.col(ecol) = L1_fwd.col(static_cast<Eigen::Index>(st.i));
                     parent.occupancy[col] = w_left * left.occupancy[st.i];
                     parent.tax_pos[col] = left.tax_pos[st.i];
                 } else {
-                    parent.L[col] = L2_fwd[st.j];
+                    parent.L.col(ecol) = L2_fwd.col(static_cast<Eigen::Index>(st.j));
                     parent.occupancy[col] = w_right * right.occupancy[st.j];
                     parent.tax_pos[col] = right.tax_pos[st.j];
                 }
@@ -4546,7 +4602,7 @@ public:
                 size_t m = taxon_codons[tid].size();
                 NodeProfile lp;
                 lp.num_leaves = 1;
-                lp.L.resize(m);
+                lp.L = Matrix::Ones(S, static_cast<Eigen::Index>(m));
                 lp.occupancy.assign(m, 1.0);
                 lp.tax_pos.resize(m);
                 for (size_t k = 0; k < m; ++k) {
@@ -4555,10 +4611,9 @@ public:
                     if (sc >= 0 && sc < S) {
                         // Standard Felsenstein leaf conditional likelihood \ell_{k,x}^{(t)} = I[x == sc] / \pi_{sc}
                         // normalized by the marginal equilibrium probability \pi_{sc} so \sum_x \pi_x \ell_{k,x}^{(t)} = 1.
-                        lp.L[k] = Vector::Zero(S);
-                        lp.L[k](sc) = 1.0 / std::max<Scalar>(1e-8, pi_codon(sc));
-                    } else {
-                        lp.L[k] = Vector::Ones(S);
+                        Eigen::Index ek = static_cast<Eigen::Index>(k);
+                        lp.L.col(ek).setZero();
+                        lp.L(sc, ek) = 1.0 / std::max<Scalar>(1e-8, pi_codon(sc));
                     }
                 }
                 profiles[nid] = std::move(lp);
@@ -4581,7 +4636,8 @@ public:
         NodeProfile root_prof = std::move(profiles[guide_tree.root_id]);
         std::vector<NodeProfile>().swap(profiles);
 
-        size_t C_total = root_prof.L.size();
+        size_t C_total = static_cast<size_t>(root_prof.L.cols());
+        root_prof.L.resize(0, 0);
 
         Alignment de_novo_aln;
         {
@@ -5509,44 +5565,62 @@ public:
                 }
             }
 
-            #pragma omp parallel
+            auto run_sparse_edge = [&](size_t e,
+                                       std::vector<Scalar>& prev_M, std::vector<Scalar>& curr_M,
+                                       std::vector<Scalar>& prev_D, std::vector<Scalar>& curr_D,
+                                       std::vector<size_t>& prev_id_M, std::vector<size_t>& curr_id_M,
+                                       std::vector<size_t>& prev_id_D, std::vector<size_t>& curr_id_D) {
+                size_t a = sparse_edges[e].first;
+                size_t b = sparse_edges[e].second;
+                const auto& seq_i = cand_codons[a];
+                const auto& seq_j = cand_codons[b];
+                size_t Li = seq_i.size();
+                size_t Lj = seq_j.size();
+                if (Li == 0 || Lj == 0) return;
+
+                auto [norm_dp, aa_id] = run_semiglobal_banded_dp_pair(
+                    seq_i, seq_j, *gcode, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                Scalar L_eff = std::max<Scalar>(1.0, static_cast<Scalar>(std::min(Li, Lj)));
+
+                Scalar p0_ab = lm_graph.expected_aa_identity(a, b);
+                Scalar mu_id = std::clamp<Scalar>(p0_ab + c_id_hat / std::sqrt(L_eff), 0.04, 0.90);
+                Scalar mu_dp = mu_dp_hat;
+
+                Scalar p_clamped = std::clamp<Scalar>(mu_id, 0.05, 0.95);
+                Scalar var_id_reg = (17.0 / 16.0) * (p_clamped * (1.0 - p_clamped)) / L_eff;
+                Scalar var_dp_reg = (17.0 / 16.0) * (0.35 * 0.35) / L_eff;
+
+                Scalar z_id = (aa_id - mu_id) / std::max<Scalar>(1e-4, std::sqrt(var_id_reg));
+                Scalar z_dp = (norm_dp - mu_dp) / std::max<Scalar>(1e-4, std::sqrt(var_dp_reg));
+                Scalar z_comb = 0.65 * z_id + 0.35 * z_dp;
+
+                Eigen::Index ea = static_cast<Eigen::Index>(a);
+                Eigen::Index eb = static_cast<Eigen::Index>(b);
+                Z_mat(ea, eb) = Z_mat(eb, ea) = z_comb;
+                ID_mat(ea, eb) = ID_mat(eb, ea) = aa_id;
+                DP_mat(ea, eb) = DP_mat(eb, ea) = norm_dp;
+                MuID_mat(ea, eb) = MuID_mat(eb, ea) = mu_id;
+                eval_mask(ea, eb) = eval_mask(eb, ea) = 1;
+            };
+
+#ifdef _OPENMP
+            if (!omp_in_parallel() && sparse_edges.size() >= 16) {
+                #pragma omp parallel
+                {
+                    std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
+                    std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
+                    #pragma omp for schedule(dynamic, 16)
+                    for (size_t e = 0; e < sparse_edges.size(); ++e) {
+                        run_sparse_edge(e, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                    }
+                }
+            } else
+#endif
             {
                 std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
                 std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
-
-                #pragma omp for schedule(dynamic, 16)
                 for (size_t e = 0; e < sparse_edges.size(); ++e) {
-                    size_t a = sparse_edges[e].first;
-                    size_t b = sparse_edges[e].second;
-                    const auto& seq_i = cand_codons[a];
-                    const auto& seq_j = cand_codons[b];
-                    size_t Li = seq_i.size();
-                    size_t Lj = seq_j.size();
-                    if (Li == 0 || Lj == 0) continue;
-
-                    auto [norm_dp, aa_id] = run_semiglobal_banded_dp_pair(
-                        seq_i, seq_j, *gcode, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
-                    Scalar L_eff = std::max<Scalar>(1.0, static_cast<Scalar>(std::min(Li, Lj)));
-
-                    Scalar p0_ab = lm_graph.expected_aa_identity(a, b);
-                    Scalar mu_id = std::clamp<Scalar>(p0_ab + c_id_hat / std::sqrt(L_eff), 0.04, 0.90);
-                    Scalar mu_dp = mu_dp_hat;
-
-                    Scalar p_clamped = std::clamp<Scalar>(mu_id, 0.05, 0.95);
-                    Scalar var_id_reg = (17.0 / 16.0) * (p_clamped * (1.0 - p_clamped)) / L_eff;
-                    Scalar var_dp_reg = (17.0 / 16.0) * (0.35 * 0.35) / L_eff;
-
-                    Scalar z_id = (aa_id - mu_id) / std::max<Scalar>(1e-4, std::sqrt(var_id_reg));
-                    Scalar z_dp = (norm_dp - mu_dp) / std::max<Scalar>(1e-4, std::sqrt(var_dp_reg));
-                    Scalar z_comb = 0.65 * z_id + 0.35 * z_dp;
-
-                    Eigen::Index ea = static_cast<Eigen::Index>(a);
-                    Eigen::Index eb = static_cast<Eigen::Index>(b);
-                    Z_mat(ea, eb) = Z_mat(eb, ea) = z_comb;
-                    ID_mat(ea, eb) = ID_mat(eb, ea) = aa_id;
-                    DP_mat(ea, eb) = DP_mat(eb, ea) = norm_dp;
-                    MuID_mat(ea, eb) = MuID_mat(eb, ea) = mu_id;
-                    eval_mask(ea, eb) = eval_mask(eb, ea) = 1;
+                    run_sparse_edge(e, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
                 }
             }
         }

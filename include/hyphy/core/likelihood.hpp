@@ -318,7 +318,8 @@ public:
         const Tree& tree,
         const Alignment& aln,
         const GTRMatrix& gtr_model,
-        const std::vector<size_t>* custom_leaf_to_taxon = nullptr
+        const std::vector<size_t>* custom_leaf_to_taxon = nullptr,
+        Scalar branch_scale = 1.0
     ) {
         size_t num_nodes = tree.num_nodes();
         size_t num_patterns = aln.patterns.size();
@@ -327,7 +328,7 @@ public:
         std::vector<Matrix4> P_branches(num_nodes, Matrix4::Identity());
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id) {
-                P_branches[node.id] = gtr_model.transition_matrix(node.branch_length);
+                P_branches[node.id] = gtr_model.transition_matrix(node.branch_length * branch_scale);
             }
         }
 
@@ -338,7 +339,7 @@ public:
             for (size_t k = 0; k < tree.bridges.size(); ++k) {
                 for (int r = 0; r < 3; ++r) {
                     if (tree.bridges[k].weights[r] > 0.0 || r == 0) {
-                        P_bridges[k][r] = gtr_model.transition_matrix(tree.bridges[k].branch_lengths[r]);
+                        P_bridges[k][r] = gtr_model.transition_matrix(tree.bridges[k].branch_lengths[r] * branch_scale);
                     } else {
                         P_bridges[k][r] = Matrix4::Identity();
                     }
@@ -356,33 +357,49 @@ public:
         int n_threads = optimal_omp_threads(num_patterns, 32);
         (void)n_threads;
 
-        #pragma omp parallel num_threads(n_threads)
-        {
+        auto eval_gtr_pat = [&](size_t p, std::vector<Vector4>& node_L, std::vector<double>& node_log_scale) -> Scalar {
+            const auto& pattern = aln.patterns[p];
+
+            for (int32_t node_id : tree.post_order) {
+                const auto& node = tree.nodes[node_id];
+
+                if (node.is_leaf) {
+                    size_t t_idx = leaf_to_taxon[node_id];
+                    init_leaf_likelihood(pattern, t_idx, 4, node_L[node_id]);
+                    node_log_scale[node_id] = 0.0;
+                } else {
+                    double child_scale_sum = 0.0;
+                    tree.eval_internal_node(node_id, P_branches, node_L, node_log_scale, node_L[node_id], child_scale_sum, p_bridges_ptr);
+                    node_log_scale[node_id] = child_scale_sum;
+                }
+            }
+
+            Scalar pattern_likelihood = gtr_model.pi.dot(node_L[tree.root_id]);
+            if (pattern_likelihood > 0.0) {
+                return pattern.weight * (std::log(pattern_likelihood) + node_log_scale[tree.root_id]);
+            }
+            return pattern.weight * (-1e20);
+        };
+
+#ifdef _OPENMP
+        const bool already_in_parallel = (omp_in_parallel() != 0);
+#else
+        const bool already_in_parallel = true;
+#endif
+        if (already_in_parallel || n_threads <= 1) {
             std::vector<Vector4> node_L(num_nodes);
             std::vector<double> node_log_scale(num_nodes, 0.0);
-            #pragma omp for schedule(static)
             for (size_t p = 0; p < num_patterns; ++p) {
-                const auto& pattern = aln.patterns[p];
-
-                for (int32_t node_id : tree.post_order) {
-                    const auto& node = tree.nodes[node_id];
-
-                    if (node.is_leaf) {
-                        size_t t_idx = leaf_to_taxon[node_id];
-                        init_leaf_likelihood(pattern, t_idx, 4, node_L[node_id]);
-                        node_log_scale[node_id] = 0.0;
-                    } else {
-                        double child_scale_sum = 0.0;
-                        tree.eval_internal_node(node_id, P_branches, node_L, node_log_scale, node_L[node_id], child_scale_sum, p_bridges_ptr);
-                        node_log_scale[node_id] = child_scale_sum;
-                    }
-                }
-
-                Scalar pattern_likelihood = gtr_model.pi.dot(node_L[tree.root_id]);
-                if (pattern_likelihood > 0.0) {
-                    pattern_ll[p] = pattern.weight * (std::log(pattern_likelihood) + node_log_scale[tree.root_id]);
-                } else {
-                    pattern_ll[p] = pattern.weight * (-1e20);
+                pattern_ll[p] = eval_gtr_pat(p, node_L, node_log_scale);
+            }
+        } else {
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<Vector4> node_L(num_nodes);
+                std::vector<double> node_log_scale(num_nodes, 0.0);
+                #pragma omp for schedule(static)
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    pattern_ll[p] = eval_gtr_pat(p, node_L, node_log_scale);
                 }
             }
         }

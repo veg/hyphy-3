@@ -283,12 +283,19 @@ public:
 
             if (!node.is_leaf && !node.children.empty()) {
                 size_t n_ch = node.children.size();
+                std::vector<Vector4> u_parent(num_patterns);
+                if (uid == curr_tree.root_id) {
+                    for (size_t p = 0; p < num_patterns; ++p) u_parent[p] = gtr.pi;
+                } else {
+                    const Matrix4 P_T = P_branch[uid].transpose();
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        u_parent[p] = P_T * U[uid][p];
+                    }
+                }
                 for (size_t i = 0; i < n_ch; ++i) {
                     int32_t cid = node.children[i];
                     for (size_t p = 0; p < num_patterns; ++p) {
-                        Vector4 u_c = (uid == curr_tree.root_id)
-                            ? gtr.pi
-                            : (P_branch[uid].transpose() * U[uid][p]);
+                        Vector4 u_c = u_parent[p];
                         for (size_t j = 0; j < n_ch; ++j) {
                             if (j != i) {
                                 u_c.array() *= P_D[node.children[j]][p].array();
@@ -296,8 +303,10 @@ public:
                                 if (mx_j > 0.0 && mx_j < 1e-100) u_c /= mx_j;
                             }
                         }
-                        Scalar mx = u_c.maxCoeff();
-                        if (mx > 0.0 && mx < 1e-100) u_c /= mx;
+                        if (n_ch == 1) {
+                            Scalar mx = u_c.maxCoeff();
+                            if (mx > 0.0 && mx < 1e-100) u_c /= mx;
+                        }
                         U[cid][p] = u_c;
                     }
                     dfs(cid);
@@ -608,12 +617,19 @@ public:
 
             // 2. Propagate U[cid] and recurse into child subtrees
             size_t n_ch = curr_tree.nodes[pid].children.size();
+            std::vector<Vector4> u_parent(num_patterns);
+            if (pid == curr_tree.root_id) {
+                for (size_t p = 0; p < num_patterns; ++p) u_parent[p] = gtr.pi;
+            } else {
+                const Matrix4 P_T = P_branch[pid].transpose();
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    u_parent[p] = P_T * U[pid][p];
+                }
+            }
             for (size_t i = 0; i < n_ch; ++i) {
                 int32_t cid = curr_tree.nodes[pid].children[i];
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    Vector4 u_c = (pid == curr_tree.root_id)
-                        ? gtr.pi
-                        : (P_branch[pid].transpose() * U[pid][p]);
+                    Vector4 u_c = u_parent[p];
                     for (size_t j = 0; j < n_ch; ++j) {
                         if (j != i) {
                             u_c.array() *= P_D[curr_tree.nodes[pid].children[j]][p].array();
@@ -621,8 +637,10 @@ public:
                             if (mx_j > 0.0 && mx_j < 1e-100) u_c /= mx_j;
                         }
                     }
-                    Scalar mx = u_c.maxCoeff();
-                    if (mx > 0.0 && mx < 1e-100) u_c /= mx;
+                    if (n_ch == 1) {
+                        Scalar mx = u_c.maxCoeff();
+                        if (mx > 0.0 && mx < 1e-100) u_c /= mx;
+                    }
                     U[cid][p] = u_c;
                 }
                 dfs_nni(cid);
@@ -690,13 +708,7 @@ public:
 
         // Stage 1: Scale factor optimization
         auto scale_obj = [&](Scalar s) -> Scalar {
-            Tree t_scale = curr_tree;
-            for (size_t b = 0; b < num_branches; ++b) {
-                int32_t nid = branch_node_ids[b];
-                t_scale.nodes[nid].branch_length *= s;
-            }
-            t_scale.scale_bridge_lengths(s);
-            return -eval_tree_lnl(t_scale);
+            return -LikelihoodEngine::compute_gtr_log_likelihood(curr_tree, aln, gtr, &leaf_to_taxon, s);
         };
 
         auto [opt_s, _] = Brent1D::minimize(scale_obj, 0.01, 1.0, 50.0, 1e-3, 20);
