@@ -89,12 +89,12 @@ NB_MODULE(_hyphy3, m) {
     // Alignment
     nb::class_<Alignment>(m, "Alignment")
         .def(nb::init<>())
-        .def_static("load", [](const std::string& filepath) { return Alignment::load(filepath); }, "filepath"_a)
-        .def_static("load_nucleotide", [](const std::string& filepath) { return Alignment::load_nucleotide(filepath); }, "filepath"_a)
-        .def_static("from_fasta", [](const std::string& filepath) { return Alignment::from_fasta(filepath); }, "filepath"_a)
-        .def_static("from_fasta_nucleotide", [](const std::string& filepath) { return Alignment::from_fasta_nucleotide(filepath); }, "filepath"_a)
-        .def_static("from_nexus", [](const std::string& filepath) { return Alignment::from_nexus(filepath); }, "filepath"_a)
-        .def_static("from_nexus_nucleotide", [](const std::string& filepath) { return Alignment::from_nexus_nucleotide(filepath); }, "filepath"_a)
+        .def_static("load", [](const std::string& filepath) { return Alignment::load(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("load_nucleotide", [](const std::string& filepath) { return Alignment::load_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_fasta", [](const std::string& filepath) { return Alignment::from_fasta(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_fasta_nucleotide", [](const std::string& filepath) { return Alignment::from_fasta_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_nexus", [](const std::string& filepath) { return Alignment::from_nexus(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_nexus_nucleotide", [](const std::string& filepath) { return Alignment::from_nexus_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("slice_nucleotide", &Alignment::slice_nucleotide, "start"_a, "end"_a)
         .def_ro("num_taxa", &Alignment::num_taxa)
         .def_prop_ro("num_sequences", [](const Alignment& a) { return a.num_taxa; })
@@ -181,11 +181,11 @@ NB_MODULE(_hyphy3, m) {
         }, "tree"_a, "alignment"_a, "params"_a = MG94Parameters{}, "settings"_a = FELSettings{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln, const FELSettings& settings) {
             return FELAnalyzer::create_and_fit(std::move(tree), std::move(aln), settings);
-        }, "tree"_a, "alignment"_a, "settings"_a = FELSettings{})
+        }, "tree"_a, "alignment"_a, "settings"_a = FELSettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def_static("create_and_fit", [](Tree tree, Alignment aln, Scalar pvalue_threshold, bool full_model) {
             return FELAnalyzer::create_and_fit(std::move(tree), std::move(aln), pvalue_threshold, nullptr, full_model);
-        }, "tree"_a, "alignment"_a, "pvalue_threshold"_a = 0.1, "full_model"_a = true)
-        .def("run", &FELAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false)
+        }, "tree"_a, "alignment"_a, "pvalue_threshold"_a = 0.1, "full_model"_a = true, nb::call_guard<nb::gil_scoped_release>())
+        .def("run", &FELAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("to_json", [](const FELAnalyzer& fel, const std::string& fmt) {
             auto format = (fmt == "legacy") ? JSONFormat::Legacy : JSONFormat::ModernV3;
             return fel.to_json("", "", format).dump();
@@ -229,8 +229,8 @@ NB_MODULE(_hyphy3, m) {
         }, "tree"_a, "alignment"_a, "params"_a = MG94Parameters{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln, Scalar pvalue_threshold, bool full_model) {
             return MEMEAnalyzer::create_and_fit(std::move(tree), std::move(aln), pvalue_threshold, nullptr, full_model);
-        }, "tree"_a, "alignment"_a, "pvalue_threshold"_a = 0.1, "full_model"_a = true)
-        .def("run", &MEMEAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false)
+        }, "tree"_a, "alignment"_a, "pvalue_threshold"_a = 0.1, "full_model"_a = true, nb::call_guard<nb::gil_scoped_release>())
+        .def("run", &MEMEAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("to_json", [](const MEMEAnalyzer& meme, const std::string& fmt) {
             auto format = (fmt == "legacy") ? JSONFormat::Legacy : JSONFormat::ModernV3;
             return meme.to_json(format).dump();
@@ -325,8 +325,8 @@ NB_MODULE(_hyphy3, m) {
         }, "tree"_a, "alignment"_a, "params"_a = MG94Parameters{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln) {
             return BUSTEDAnalyzer::create_and_fit(std::move(tree), std::move(aln));
-        }, "tree"_a, "alignment"_a)
-        .def("run", &BUSTEDAnalyzer::run, "settings"_a = BUSTEDSettings{}, "show_progress"_a = false, "force_progress"_a = false)
+        }, "tree"_a, "alignment"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def("run", &BUSTEDAnalyzer::run, "settings"_a = BUSTEDSettings{}, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("to_json", [](const BUSTEDAnalyzer& busted, const BUSTEDResult& res, const std::string& fmt) {
             auto format = (fmt == "legacy") ? JSONFormat::Legacy : JSONFormat::ModernV3;
             return busted.to_json(res, format).dump();
@@ -401,10 +401,10 @@ NB_MODULE(_hyphy3, m) {
         .def("__init__", [](ABSRELAnalyzer* self, Tree tree, Alignment aln, const ABSRELSettings& settings) {
             new (self) ABSRELAnalyzer(std::move(tree), std::move(aln), settings);
         }, "tree"_a, "alignment"_a, "settings"_a = ABSRELSettings{})
-        .def_static("create", &ABSRELAnalyzer::create, "tree"_a, "alignment"_a, "settings"_a = ABSRELSettings{})
+        .def_static("create", &ABSRELAnalyzer::create, "tree"_a, "alignment"_a, "settings"_a = ABSRELSettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def("run", [](ABSRELAnalyzer& absrel, bool show_progress, bool force_progress) {
             return absrel.run(nullptr, show_progress, force_progress);
-        }, "show_progress"_a = false, "force_progress"_a = false);
+        }, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>());
 
     // RELAX Results & Analyzer
     nb::class_<RELAXSettings>(m, "RELAXSettings")
@@ -477,10 +477,10 @@ NB_MODULE(_hyphy3, m) {
         .def("__init__", [](RELAXAnalyzer* self, Tree tree, Alignment aln, const RELAXSettings& settings) {
             new (self) RELAXAnalyzer(std::move(tree), std::move(aln), settings);
         }, "tree"_a, "alignment"_a, "settings"_a = RELAXSettings{})
-        .def_static("create", &RELAXAnalyzer::create, "tree"_a, "alignment"_a, "settings"_a = RELAXSettings{})
+        .def_static("create", &RELAXAnalyzer::create, "tree"_a, "alignment"_a, "settings"_a = RELAXSettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def("run", [](RELAXAnalyzer& relax, bool show_progress, bool force_progress) {
             return relax.run(nullptr, show_progress, force_progress);
-        }, "show_progress"_a = false, "force_progress"_a = false);
+        }, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>());
 
     // FUBAR
     nb::enum_<FUBARMethod>(m, "FUBARMethod")
@@ -528,10 +528,10 @@ NB_MODULE(_hyphy3, m) {
              "tree"_a, "alignment"_a, "params"_a = MG94Parameters{}, "settings"_a = FUBARSettings{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln, const FUBARSettings& settings) {
             return FUBARAnalyzer::create_and_fit(std::move(tree), std::move(aln), settings, nullptr);
-        }, "tree"_a, "alignment"_a, "settings"_a = FUBARSettings{})
+        }, "tree"_a, "alignment"_a, "settings"_a = FUBARSettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def("run", [](FUBARAnalyzer& fubar, bool verbose) {
             return fubar.run(nullptr, verbose);
-        }, "verbose"_a = false)
+        }, "verbose"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("to_modern_json", &FUBARAnalyzer::to_modern_json, "result"_a, "cli_cmd"_a = "hyphy3 fubar", "input_filepath"_a = "")
         .def("to_legacy_json", &FUBARAnalyzer::to_legacy_json, "result"_a, "input_filepath"_a = "");
     // PRIME
@@ -617,7 +617,7 @@ NB_MODULE(_hyphy3, m) {
              "tree"_a, "alignment"_a, "params"_a = MG94Parameters{}, "settings"_a = PRIMESettings{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln, const PRIMESettings& settings) {
             return PRIMEAnalyzer::create_and_fit(std::move(tree), std::move(aln), settings);
-        }, "tree"_a, "alignment"_a, "settings"_a = PRIMESettings{})
+        }, "tree"_a, "alignment"_a, "settings"_a = PRIMESettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def("run", [](
             PRIMEAnalyzer& prime,
             bool show_progress,
@@ -625,6 +625,10 @@ NB_MODULE(_hyphy3, m) {
             std::function<void(size_t, const PRIMESiteResult&)> site_cb,
             std::function<void(size_t, size_t, size_t, const PRIMESiteResult&)> live_site_cb
         ) {
+            if (!site_cb && !live_site_cb) {
+                nb::gil_scoped_release release;
+                return prime.run(nullptr, show_progress, force_progress, nullptr, nullptr);
+            }
             return prime.run(nullptr, show_progress, force_progress, site_cb, live_site_cb);
         }, "show_progress"_a = false, "force_progress"_a = false,
            "site_callback"_a = nb::none(), "live_site_callback"_a = nb::none());
@@ -715,8 +719,8 @@ NB_MODULE(_hyphy3, m) {
         .def(nb::init<Tree, Alignment, ForecastSettings>(),
              "tree"_a, "alignment"_a, "settings"_a = ForecastSettings{})
         .def_static("create", &ForecastAnalyzer::create,
-             "tree"_a, "alignment"_a, "settings"_a = ForecastSettings{})
-        .def("run", &ForecastAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false)
+             "tree"_a, "alignment"_a, "settings"_a = ForecastSettings{}, nb::call_guard<nb::gil_scoped_release>())
+        .def("run", &ForecastAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def_ro("tree", &ForecastAnalyzer::tree)
         .def_ro("aln", &ForecastAnalyzer::aln)
         .def_ro("settings", &ForecastAnalyzer::settings);
@@ -729,11 +733,11 @@ NB_MODULE(_hyphy3, m) {
         const std::vector<Scalar>& branch_lengths
     ) -> std::pair<Scalar, std::vector<Scalar>> {
         return LikelihoodEngine::compute_branch_length_gradients(tree, aln, params, branch_lengths);
-    }, "tree"_a, "aln"_a, "params"_a, "branch_lengths"_a = std::vector<Scalar>{}, "Compute log-likelihood and exact analytical branch gradients d ln L / d t_b via Inside-Outside");
+    }, "tree"_a, "aln"_a, "params"_a, "branch_lengths"_a = std::vector<Scalar>{}, nb::call_guard<nb::gil_scoped_release>(), "Compute log-likelihood and exact analytical branch gradients d ln L / d t_b via Inside-Outside");
 
     // Neighbor Joining
-    m.def("compute_tn93_distances", &NeighborJoining::compute_tn93_distances, "aln"_a);
-    m.def("infer_nj_tree", &NeighborJoining::infer, "aln"_a);
+    m.def("compute_tn93_distances", &NeighborJoining::compute_tn93_distances, "aln"_a, nb::call_guard<nb::gil_scoped_release>());
+    m.def("infer_nj_tree", &NeighborJoining::infer, "aln"_a, nb::call_guard<nb::gil_scoped_release>());
 
     // GARD Settings, Partitions, Models, Results & Analyzer
     nb::class_<GARDSettings>(m, "GARDSettings")
@@ -786,7 +790,7 @@ NB_MODULE(_hyphy3, m) {
 
     nb::class_<GARDAnalyzer>(m, "GARDAnalyzer")
         .def(nb::init<const Alignment&, GARDSettings>(), "alignment"_a, "settings"_a = GARDSettings{})
-        .def("run", &GARDAnalyzer::run);
+        .def("run", &GARDAnalyzer::run, nb::call_guard<nb::gil_scoped_release>());
 
     // SLAC Settings, Results & Analyzer
     nb::class_<SLACSettings>(m, "SLACSettings")
@@ -872,10 +876,10 @@ NB_MODULE(_hyphy3, m) {
              "tree"_a, "alignment"_a, "params"_a = MG94Parameters{}, "settings"_a = SLACSettings{})
         .def_static("create_and_fit", [](Tree tree, Alignment aln, const SLACSettings& settings) {
             return SLACAnalyzer::create_and_fit(std::move(tree), std::move(aln), settings);
-        }, "tree"_a, "alignment"_a, "settings"_a = SLACSettings{})
+        }, "tree"_a, "alignment"_a, "settings"_a = SLACSettings{}, nb::call_guard<nb::gil_scoped_release>())
         .def("run", [](SLACAnalyzer& slac, bool show_progress, bool force_progress) {
             return slac.run(nullptr, show_progress, force_progress);
-        }, "show_progress"_a = false, "force_progress"_a = false);
+        }, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>());
 
     // Directional FEL Results & Analyzer
     nb::class_<DirectionalFELSettings>(m, "DirectionalFELSettings")
@@ -935,11 +939,11 @@ NB_MODULE(_hyphy3, m) {
     nb::class_<DirectionalFELAnalyzer>(m, "DirectionalFELAnalyzer")
         .def(nb::init<Tree, Alignment, MG94Parameters, DirectionalFELSettings>(),
              "tree"_a, "alignment"_a, "params"_a = MG94Parameters{}, "settings"_a = DirectionalFELSettings{})
-        .def_static("run_composition_test", &DirectionalFELAnalyzer::run_composition_test, "alignment"_a, "threshold"_a = 0.05)
+        .def_static("run_composition_test", &DirectionalFELAnalyzer::run_composition_test, "alignment"_a, "threshold"_a = 0.05, nb::call_guard<nb::gil_scoped_release>())
         .def_static("create_and_fit", [](Tree tree, Alignment aln, const DirectionalFELSettings& settings) {
             return DirectionalFELAnalyzer::create_and_fit(std::move(tree), std::move(aln), settings);
-        }, "tree"_a, "alignment"_a, "settings"_a = DirectionalFELSettings{})
-        .def("run", &DirectionalFELAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false)
+        }, "tree"_a, "alignment"_a, "settings"_a = DirectionalFELSettings{}, nb::call_guard<nb::gil_scoped_release>())
+        .def("run", &DirectionalFELAnalyzer::run, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("to_modern_json", [](const DirectionalFELAnalyzer& dfel, const std::string& input_filepath, const std::string& tree_string) {
             return dfel.to_modern_json(input_filepath, tree_string).dump();
         }, "input_filepath"_a = "", "tree_string"_a = "")
@@ -1001,7 +1005,7 @@ NB_MODULE(_hyphy3, m) {
         .def("effective_resistance", &OhmicNetwork::effective_resistance, "i"_a, "j"_a)
         .def_static("infer", [](const Alignment& aln, const OhmicSettings& settings) {
             return OhmicNetwork::infer(aln, settings, nullptr);
-        }, "alignment"_a, "settings"_a = OhmicSettings{});
+        }, "alignment"_a, "settings"_a = OhmicSettings{}, nb::call_guard<nb::gil_scoped_release>());
 
     nb::class_<OhmicAnalysisSettings>(m, "OhmicAnalysisSettings")
         .def(nb::init<>())
@@ -1052,5 +1056,5 @@ NB_MODULE(_hyphy3, m) {
         .def(nb::init<Alignment, OhmicAnalysisSettings>(), "alignment"_a, "settings"_a = OhmicAnalysisSettings{})
         .def("run", [](OhmicAnalyzer& analyzer) {
             return analyzer.run(nullptr);
-        });
+        }, nb::call_guard<nb::gil_scoped_release>());
 }

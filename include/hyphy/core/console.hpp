@@ -25,19 +25,25 @@ namespace hyphy::core {
 class Console {
 public:
     static bool is_terminal() {
+        static const bool cached = []() {
 #if defined(_WIN32)
-        return isatty(STDOUT_FILENO) != 0;
+            return isatty(STDOUT_FILENO) != 0;
 #else
-        const char* term = std::getenv("TERM");
-        if (term && std::string(term) == "dumb") return false;
-        return isatty(STDOUT_FILENO) != 0;
+            const char* term = std::getenv("TERM");
+            if (term && std::string_view(term) == "dumb") return false;
+            return isatty(STDOUT_FILENO) != 0;
 #endif
+        }();
+        return cached;
     }
 
     static bool color_enabled() {
-        if (!is_terminal()) return false;
-        if (std::getenv("NO_COLOR") != nullptr) return false;
-        return true;
+        static const bool cached = []() {
+            if (!is_terminal()) return false;
+            if (std::getenv("NO_COLOR") != nullptr) return false;
+            return true;
+        }();
+        return cached;
     }
 
     static int terminal_width(int default_w = 80) {

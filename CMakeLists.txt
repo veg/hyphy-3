@@ -138,6 +138,7 @@ set(HYPHY3_VIEWER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/viz/fel-viewer)
 set(HYPHY3_OHMIC_VIEWER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/viz/ohmic-viewer)
 set(HYPHY3_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(HYPHY3_VIEWER_HEADER ${HYPHY3_GENERATED_DIR}/hyphy/report/viewer_assets.hpp)
+set(HYPHY3_VIEWER_CPP ${HYPHY3_GENERATED_DIR}/viewer_assets.cpp)
 set(HYPHY3_VIEWER_STAMP ${HYPHY3_GENERATED_DIR}/viewer_assets.stamp)
 file(GLOB_RECURSE HYPHY3_VIEWER_SOURCES CONFIGURE_DEPENDS
     ${HYPHY3_VIEWER_DIR}/src/*.js
@@ -147,17 +148,19 @@ file(GLOB_RECURSE HYPHY3_VIEWER_SOURCES CONFIGURE_DEPENDS
 )
 add_custom_command(
     OUTPUT ${HYPHY3_VIEWER_STAMP}
-    BYPRODUCTS ${HYPHY3_VIEWER_HEADER}
+    BYPRODUCTS ${HYPHY3_VIEWER_HEADER} ${HYPHY3_VIEWER_CPP}
     COMMAND ${CMAKE_COMMAND}
         -DVIEWER_DIR=${HYPHY3_VIEWER_DIR}
         -DOHMIC_VIEWER_DIR=${HYPHY3_OHMIC_VIEWER_DIR}
         -DOUTPUT=${HYPHY3_VIEWER_HEADER}
+        -DOUTPUT_CPP=${HYPHY3_VIEWER_CPP}
         -DSTAMP=${HYPHY3_VIEWER_STAMP}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedViewer.cmake
     DEPENDS ${HYPHY3_VIEWER_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedViewer.cmake
     COMMENT "Embedding HTML results viewer"
     VERBATIM
 )
+set_source_files_properties(${HYPHY3_VIEWER_CPP} PROPERTIES GENERATED TRUE SKIP_PRECOMPILE_HEADERS ON)
 add_custom_target(hyphy3_viewer_assets DEPENDS ${HYPHY3_VIEWER_STAMP})
 
 add_library(hyphy3_report INTERFACE)
@@ -170,9 +173,19 @@ add_dependencies(hyphy3_report hyphy3_viewer_assets)
 target_include_directories(hyphy3_core INTERFACE ${HYPHY3_GENERATED_DIR})
 add_dependencies(hyphy3_core hyphy3_viewer_assets)
 
-# Out-of-line JSON emitters (src/analyses/*.cpp). The emitter bodies live in
-# this one static library instead of the analysis headers so that editing an
-# emitter recompiles a single TU rather than all ~45 consumers.
+# Shared precompiled headers (non-PIC for CLI/libs, PIC for hyphy3_emitters).
+if(HYPHY3_PCH)
+    add_library(hyphy3_pch STATIC src/pch.cpp)
+    target_link_libraries(hyphy3_pch PUBLIC hyphy3_core)
+    target_precompile_headers(hyphy3_pch PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>")
+
+    add_library(hyphy3_pch_pic STATIC src/pch.cpp)
+    target_link_libraries(hyphy3_pch_pic PUBLIC hyphy3_core)
+    set_target_properties(hyphy3_pch_pic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_precompile_headers(hyphy3_pch_pic PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>")
+endif()
+
+# Out-of-line JSON emitters (src/analyses/*.cpp) + out-of-line embedded viewer assets.
 add_library(hyphy3_emitters STATIC
     src/analyses/absrel.cpp
     src/analyses/busted.cpp
@@ -189,135 +202,176 @@ add_library(hyphy3_emitters STATIC
     src/analyses/relax.cpp
     src/analyses/slac.cpp
     src/analyses/tree_engine.cpp
+    ${HYPHY3_VIEWER_CPP}
 )
 target_link_libraries(hyphy3_emitters PUBLIC hyphy3_core)
+add_dependencies(hyphy3_emitters hyphy3_viewer_assets)
 # The nanobind module links this static lib into a MODULE: it needs PIC.
 set_target_properties(hyphy3_emitters PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(HYPHY3_PCH)
+    target_link_libraries(hyphy3_emitters PRIVATE hyphy3_pch_pic)
+    target_precompile_headers(hyphy3_emitters REUSE_FROM hyphy3_pch_pic)
+endif()
 
-# Test targets
+# Shared ExpCM & per-site optimizer objects compiled once across CLI + tests.
+add_library(hyphy3_expcm_opt STATIC
+    src/analyses/expcm_optimizer.cpp
+    src/analyses/persite_optimizer.cpp
+)
+target_link_libraries(hyphy3_expcm_opt PUBLIC hyphy3_core hyphy3_emitters)
+if(HYPHY3_PCH)
+    target_link_libraries(hyphy3_expcm_opt PRIVATE hyphy3_pch)
+    target_precompile_headers(hyphy3_expcm_opt REUSE_FROM hyphy3_pch)
+endif()
+
+# Test targets (HYPHY3_SOURCE_DIR is scoped strictly to test targets so production
+# libraries and binaries share identical compile flags and ccache entries across configs).
 if(HYPHY3_BUILD_TESTS)
     enable_testing()
-    # Lets tests locate benchmarks/ and tests/data/ regardless of working directory
-    add_compile_definitions(HYPHY3_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    if(HYPHY3_PCH)
+        add_library(hyphy3_test_pch STATIC src/pch.cpp)
+        target_link_libraries(hyphy3_test_pch PUBLIC hyphy3_core)
+        target_compile_definitions(hyphy3_test_pch PUBLIC HYPHY3_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        target_precompile_headers(hyphy3_test_pch PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>")
+    endif()
+
+    set(_hyphy3_test_targets)
+
     add_executable(hyphy_test tests/test_core.cpp)
-    target_link_libraries(hyphy_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_test)
     add_test(NAME CoreTests COMMAND hyphy_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_fel_test tests/test_fel.cpp)
-    target_link_libraries(hyphy_fel_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_fel_test)
     add_test(NAME FELTests COMMAND hyphy_fel_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_fel_cd2_parity_test tests/test_fel_cd2_parity.cpp)
-    target_link_libraries(hyphy_fel_cd2_parity_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_fel_cd2_parity_test)
     add_test(NAME CD2ParityTest COMMAND hyphy_fel_cd2_parity_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_fel_multi_dataset_test tests/test_fel_multi_dataset.cpp)
-    target_link_libraries(hyphy_fel_multi_dataset_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_fel_multi_dataset_test)
     add_test(NAME MultiDatasetParityTest COMMAND hyphy_fel_multi_dataset_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_meme_test tests/test_meme.cpp)
-    target_link_libraries(hyphy_meme_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_meme_test)
     add_test(NAME MEMEParityTest COMMAND hyphy_meme_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_busted_test tests/test_busted.cpp)
-    target_link_libraries(hyphy_busted_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_busted_test)
     add_test(NAME BUSTEDTest COMMAND hyphy_busted_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_busted_mh_test tests/test_busted_mh.cpp)
-    target_link_libraries(hyphy_busted_mh_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_busted_mh_test)
     add_test(NAME BUSTEDMHTest COMMAND hyphy_busted_mh_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_cpp_autograd_test tests/test_cpp_autograd.cpp)
-    target_link_libraries(hyphy_cpp_autograd_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_cpp_autograd_test)
     add_test(NAME CppAutogradTest COMMAND hyphy_cpp_autograd_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_absrel_test tests/test_absrel.cpp)
-    target_link_libraries(hyphy_absrel_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_absrel_test)
     add_test(NAME ABSRELTest COMMAND hyphy_absrel_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_relax_test tests/test_relax.cpp)
-    target_link_libraries(hyphy_relax_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_relax_test)
     add_test(NAME RELAXTest COMMAND hyphy_relax_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_contrast_fel_test tests/test_contrast_fel.cpp)
-    target_link_libraries(hyphy_contrast_fel_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_contrast_fel_test)
     add_test(NAME ContrastFELTest COMMAND hyphy_contrast_fel_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_fubar_test tests/test_fubar.cpp)
-    target_link_libraries(hyphy_fubar_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_fubar_test)
     add_test(NAME FUBARTest COMMAND hyphy_fubar_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_prime_test tests/test_prime.cpp)
-    target_link_libraries(hyphy_prime_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_prime_test)
     add_test(NAME PRIMETest COMMAND hyphy_prime_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_forecast_test tests/test_forecast.cpp)
-    target_link_libraries(hyphy_forecast_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_forecast_test)
     add_test(NAME ForecastTest COMMAND hyphy_forecast_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_gard_test tests/test_gard.cpp)
-    target_link_libraries(hyphy_gard_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_gard_test)
     add_test(NAME GARDTest COMMAND hyphy_gard_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_slac_test tests/test_slac.cpp)
-    target_link_libraries(hyphy_slac_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_slac_test)
     add_test(NAME SLACTest COMMAND hyphy_slac_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_dfel_test tests/test_dfel.cpp)
-    target_link_libraries(hyphy_dfel_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_dfel_test)
     add_test(NAME DirectionalFELTest COMMAND hyphy_dfel_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_mss_test tests/test_mss.cpp)
-    target_link_libraries(hyphy_mss_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_mss_test)
     add_test(NAME MSSTest COMMAND hyphy_mss_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_ohmic_test tests/test_ohmic.cpp)
-    target_link_libraries(hyphy_ohmic_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_ohmic_test)
     add_test(NAME OhmicTest COMMAND hyphy_ohmic_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_report_test tests/test_report.cpp)
     target_link_libraries(hyphy_report_test PRIVATE hyphy3_report)
+    list(APPEND _hyphy3_test_targets hyphy_report_test)
     add_test(NAME ReportTest COMMAND hyphy_report_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_tree_engine_test tests/test_tree_engine.cpp)
-    target_link_libraries(hyphy_tree_engine_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_tree_engine_test)
     add_test(NAME TreeEngineTest COMMAND hyphy_tree_engine_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_joint_align_test tests/test_joint_align.cpp)
-    target_link_libraries(hyphy_joint_align_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_joint_align_test)
     add_test(NAME JointAlignTest COMMAND hyphy_joint_align_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_characterize_test tests/test_characterize.cpp)
-    target_link_libraries(hyphy_characterize_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_characterize_test)
     add_test(NAME CharacterizeTest COMMAND hyphy_characterize_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_expcm_test tests/test_expcm.cpp)
-    target_link_libraries(hyphy_expcm_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_expcm_test)
     add_test(NAME ExpcmTest COMMAND hyphy_expcm_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(hyphy_expcm_optimizer_test tests/test_expcm_optimizer.cpp src/analyses/expcm_optimizer.cpp)
-    target_link_libraries(hyphy_expcm_optimizer_test PRIVATE hyphy3_core)
+    add_executable(hyphy_expcm_optimizer_test tests/test_expcm_optimizer.cpp)
+    target_link_libraries(hyphy_expcm_optimizer_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_expcm_optimizer_test)
     add_test(NAME ExpcmOptimizerTest COMMAND hyphy_expcm_optimizer_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(hyphy_gradient_validation_test tests/test_gradient_validation.cpp src/analyses/expcm_optimizer.cpp)
-    target_link_libraries(hyphy_gradient_validation_test PRIVATE hyphy3_core)
+    add_executable(hyphy_gradient_validation_test tests/test_gradient_validation.cpp)
+    target_link_libraries(hyphy_gradient_validation_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_gradient_validation_test)
     add_test(NAME GradientValidationTest COMMAND hyphy_gradient_validation_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(hyphy_optimizer_quick_test tests/test_optimizer_quick.cpp src/analyses/expcm_optimizer.cpp)
-    target_link_libraries(hyphy_optimizer_quick_test PRIVATE hyphy3_core)
+    add_executable(hyphy_optimizer_quick_test tests/test_optimizer_quick.cpp)
+    target_link_libraries(hyphy_optimizer_quick_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_optimizer_quick_test)
     add_test(NAME OptimizerQuickTest COMMAND hyphy_optimizer_quick_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_phase4_persite_test tests/test_phase4_persite.cpp)
-    target_link_libraries(hyphy_phase4_persite_test PRIVATE hyphy3_core)
+    list(APPEND _hyphy3_test_targets hyphy_phase4_persite_test)
     add_test(NAME Phase4PersiteTest COMMAND hyphy_phase4_persite_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(hyphy_phase4_optimizer_test tests/test_phase4_optimizer.cpp src/analyses/persite_optimizer.cpp)
-    target_link_libraries(hyphy_phase4_optimizer_test PRIVATE hyphy3_core)
+    add_executable(hyphy_phase4_optimizer_test tests/test_phase4_optimizer.cpp)
+    target_link_libraries(hyphy_phase4_optimizer_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_phase4_optimizer_test)
     add_test(NAME Phase4OptimizerTest COMMAND hyphy_phase4_optimizer_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    add_executable(hyphy_phase4_validation_test tests/test_phase4_validation.cpp src/analyses/persite_optimizer.cpp)
-    target_link_libraries(hyphy_phase4_validation_test PRIVATE hyphy3_core)
+    add_executable(hyphy_phase4_validation_test tests/test_phase4_validation.cpp)
+    target_link_libraries(hyphy_phase4_validation_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_phase4_validation_test)
     add_test(NAME Phase4ValidationTest COMMAND hyphy_phase4_validation_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    foreach(_test_tgt IN LISTS _hyphy3_test_targets)
+        target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
+        if(HYPHY3_PCH)
+            target_link_libraries(${_test_tgt} PRIVATE hyphy3_test_pch)
+            target_precompile_headers(${_test_tgt} REUSE_FROM hyphy3_test_pch)
+        else()
+            target_compile_definitions(${_test_tgt} PRIVATE HYPHY3_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        endif()
+    endforeach()
 
     add_test(NAME HTMLReportEndToEndTest
         COMMAND ${CMAKE_COMMAND}
@@ -349,9 +403,9 @@ if(HYPHY3_BUILD_TESTS)
 endif()
 
 
-# Unified HyPhy 3 CLI Driver (hyphy3 fel ..., hyphy3 meme ..., hyphy3 busted ..., hyphy3 absrel ..., hyphy3 relax ..., hyphy3 fubar ..., hyphy3 prime ..., hyphy3 forecast ..., hyphy3 gard ..., hyphy3 slac ..., hyphy3 dfel ..., hyphy3 mss ..., hyphy3 ohmic ..., hyphy3 joint-align ..., hyphy3 expcm ...)
-add_executable(hyphy3
-    src/apps/hyphy3.cpp
+# Shared CLI subcommand archive: compiled once and shared across hyphy3 and standalone binaries.
+add_library(hyphy3_apps STATIC
+    src/core/cli_common.cpp
     src/apps/hyphy_fel.cpp
     src/apps/hyphy_contrast_fel.cpp
     src/apps/hyphy_meme.cpp
@@ -371,100 +425,54 @@ add_executable(hyphy3
     src/apps/hyphy_characterize.cpp
     src/apps/hyphy_expcm.cpp
     src/apps/hyphy_report.cpp
-    src/analyses/expcm_optimizer.cpp
-    src/analyses/persite_optimizer.cpp
 )
-target_compile_definitions(hyphy3 PRIVATE HYPHY3_COMBINED_DRIVER)
-target_link_libraries(hyphy3 PRIVATE hyphy3_report)
+target_link_libraries(hyphy3_apps PUBLIC hyphy3_core hyphy3_report hyphy3_emitters hyphy3_expcm_opt)
+if(HYPHY3_PCH)
+    target_link_libraries(hyphy3_apps PRIVATE hyphy3_pch)
+    target_precompile_headers(hyphy3_apps REUSE_FROM hyphy3_pch)
+endif()
+
+# Unified HyPhy 3 CLI Driver
+add_executable(hyphy3 src/apps/hyphy3.cpp)
+target_link_libraries(hyphy3 PRIVATE hyphy3_apps)
+if(HYPHY3_PCH)
+    target_link_libraries(hyphy3 PRIVATE hyphy3_pch)
+    target_precompile_headers(hyphy3 REUSE_FROM hyphy3_pch)
+endif()
 
 # Standalone CLI Applications
 # With HYPHY3_STANDALONE_SYMLINKS these targets are not built at all: every
-# standalone main() is just a try/catch wrapper around the same run_*() entry
-# point the hyphy3 driver exposes, and the driver dispatches on argv[0]. The
-# hyphy3-* names are then created as symlinks at install time (below).
+# standalone main() is a thin wrapper forwarding to libhyphy3_apps::run_*()
+# (which hyphy3 also exposes through argv[0] dispatch).
 if(NOT HYPHY3_STANDALONE_SYMLINKS)
-add_executable(hyphy3-fel src/apps/hyphy_fel.cpp)
-target_link_libraries(hyphy3-fel PRIVATE hyphy3_report)
+    function(hyphy3_add_standalone _target_name _legacy_alias _entry_fn)
+        add_executable(${_target_name} src/apps/standalone_main.cpp)
+        target_compile_definitions(${_target_name} PRIVATE HYPHY3_STANDALONE_ENTRY=${_entry_fn})
+        target_link_libraries(${_target_name} PRIVATE hyphy3_apps)
+        if(_legacy_alias)
+            add_executable(${_legacy_alias} ALIAS ${_target_name})
+        endif()
+    endfunction()
 
-add_executable(hyphy3-contrast-fel src/apps/hyphy_contrast_fel.cpp)
-target_link_libraries(hyphy3-contrast-fel PRIVATE hyphy3_report)
-
-add_executable(hyphy3-meme src/apps/hyphy_meme.cpp)
-target_link_libraries(hyphy3-meme PRIVATE hyphy3_report)
-
-add_executable(hyphy3-busted src/apps/hyphy_busted.cpp)
-target_link_libraries(hyphy3-busted PRIVATE hyphy3_report)
-
-add_executable(hyphy3-absrel src/apps/hyphy_absrel.cpp)
-target_link_libraries(hyphy3-absrel PRIVATE hyphy3_report)
-
-add_executable(hyphy3-relax src/apps/hyphy_relax.cpp)
-target_link_libraries(hyphy3-relax PRIVATE hyphy3_report)
-
-add_executable(hyphy3-fubar src/apps/hyphy_fubar.cpp)
-target_link_libraries(hyphy3-fubar PRIVATE hyphy3_report)
-
-add_executable(hyphy3-prime src/apps/hyphy_prime.cpp)
-target_link_libraries(hyphy3-prime PRIVATE hyphy3_report)
-
-add_executable(hyphy3-forecast src/apps/hyphy_forecast.cpp)
-target_link_libraries(hyphy3-forecast PRIVATE hyphy3_report)
-
-add_executable(hyphy3-gard src/apps/hyphy_gard.cpp)
-target_link_libraries(hyphy3-gard PRIVATE hyphy3_report)
-
-add_executable(hyphy3-slac src/apps/hyphy_slac.cpp)
-target_link_libraries(hyphy3-slac PRIVATE hyphy3_report)
-
-add_executable(hyphy3-dfel src/apps/hyphy_dfel.cpp)
-target_link_libraries(hyphy3-dfel PRIVATE hyphy3_report)
-
-add_executable(hyphy3-mss src/apps/hyphy_mss.cpp)
-target_link_libraries(hyphy3-mss PRIVATE hyphy3_report)
-
-add_executable(hyphy3-ohmic src/apps/hyphy_ohmic.cpp)
-target_link_libraries(hyphy3-ohmic PRIVATE hyphy3_report)
-
-add_executable(hyphy3-tree src/apps/hyphy_tree.cpp)
-target_link_libraries(hyphy3-tree PRIVATE hyphy3_core)
-
-add_executable(hyphy3-joint-align src/apps/hyphy_joint_align.cpp)
-target_link_libraries(hyphy3-joint-align PRIVATE hyphy3_core)
-
-add_executable(hyphy3-characterize src/apps/hyphy_characterize.cpp)
-target_link_libraries(hyphy3-characterize PRIVATE hyphy3_core)
-
-add_executable(hyphy3-walrus src/apps/hyphy_characterize.cpp)
-target_link_libraries(hyphy3-walrus PRIVATE hyphy3_core)
-
-add_executable(hyphy3-expcm
-    src/apps/hyphy_expcm.cpp
-    src/apps/hyphy_expcm_main.cpp
-    src/analyses/expcm_optimizer.cpp
-    src/analyses/persite_optimizer.cpp
-)
-target_link_libraries(hyphy3-expcm PRIVATE hyphy3_core)
-
-# Backward-compatible aliases
-add_executable(hyphy-fel ALIAS hyphy3-fel)
-add_executable(hyphy-contrast-fel ALIAS hyphy3-contrast-fel)
-add_executable(hyphy-meme ALIAS hyphy3-meme)
-add_executable(hyphy-busted ALIAS hyphy3-busted)
-add_executable(hyphy-absrel ALIAS hyphy3-absrel)
-add_executable(hyphy-relax ALIAS hyphy3-relax)
-add_executable(hyphy-fubar ALIAS hyphy3-fubar)
-add_executable(hyphy-prime ALIAS hyphy3-prime)
-add_executable(hyphy-forecast ALIAS hyphy3-forecast)
-add_executable(hyphy-gard ALIAS hyphy3-gard)
-add_executable(hyphy-slac ALIAS hyphy3-slac)
-add_executable(hyphy-dfel ALIAS hyphy3-dfel)
-add_executable(hyphy-mss ALIAS hyphy3-mss)
-add_executable(hyphy-ohmic ALIAS hyphy3-ohmic)
-add_executable(hyphy-tree ALIAS hyphy3-tree)
-add_executable(hyphy-joint-align ALIAS hyphy3-joint-align)
-add_executable(hyphy-characterize ALIAS hyphy3-characterize)
-add_executable(hyphy-walrus ALIAS hyphy3-walrus)
-add_executable(hyphy-expcm ALIAS hyphy3-expcm)
+    hyphy3_add_standalone(hyphy3-fel          hyphy-fel          run_fel)
+    hyphy3_add_standalone(hyphy3-contrast-fel hyphy-contrast-fel run_contrast_fel)
+    hyphy3_add_standalone(hyphy3-meme         hyphy-meme         run_meme)
+    hyphy3_add_standalone(hyphy3-busted       hyphy-busted       run_busted)
+    hyphy3_add_standalone(hyphy3-absrel       hyphy-absrel       run_absrel)
+    hyphy3_add_standalone(hyphy3-relax        hyphy-relax        run_relax)
+    hyphy3_add_standalone(hyphy3-fubar        hyphy-fubar        run_fubar)
+    hyphy3_add_standalone(hyphy3-prime        hyphy-prime        run_prime)
+    hyphy3_add_standalone(hyphy3-forecast     hyphy-forecast     run_forecast)
+    hyphy3_add_standalone(hyphy3-gard         hyphy-gard         run_gard)
+    hyphy3_add_standalone(hyphy3-slac         hyphy-slac         run_slac)
+    hyphy3_add_standalone(hyphy3-dfel         hyphy-dfel         run_dfel)
+    hyphy3_add_standalone(hyphy3-mss          hyphy-mss          run_mss)
+    hyphy3_add_standalone(hyphy3-ohmic        hyphy-ohmic        run_ohmic)
+    hyphy3_add_standalone(hyphy3-tree         hyphy-tree         run_tree)
+    hyphy3_add_standalone(hyphy3-joint-align  hyphy-joint-align  run_joint_align)
+    hyphy3_add_standalone(hyphy3-characterize hyphy-characterize run_characterize)
+    hyphy3_add_standalone(hyphy3-walrus       hyphy-walrus       run_characterize)
+    hyphy3_add_standalone(hyphy3-expcm        hyphy-expcm        run_expcm)
 endif()
 
 include(GNUInstallDirs)
@@ -557,6 +565,7 @@ if(Python_FOUND)
                     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 )
                 set_tests_properties(PythonAutogradTest PROPERTIES
+                    LABELS deep
                     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;KMP_DUPLICATE_LIB_OK=TRUE"
                 )
 
@@ -565,6 +574,7 @@ if(Python_FOUND)
                     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 )
                 set_tests_properties(JSONSchemaTest PROPERTIES
+                    LABELS deep
                     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;KMP_DUPLICATE_LIB_OK=TRUE"
                 )
             endif()
@@ -572,32 +582,3 @@ if(Python_FOUND)
     endif()
 endif()
 endif()
-
-
-# Consumer wiring ----------------------------------------------------------------
-# Every executable links hyphy3_emitters (out-of-line emitter definitions) and,
-# when HYPHY3_PCH is on, reuses the shared precompiled header compiled by
-# hyphy3_pch instead of re-parsing nlohmann/json + Eigen + the ubiquitous core
-# headers. Per-analysis emitters are intentionally excluded from the PCH (see
-# src/pch.hpp). Disable PCH with -DHYPHY3_PCH=OFF if it causes toolchain issues.
-if(HYPHY3_PCH)
-    add_library(hyphy3_pch STATIC src/pch.cpp)
-    target_link_libraries(hyphy3_pch PUBLIC hyphy3_core)
-    target_precompile_headers(hyphy3_pch PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>")
-endif()
-
-get_property(_hyphy3_all_targets DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-             PROPERTY BUILDSYSTEM_TARGETS)
-foreach(_tgt IN LISTS _hyphy3_all_targets)
-    if(_tgt STREQUAL "hyphy3_pch" OR _tgt STREQUAL "hyphy3_emitters")
-        continue()
-    endif()
-    get_target_property(_tgt_type ${_tgt} TYPE)
-    if(_tgt_type STREQUAL "EXECUTABLE")
-        target_link_libraries(${_tgt} PRIVATE hyphy3_emitters)
-        if(HYPHY3_PCH)
-            target_link_libraries(${_tgt} PRIVATE hyphy3_pch)
-            target_precompile_headers(${_tgt} REUSE_FROM hyphy3_pch)
-        endif()
-    endif()
-endforeach()

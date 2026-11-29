@@ -10,9 +10,14 @@
 // targets, so precompiling them would add work rather than remove it.
 #pragma once
 
-#include <Eigen/Core>
+#include <Eigen/Dense>
 
 #include "hyphy/core/types.hpp"
 #include "hyphy/core/tree.hpp"
 #include "hyphy/core/alignment.hpp"
+#include "hyphy/core/rate_matrix.hpp"
+#include "hyphy/core/likelihood.hpp"
+#include "hyphy/core/console.hpp"
+#include "hyphy/core/json_output.hpp"
+#include "hyphy/core/stats.hpp"
 #include "nlohmann/json.hpp"

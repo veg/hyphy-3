@@ -102,33 +102,43 @@ public:
             int32_t id_B = wb.children[1];
             int32_t id_C = wb.children[2];
 
-            VecType M_A = P_branches[id_A] * node_L[id_A];
-            VecType M_B = P_branches[id_B] * node_L[id_B];
-            VecType M_C = P_branches[id_C] * node_L[id_C];
-            out_child_scale_sum = node_log_scale[id_A] + node_log_scale[id_B] + node_log_scale[id_C];
+            auto eval_bridge = [&](VecType& M_A, VecType& M_B, VecType& M_C, VecType& Y_buf, VecType& D_buf) {
+                M_A.noalias() = P_branches[id_A] * node_L[id_A];
+                M_B.noalias() = P_branches[id_B] * node_L[id_B];
+                M_C.noalias() = P_branches[id_C] * node_L[id_C];
+                out_child_scale_sum = node_log_scale[id_A] + node_log_scale[id_B] + node_log_scale[id_C];
 
-            auto get_P_br = [&](int r) -> const MatType& {
-                if (P_bridges == nullptr || static_cast<size_t>(b_idx) >= P_bridges->size()) {
-                    throw std::logic_error("Wheatstone bridge transition matrices P_bridges required when tree has bridges");
+                auto get_P_br = [&](int r) -> const MatType& {
+                    if (P_bridges == nullptr || static_cast<size_t>(b_idx) >= P_bridges->size()) {
+                        throw std::logic_error("Wheatstone bridge transition matrices P_bridges required when tree has bridges");
+                    }
+                    return (*P_bridges)[static_cast<size_t>(b_idx)][r];
+                };
+
+                out_L.setZero(M_A.size());
+                if (wb.weights[0] > 0.0) {
+                    Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                    D_buf.noalias() = (get_P_br(0) * Y_buf).cwiseProduct(M_C);
+                    out_L.noalias() += wb.weights[0] * D_buf;
                 }
-                return (*P_bridges)[static_cast<size_t>(b_idx)][r];
+                if (wb.weights[1] > 0.0) {
+                    Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                    D_buf.noalias() = (get_P_br(1) * Y_buf).cwiseProduct(M_B);
+                    out_L.noalias() += wb.weights[1] * D_buf;
+                }
+                if (wb.weights[2] > 0.0) {
+                    Y_buf.noalias() = M_B.cwiseProduct(M_C);
+                    D_buf.noalias() = (get_P_br(2) * Y_buf).cwiseProduct(M_A);
+                    out_L.noalias() += wb.weights[2] * D_buf;
+                }
             };
 
-            out_L = VecType::Zero(M_A.size());
-            if (wb.weights[0] > 0.0) {
-                VecType Y1 = M_A.cwiseProduct(M_B);
-                VecType D1 = (get_P_br(0) * Y1).cwiseProduct(M_C);
-                out_L.noalias() += wb.weights[0] * D1;
-            }
-            if (wb.weights[1] > 0.0) {
-                VecType Y2 = M_A.cwiseProduct(M_C);
-                VecType D2 = (get_P_br(1) * Y2).cwiseProduct(M_B);
-                out_L.noalias() += wb.weights[1] * D2;
-            }
-            if (wb.weights[2] > 0.0) {
-                VecType Y3 = M_B.cwiseProduct(M_C);
-                VecType D3 = (get_P_br(2) * Y3).cwiseProduct(M_A);
-                out_L.noalias() += wb.weights[2] * D3;
+            if constexpr (VecType::RowsAtCompileTime == Eigen::Dynamic) {
+                thread_local VecType tl_m_a, tl_m_b, tl_m_c, tl_y, tl_d;
+                eval_bridge(tl_m_a, tl_m_b, tl_m_c, tl_y, tl_d);
+            } else {
+                VecType M_A, M_B, M_C, Y_buf, D_buf;
+                eval_bridge(M_A, M_B, M_C, Y_buf, D_buf);
             }
         } else {
             if (!nodes[nid].children.empty()) {
@@ -137,16 +147,26 @@ public:
                 out_L.setOnes();
             }
             out_child_scale_sum = 0.0;
-            for (int32_t cid : nodes[nid].children) {
-                out_L.array() *= (P_branches[cid] * node_L[cid]).array();
-                out_child_scale_sum += node_log_scale[cid];
-                double cur_max = out_L.maxCoeff();
-                while (cur_max < SCALER_THRESH && cur_max > 0.0) {
-                    out_L *= SCALER_UP;
-                    cur_max *= SCALER_UP;
-                    boost_mult *= SCALER_UP;
-                    boost_count++;
+            auto accum_children = [&](VecType& child_buf) {
+                for (int32_t cid : nodes[nid].children) {
+                    child_buf.noalias() = P_branches[cid] * node_L[cid];
+                    out_L.array() *= child_buf.array();
+                    out_child_scale_sum += node_log_scale[cid];
+                    double cur_max = out_L.maxCoeff();
+                    while (cur_max < SCALER_THRESH && cur_max > 0.0) {
+                        out_L *= SCALER_UP;
+                        cur_max *= SCALER_UP;
+                        boost_mult *= SCALER_UP;
+                        boost_count++;
+                    }
                 }
+            };
+            if constexpr (VecType::RowsAtCompileTime == Eigen::Dynamic) {
+                thread_local VecType tl_child_buf;
+                accum_children(tl_child_buf);
+            } else {
+                VecType child_buf;
+                accum_children(child_buf);
             }
         }
 
@@ -194,35 +214,57 @@ public:
             int32_t id_B = wb.children[1];
             int32_t id_C = wb.children[2];
 
-            VecType M_A = P_branches[id_A] * node_L[id_A];
-            VecType M_B = P_branches[id_B] * node_L[id_B];
-            VecType M_C = P_branches[id_C] * node_L[id_C];
-            out_child_scale_sum = node_log_scale[id_A] + node_log_scale[id_B] + node_log_scale[id_C];
+            auto eval_bridge = [&](VecType& M_A, VecType& M_B, VecType& M_C, VecType& Y_buf, VecType& D_buf) {
+                M_A.noalias() = P_branches[id_A] * node_L[id_A];
+                M_B.noalias() = P_branches[id_B] * node_L[id_B];
+                M_C.noalias() = P_branches[id_C] * node_L[id_C];
+                out_child_scale_sum = node_log_scale[id_A] + node_log_scale[id_B] + node_log_scale[id_C];
 
-            out_L = VecType::Zero(M_A.size());
-            if (wb.weights[0] > 0.0) {
-                MatType P1 = (P_bridges != nullptr)
-                    ? (*P_bridges)[static_cast<size_t>(b_idx)][0]
-                    : model.transition_matrix(wb.branch_lengths[0] * branch_scale);
-                VecType Y1 = M_A.cwiseProduct(M_B);
-                VecType D1 = (P1 * Y1).cwiseProduct(M_C);
-                out_L.noalias() += wb.weights[0] * D1;
-            }
-            if (wb.weights[1] > 0.0) {
-                MatType P2 = (P_bridges != nullptr)
-                    ? (*P_bridges)[static_cast<size_t>(b_idx)][1]
-                    : model.transition_matrix(wb.branch_lengths[1] * branch_scale);
-                VecType Y2 = M_A.cwiseProduct(M_C);
-                VecType D2 = (P2 * Y2).cwiseProduct(M_B);
-                out_L.noalias() += wb.weights[1] * D2;
-            }
-            if (wb.weights[2] > 0.0) {
-                MatType P3 = (P_bridges != nullptr)
-                    ? (*P_bridges)[static_cast<size_t>(b_idx)][2]
-                    : model.transition_matrix(wb.branch_lengths[2] * branch_scale);
-                VecType Y3 = M_B.cwiseProduct(M_C);
-                VecType D3 = (P3 * Y3).cwiseProduct(M_A);
-                out_L.noalias() += wb.weights[2] * D3;
+                out_L.setZero(M_A.size());
+                if (wb.weights[0] > 0.0) {
+                    if (P_bridges != nullptr) {
+                        const MatType& P1 = (*P_bridges)[static_cast<size_t>(b_idx)][0];
+                        Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                        D_buf.noalias() = (P1 * Y_buf).cwiseProduct(M_C);
+                    } else {
+                        MatType P1 = model.transition_matrix(wb.branch_lengths[0] * branch_scale);
+                        Y_buf.noalias() = M_A.cwiseProduct(M_B);
+                        D_buf.noalias() = (P1 * Y_buf).cwiseProduct(M_C);
+                    }
+                    out_L.noalias() += wb.weights[0] * D_buf;
+                }
+                if (wb.weights[1] > 0.0) {
+                    if (P_bridges != nullptr) {
+                        const MatType& P2 = (*P_bridges)[static_cast<size_t>(b_idx)][1];
+                        Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                        D_buf.noalias() = (P2 * Y_buf).cwiseProduct(M_B);
+                    } else {
+                        MatType P2 = model.transition_matrix(wb.branch_lengths[1] * branch_scale);
+                        Y_buf.noalias() = M_A.cwiseProduct(M_C);
+                        D_buf.noalias() = (P2 * Y_buf).cwiseProduct(M_B);
+                    }
+                    out_L.noalias() += wb.weights[1] * D_buf;
+                }
+                if (wb.weights[2] > 0.0) {
+                    if (P_bridges != nullptr) {
+                        const MatType& P3 = (*P_bridges)[static_cast<size_t>(b_idx)][2];
+                        Y_buf.noalias() = M_B.cwiseProduct(M_C);
+                        D_buf.noalias() = (P3 * Y_buf).cwiseProduct(M_A);
+                    } else {
+                        MatType P3 = model.transition_matrix(wb.branch_lengths[2] * branch_scale);
+                        Y_buf.noalias() = M_B.cwiseProduct(M_C);
+                        D_buf.noalias() = (P3 * Y_buf).cwiseProduct(M_A);
+                    }
+                    out_L.noalias() += wb.weights[2] * D_buf;
+                }
+            };
+
+            if constexpr (VecType::RowsAtCompileTime == Eigen::Dynamic) {
+                thread_local VecType tl_m_a, tl_m_b, tl_m_c, tl_y, tl_d;
+                eval_bridge(tl_m_a, tl_m_b, tl_m_c, tl_y, tl_d);
+            } else {
+                VecType M_A, M_B, M_C, Y_buf, D_buf;
+                eval_bridge(M_A, M_B, M_C, Y_buf, D_buf);
             }
         } else {
             if (!nodes[nid].children.empty()) {
@@ -231,16 +273,26 @@ public:
                 out_L.setOnes();
             }
             out_child_scale_sum = 0.0;
-            for (int32_t cid : nodes[nid].children) {
-                out_L.array() *= (P_branches[cid] * node_L[cid]).array();
-                out_child_scale_sum += node_log_scale[cid];
-                double cur_max = out_L.maxCoeff();
-                while (cur_max < SCALER_THRESH && cur_max > 0.0) {
-                    out_L *= SCALER_UP;
-                    cur_max *= SCALER_UP;
-                    boost_mult *= SCALER_UP;
-                    boost_count++;
+            auto accum_children = [&](VecType& child_buf) {
+                for (int32_t cid : nodes[nid].children) {
+                    child_buf.noalias() = P_branches[cid] * node_L[cid];
+                    out_L.array() *= child_buf.array();
+                    out_child_scale_sum += node_log_scale[cid];
+                    double cur_max = out_L.maxCoeff();
+                    while (cur_max < SCALER_THRESH && cur_max > 0.0) {
+                        out_L *= SCALER_UP;
+                        cur_max *= SCALER_UP;
+                        boost_mult *= SCALER_UP;
+                        boost_count++;
+                    }
                 }
+            };
+            if constexpr (VecType::RowsAtCompileTime == Eigen::Dynamic) {
+                thread_local VecType tl_child_buf;
+                accum_children(tl_child_buf);
+            } else {
+                VecType child_buf;
+                accum_children(child_buf);
             }
         }
 

@@ -110,6 +110,13 @@ public:
 
     SiteVisualizer(size_t total_sites, size_t total_patterns, SiteVisualizerConfig cfg = SiteVisualizerConfig{})
         : num_sites(total_sites), num_patterns(total_patterns), config(std::move(cfg)) {
+        if (config.quiet) {
+            start_time = std::chrono::steady_clock::now();
+            last_render_time = start_time;
+            last_log_time = start_time;
+            return;
+        }
+
         is_tty = config.force_tty || core::Console::is_terminal();
 
         int term_w = core::Console::terminal_width(80);
@@ -130,14 +137,12 @@ public:
         last_render_time = start_time;
         last_log_time = start_time;
 
-        if (!config.quiet) {
-            if (is_tty && config.enable_chart) {
-                try_render(true);
-            } else if (!is_tty) {
-                std::cout << core::Console::bold("[" + config.method_name + "] ")
-                          << "Analyzing " << num_sites << " codon sites ("
-                          << num_patterns << " unique patterns)...\n" << std::flush;
-            }
+        if (is_tty && config.enable_chart) {
+            try_render(true);
+        } else if (!is_tty) {
+            std::cout << core::Console::bold("[" + config.method_name + "] ")
+                      << "Analyzing " << num_sites << " codon sites ("
+                      << num_patterns << " unique patterns)...\n" << std::flush;
         }
     }
 
@@ -151,6 +156,7 @@ public:
         Scalar metric_value = 0.0,
         const std::string& detail_text = ""
     ) {
+        if (config.quiet) return;
         if (site_idx >= num_sites) return;
         (void)metric_value;
 
@@ -215,6 +221,7 @@ public:
     ) {
         (void)pattern_idx;
         (void)metric_value;
+        if (config.quiet) return;
         Scalar neg_log_p = 0.0;
         if (p_value > 0.0) {
             neg_log_p = -std::log10(std::clamp(p_value, 1e-15, 1.0));

@@ -4739,8 +4739,10 @@ private:
         // Notice: Q(α, β) = α (Q_syn + (β/α) Q_non). For any ratio ω = β/α, we can either diagonalize
         // symmetric(Q(1, ω)) once per Nelder-Mead step (only ONE 61x61 eigendecomposition for all B branches!)
         // instead of computing B separate matrix exponentials per evaluation!
+#ifndef __EMSCRIPTEN__
         Vector sqrt_pi_base = pi_codon.array().max(1e-15).sqrt();
         Vector inv_sqrt_pi_base = 1.0 / sqrt_pi_base.array();
+        (void)inv_sqrt_pi_base;
 
         auto spectral_decompose_regime_omega = [&](size_t k_reg, Scalar omega_val) -> SpectralDecomp {
             Matrix Q_w = m_syn_reg[k_reg].Q + omega_val * m_non_reg[k_reg].Q;
@@ -4757,6 +4759,7 @@ private:
             sd.L = es.eigenvectors().transpose() * sqrt_pi_reg[k_reg].asDiagonal();
             return sd;
         };
+#endif
 
         // ---------------------------------------------------------------------
         // 3A. MEME Episodic Site Scan + Decision 1 Active-Set Continuous Polish

@@ -549,7 +549,7 @@ int run_busted_ph(int argc, char* argv[]) {
     return run_busted(static_cast<int>(args.size()), args.data());
 }
 
-#ifndef HYPHY3_COMBINED_DRIVER
+#ifdef HYPHY3_LEGACY_STANDALONE_MAIN
 int main(int argc, char* argv[]) {
     try {
         return run_busted(argc, argv);

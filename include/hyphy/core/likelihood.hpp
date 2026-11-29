@@ -9,6 +9,7 @@
 #include <iostream>
 #include <cctype>
 #include <algorithm>
+#include <bit>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -48,6 +49,141 @@ public:
             neumaier_acc(sum, c, x);
         }
         return sum + c;
+    }
+
+    static Scalar neumaier_frobenius_dot(const Matrix& A, const Matrix& B) {
+        Scalar sum = 0.0;
+        Scalar c = 0.0;
+        const Eigen::Index cols = A.cols();
+        const Eigen::Index rows = A.rows();
+        for (Eigen::Index col = 0; col < cols; ++col) {
+            for (Eigen::Index row = 0; row < rows; ++row) {
+                neumaier_acc(sum, c, A(row, col) * B(row, col));
+            }
+        }
+        return sum + c;
+    }
+
+    static inline void compute_symmetric_loewner(const Vector& evals, Scalar tb, Matrix& E) {
+        const int S = static_cast<int>(evals.size());
+        Vector exp_lam = (evals * tb).array().exp().matrix();
+        E.resize(S, S);
+        for (int i = 0; i < S; ++i) {
+            const Scalar li = evals(i);
+            const Scalar ei = exp_lam(i);
+            E(i, i) = tb * ei;
+            for (int j = i + 1; j < S; ++j) {
+                const Scalar diff = li - evals(j);
+                const Scalar val = (std::abs(diff) < 1e-9) ? (tb * ei) : ((ei - exp_lam(j)) / diff);
+                E(i, j) = val;
+                E(j, i) = val;
+            }
+        }
+    }
+
+    template <typename VecType>
+    static inline void compute_leaf_P_D_single(
+        const Matrix& P_cid,
+        const SitePattern& pattern,
+        size_t t_idx,
+        int S,
+        VecType& out_col
+    ) {
+        if (out_col.size() != S) {
+            out_col.resize(S);
+        }
+        if (t_idx == static_cast<size_t>(-1) || t_idx >= pattern.states.size()) {
+            out_col.noalias() = P_cid.rowwise().sum();
+            return;
+        }
+        const int8_t st = pattern.states[t_idx];
+        if (st >= 0 && st < S) {
+            out_col = P_cid.col(st);
+            return;
+        }
+        if (t_idx < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t_idx] != 0) {
+            const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+            uint64_t mask = pattern.ambiguous_masks[t_idx] & all_sense;
+            if (mask == 0) {
+                out_col.setZero();
+                return;
+            }
+            if (mask == all_sense) {
+                out_col.noalias() = P_cid.rowwise().sum();
+                return;
+            }
+            const int first_s = std::countr_zero(mask);
+            out_col = P_cid.col(first_s);
+            mask &= (mask - 1);
+            while (mask) {
+                const int s = std::countr_zero(mask);
+                out_col += P_cid.col(s);
+                mask &= (mask - 1);
+            }
+            return;
+        }
+        out_col.noalias() = P_cid.rowwise().sum();
+    }
+
+    static inline void compute_leaf_P_D_batch(
+        const Matrix& P_cid,
+        const Alignment& aln,
+        size_t p_start,
+        Eigen::Index B,
+        size_t t_idx,
+        int S,
+        Eigen::Ref<Matrix> out_P_D,
+        Vector& row_sum_scratch
+    ) {
+        if (t_idx == static_cast<size_t>(-1)) {
+            row_sum_scratch.noalias() = P_cid.rowwise().sum();
+            out_P_D.colwise() = row_sum_scratch;
+            return;
+        }
+        bool has_row_sum = false;
+        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+        for (Eigen::Index b = 0; b < B; ++b) {
+            const SitePattern& pat = aln.patterns[p_start + static_cast<size_t>(b)];
+            auto col = out_P_D.col(b);
+            if (t_idx >= pat.states.size()) {
+                if (!has_row_sum) {
+                    row_sum_scratch.noalias() = P_cid.rowwise().sum();
+                    has_row_sum = true;
+                }
+                col = row_sum_scratch;
+                continue;
+            }
+            const int8_t st = pat.states[t_idx];
+            if (st >= 0 && st < S) {
+                col = P_cid.col(st);
+            } else if (t_idx < pat.ambiguous_masks.size() && pat.ambiguous_masks[t_idx] != 0) {
+                uint64_t mask = pat.ambiguous_masks[t_idx] & all_sense;
+                if (mask == 0) {
+                    col.setZero();
+                } else if (mask == all_sense) {
+                    if (!has_row_sum) {
+                        row_sum_scratch.noalias() = P_cid.rowwise().sum();
+                        has_row_sum = true;
+                    }
+                    col = row_sum_scratch;
+                } else {
+                    const int first_s = std::countr_zero(mask);
+                    col = P_cid.col(first_s);
+                    mask &= (mask - 1);
+                    while (mask) {
+                        const int s = std::countr_zero(mask);
+                        col += P_cid.col(s);
+                        mask &= (mask - 1);
+                    }
+                }
+            } else {
+                if (!has_row_sum) {
+                    row_sum_scratch.noalias() = P_cid.rowwise().sum();
+                    has_row_sum = true;
+                }
+                col = row_sum_scratch;
+            }
+        }
     }
 
     template <typename VecType>
@@ -218,6 +354,7 @@ public:
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         int n_threads = optimal_omp_threads(num_patterns, 32);
+        (void)n_threads;
 
         #pragma omp parallel num_threads(n_threads)
         {
@@ -375,14 +512,27 @@ public:
     struct BatchedInsideWorkspace {
         std::vector<Matrix> D;              // [num_nodes] each S x B_cap
         Matrix M_tmp;                       // S x B_cap scratch for P_branches[cid] * D[cid]
+        Matrix M_A;                         // S x B_cap Wheatstone bridge child message
+        Matrix M_B;                         // S x B_cap Wheatstone bridge child message
+        Matrix M_C;                         // S x B_cap Wheatstone bridge child message
+        Matrix Y_tmp;                       // S x B_cap Wheatstone bridge product
+        Matrix PB_Y;                        // S x B_cap Wheatstone bridge transition product
+        Vector row_sum_scratch;             // S scratch for gap/N leaf transitions
         Eigen::MatrixXd node_log_scale;     // num_nodes x B_cap
         Vector root_L;                      // B_cap
         Vector root_log_L;                  // B_cap
 
         void init(size_t num_nodes, int S, size_t B_cap) {
-            if (D.size() != num_nodes || (num_nodes > 0 && (D[0].rows() != S || static_cast<size_t>(D[0].cols()) < B_cap))) {
+            if (D.size() != num_nodes || (num_nodes > 0 && (D[0].rows() != S || static_cast<size_t>(D[0].cols()) < B_cap))
+                || M_A.rows() != S || static_cast<size_t>(M_A.cols()) < B_cap) {
                 D.assign(num_nodes, Matrix::Zero(S, B_cap));
                 M_tmp.resize(S, B_cap);
+                M_A.resize(S, B_cap);
+                M_B.resize(S, B_cap);
+                M_C.resize(S, B_cap);
+                Y_tmp.resize(S, B_cap);
+                PB_Y.resize(S, B_cap);
+                row_sum_scratch.resize(S);
                 node_log_scale.resize(num_nodes, B_cap);
                 root_L.resize(B_cap);
                 root_log_L.resize(B_cap);
@@ -396,6 +546,10 @@ public:
         std::vector<Matrix> V;              // [num_nodes] each S x B_cap
         std::vector<Matrix> P_D;            // [num_nodes] each S x B_cap
         std::vector<Matrix> U;              // [num_nodes] each S x B_cap
+        Matrix Y_tmp;                       // S x B_cap Wheatstone bridge product
+        Matrix PB_Y;                        // S x B_cap Wheatstone bridge transition product
+        Matrix QT_Y;                        // S x B_cap Wheatstone bridge adjoint product
+        Vector row_sum_scratch;             // S scratch for gap/N leaf transitions
         Eigen::MatrixXi boost_counts;       // num_nodes x B_cap
         Eigen::MatrixXd node_log_scale;     // num_nodes x B_cap
         std::vector<Matrix> pref;           // [max_children] each S x B_cap
@@ -406,11 +560,16 @@ public:
         Vector log_likelihood;              // B_cap
 
         void init(size_t num_nodes, int S, size_t B_cap) {
-            if (D.size() != num_nodes || (num_nodes > 0 && (D[0].rows() != S || static_cast<size_t>(D[0].cols()) < B_cap))) {
+            if (D.size() != num_nodes || (num_nodes > 0 && (D[0].rows() != S || static_cast<size_t>(D[0].cols()) < B_cap))
+                || Y_tmp.rows() != S || static_cast<size_t>(Y_tmp.cols()) < B_cap) {
                 D.assign(num_nodes, Matrix::Zero(S, B_cap));
                 V.assign(num_nodes, Matrix::Zero(S, B_cap));
                 P_D.assign(num_nodes, Matrix::Zero(S, B_cap));
                 U.assign(num_nodes, Matrix::Zero(S, B_cap));
+                Y_tmp.resize(S, B_cap);
+                PB_Y.resize(S, B_cap);
+                QT_Y.resize(S, B_cap);
+                row_sum_scratch.resize(S);
                 boost_counts.resize(num_nodes, B_cap);
                 node_log_scale.resize(num_nodes, B_cap);
                 likelihood.resize(B_cap);
@@ -441,16 +600,28 @@ public:
         size_t num_nodes = tree.num_nodes();
         ws.init(num_nodes, S, static_cast<size_t>(B));
 
+        auto eval_child_P_D = [&](int32_t cid, Eigen::Ref<Matrix> out_block, bool& is_leaf_out) {
+            if (tree.nodes[cid].is_leaf) {
+                is_leaf_out = true;
+                compute_leaf_P_D_batch(P_branches[cid], aln, p_start, B, leaf_to_taxon[cid], S, out_block, ws.row_sum_scratch);
+            } else {
+                is_leaf_out = false;
+                out_block.noalias() = P_branches[cid] * ws.D[cid].leftCols(B);
+            }
+        };
+
         for (int32_t nid : tree.post_order) {
             const auto& node = tree.nodes[nid];
             auto D_nid = ws.D[nid].leftCols(B);
 
             if (node.is_leaf) {
-                size_t t_idx = leaf_to_taxon[nid];
-                for (Eigen::Index b = 0; b < B; ++b) {
-                    auto col = D_nid.col(b);
-                    init_leaf_likelihood(aln.patterns[p_start + b], t_idx, S, col);
-                    ws.node_log_scale(nid, b) = 0.0;
+                if (nid == tree.root_id) {
+                    size_t t_idx = leaf_to_taxon[nid];
+                    for (Eigen::Index b = 0; b < B; ++b) {
+                        auto col = D_nid.col(b);
+                        init_leaf_likelihood(aln.patterns[p_start + b], t_idx, S, col);
+                        ws.node_log_scale(nid, b) = 0.0;
+                    }
                 }
             } else {
                 int32_t b_idx = tree.bridge_index(nid);
@@ -460,14 +631,19 @@ public:
                     int32_t id_B = wb.children[1];
                     int32_t id_C = wb.children[2];
 
-                    Matrix M_A(S, B), M_B(S, B), M_C(S, B);
-                    M_A.noalias() = P_branches[id_A] * ws.D[id_A].leftCols(B);
-                    M_B.noalias() = P_branches[id_B] * ws.D[id_B].leftCols(B);
-                    M_C.noalias() = P_branches[id_C] * ws.D[id_C].leftCols(B);
-                    ws.node_log_scale.row(nid).head(B) =
-                        ws.node_log_scale.row(id_A).head(B) +
-                        ws.node_log_scale.row(id_B).head(B) +
-                        ws.node_log_scale.row(id_C).head(B);
+                    auto M_A = ws.M_A.leftCols(B);
+                    auto M_B = ws.M_B.leftCols(B);
+                    auto M_C = ws.M_C.leftCols(B);
+                    bool leaf_A = false, leaf_B = false, leaf_C = false;
+                    eval_child_P_D(id_A, M_A, leaf_A);
+                    eval_child_P_D(id_B, M_B, leaf_B);
+                    eval_child_P_D(id_C, M_C, leaf_C);
+
+                    auto scale_row = ws.node_log_scale.row(nid).head(B);
+                    scale_row.setZero();
+                    if (!leaf_A) scale_row += ws.node_log_scale.row(id_A).head(B);
+                    if (!leaf_B) scale_row += ws.node_log_scale.row(id_B).head(B);
+                    if (!leaf_C) scale_row += ws.node_log_scale.row(id_C).head(B);
 
                     auto get_P_br = [&](int r) -> const Matrix& {
                         if (P_bridges == nullptr || static_cast<size_t>(b_idx) >= P_bridges->size()) {
@@ -477,7 +653,8 @@ public:
                     };
 
                     D_nid.setZero();
-                    Matrix Y_tmp(S, B), PB_Y(S, B);
+                    auto Y_tmp = ws.Y_tmp.leftCols(B);
+                    auto PB_Y = ws.PB_Y.leftCols(B);
                     if (wb.weights[0] > 0.0) {
                         Y_tmp.array() = M_A.array() * M_B.array();
                         PB_Y.noalias() = get_P_br(0) * Y_tmp;
@@ -501,7 +678,9 @@ public:
                             max_val *= SCALER_UP;
                             boost_count++;
                         }
-                        ws.node_log_scale(nid, b) -= boost_count * LOG_SCALER;
+                        if (boost_count > 0) {
+                            ws.node_log_scale(nid, b) -= boost_count * LOG_SCALER;
+                        }
                     }
                 } else {
                     D_nid.setOnes();
@@ -509,10 +688,12 @@ public:
                     auto M_sub = ws.M_tmp.leftCols(B);
 
                     for (int32_t cid : node.children) {
-                        // Single BLAS GEMM: (S x S) * (S x B) -> (S x B)
-                        M_sub.noalias() = P_branches[cid] * ws.D[cid].leftCols(B);
+                        bool is_leaf_c = false;
+                        eval_child_P_D(cid, M_sub, is_leaf_c);
                         D_nid.array() *= M_sub.array();
-                        ws.node_log_scale.row(nid).head(B) += ws.node_log_scale.row(cid).head(B);
+                        if (!is_leaf_c) {
+                            ws.node_log_scale.row(nid).head(B) += ws.node_log_scale.row(cid).head(B);
+                        }
 
                         for (Eigen::Index b = 0; b < B; ++b) {
                             double cur_max = D_nid.col(b).maxCoeff();
@@ -578,7 +759,7 @@ public:
         size_t num_nodes = tree.num_nodes();
         ws.init(num_nodes, S, static_cast<size_t>(B));
 
-        // 1. Post-order (bottom-up) pass: compute D[nid] (S x B) and cache P_D[cid] = P_branches[cid] * D[cid] via GEMM
+        // 1. Post-order (bottom-up) pass: compute D[nid] (S x B) and cache P_D[cid]
         for (int32_t nid : tree.post_order) {
             const auto& node = tree.nodes[nid];
             auto D_nid = ws.D[nid].leftCols(B);
@@ -593,8 +774,15 @@ public:
                 }
             } else {
                 for (int32_t cid : node.children) {
-                    // Single BLAS GEMM: (S x S) * (S x B) -> (S x B)
-                    ws.P_D[cid].leftCols(B).noalias() = P_branches[cid] * ws.D[cid].leftCols(B);
+                    if (tree.nodes[cid].is_leaf) {
+                        compute_leaf_P_D_batch(
+                            P_branches[cid], aln, p_start, B, leaf_to_taxon[cid], S,
+                            ws.P_D[cid].leftCols(B), ws.row_sum_scratch
+                        );
+                    } else {
+                        // Single BLAS GEMM: (S x S) * (S x B) -> (S x B)
+                        ws.P_D[cid].leftCols(B).noalias() = P_branches[cid] * ws.D[cid].leftCols(B);
+                    }
                 }
 
                 int32_t b_idx = tree.bridge_index(nid);
@@ -620,7 +808,8 @@ public:
                     };
 
                     D_nid.setZero();
-                    Matrix Y_tmp(S, B), PB_Y(S, B);
+                    auto Y_tmp = ws.Y_tmp.leftCols(B);
+                    auto PB_Y = ws.PB_Y.leftCols(B);
                     if (wb.weights[0] > 0.0) {
                         Y_tmp.array() = M_A.array() * M_B.array();
                         PB_Y.noalias() = get_P_br(0) * Y_tmp;
@@ -689,7 +878,7 @@ public:
             }
         }
 
-        // 2. Pre-order (top-down) pass: compute V[vid] and U[vid] = P_branches[vid]^T * V[vid] via GEMM
+        // 2. Pre-order (top-down) pass: compute V[vid] and (for non-leaf vid) U[vid] = P_branches[vid]^T * V[vid]
         ws.U[tree.root_id].leftCols(B).colwise() = pi;
 
         for (auto it = tree.post_order.rbegin(); it != tree.post_order.rend(); ++it) {
@@ -727,7 +916,9 @@ public:
                 V_B.setZero();
                 V_C.setZero();
 
-                Matrix Y_tmp(S, B), PB_Y(S, B), QT_Y(S, B);
+                auto Y_tmp = ws.Y_tmp.leftCols(B);
+                auto PB_Y = ws.PB_Y.leftCols(B);
+                auto QT_Y = ws.QT_Y.leftCols(B);
                 if (wb.weights[0] > 0.0) {
                     const Matrix& P0 = get_P_br(0);
                     Y_tmp.array() = M_A.array() * M_B.array();
@@ -772,12 +963,15 @@ public:
                             net_boost++;
                         }
                     }
-                    ws.U[vid].leftCols(B).noalias() = P_branches[vid].transpose() * V_vid;
+                    if (!tree.nodes[vid].is_leaf) {
+                        ws.U[vid].leftCols(B).noalias() = P_branches[vid].transpose() * V_vid;
+                    }
                 }
                 continue;
             }
 
-            if (ws.pref.size() < num_children || (num_children > 0 && static_cast<size_t>(ws.pref[0].cols()) < static_cast<size_t>(B))) {
+            if (ws.pref.size() < num_children ||
+                (num_children > 0 && (ws.pref[0].rows() != S || static_cast<size_t>(ws.pref[0].cols()) < static_cast<size_t>(B)))) {
                 ws.pref.assign(num_children, Matrix::Ones(S, ws.D[0].cols()));
                 ws.suff.assign(num_children, Matrix::Ones(S, ws.D[0].cols()));
                 ws.pref_boost.resize(num_children, ws.D[0].cols());
@@ -835,8 +1029,10 @@ public:
                         net_boost++;
                     }
                 }
-                // Single BLAS GEMM: (S x S)^T * (S x B) -> (S x B)
-                ws.U[vid].leftCols(B).noalias() = P_branches[vid].transpose() * V_vid;
+                // Single BLAS GEMM: (S x S)^T * (S x B) -> (S x B) (skipped for leaves whose U is never read)
+                if (!tree.nodes[vid].is_leaf) {
+                    ws.U[vid].leftCols(B).noalias() = P_branches[vid].transpose() * V_vid;
+                }
             }
         }
     }
@@ -863,6 +1059,7 @@ public:
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         int n_threads = optimal_omp_threads(num_patterns, 32);
+        (void)n_threads;
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
 
@@ -888,7 +1085,7 @@ public:
 
         #pragma omp parallel num_threads(n_threads)
         {
-            BatchedInsideWorkspace ws;
+            thread_local BatchedInsideWorkspace ws;
             ws.init(num_nodes, S, tile_size);
 
             #pragma omp for schedule(static)
@@ -927,6 +1124,8 @@ public:
         std::vector<int> pref_boost;
         std::vector<int> suff_boost;
         Vector v_msg;
+        Vector PB_tmp;
+        Vector QT_tmp;
         Scalar likelihood = 0.0;
         Scalar log_likelihood = 0.0;
 
@@ -939,6 +1138,8 @@ public:
                 boost_counts.assign(num_nodes, 0);
                 node_log_scale.assign(num_nodes, 0.0);
                 v_msg.resize(S);
+                PB_tmp.resize(S);
+                QT_tmp.resize(S);
             }
         }
     };
@@ -956,11 +1157,12 @@ public:
         const double SCALER_THRESH = 1e-150;
         const double SCALER_UP = 1e150;
         const double SCALER_DOWN = 1e-150;
+        const double LOG_SCALER = 345.38776394910684;
 
         size_t num_nodes = tree.num_nodes();
         ws.init(num_nodes, S);
 
-        // 1. Post-order (bottom-up) pass to compute D and cache P_D
+        // 1. Post-order (bottom-up) pass to compute D and cache P_D (no duplicate P*D in internal node eval)
         for (int32_t nid : tree.post_order) {
             const auto& node = tree.nodes[nid];
             if (node.is_leaf) {
@@ -969,14 +1171,72 @@ public:
                 ws.node_log_scale[nid] = 0.0;
                 ws.boost_counts[nid] = 0;
             } else {
-                double child_scale_sum = 0.0;
                 for (int32_t cid : node.children) {
-                    ws.P_D[cid].noalias() = P_branches[cid] * ws.D[cid];
+                    if (tree.nodes[cid].is_leaf) {
+                        compute_leaf_P_D_single(P_branches[cid], pattern, leaf_to_taxon[cid], S, ws.P_D[cid]);
+                    } else {
+                        ws.P_D[cid].noalias() = P_branches[cid] * ws.D[cid];
+                    }
                 }
+
                 int boost_cnt = 0;
-                tree.eval_internal_node(nid, P_branches, ws.D, ws.node_log_scale, ws.D[nid], child_scale_sum, P_bridges, nullptr, &boost_cnt);
+                double child_scale_sum = 0.0;
+                int32_t b_idx = tree.bridge_index(nid);
+                if (b_idx >= 0) {
+                    const auto& wb = tree.bridges[static_cast<size_t>(b_idx)];
+                    int32_t id_A = wb.children[0];
+                    int32_t id_B = wb.children[1];
+                    int32_t id_C = wb.children[2];
+                    const Vector& M_A = ws.P_D[id_A];
+                    const Vector& M_B = ws.P_D[id_B];
+                    const Vector& M_C = ws.P_D[id_C];
+                    child_scale_sum = ws.node_log_scale[id_A] + ws.node_log_scale[id_B] + ws.node_log_scale[id_C];
+
+                    auto get_P_br = [&](int r) -> const Matrix& {
+                        if (P_bridges == nullptr || static_cast<size_t>(b_idx) >= P_bridges->size()) {
+                            throw std::logic_error("Wheatstone bridge transition matrices P_bridges required when tree has bridges");
+                        }
+                        return (*P_bridges)[static_cast<size_t>(b_idx)][r];
+                    };
+
+                    ws.D[nid].setZero();
+                    if (wb.weights[0] > 0.0) {
+                        ws.QT_tmp.noalias() = M_A.cwiseProduct(M_B);
+                        ws.PB_tmp.noalias() = get_P_br(0) * ws.QT_tmp;
+                        ws.D[nid].array() += wb.weights[0] * ws.PB_tmp.array() * M_C.array();
+                    }
+                    if (wb.weights[1] > 0.0) {
+                        ws.QT_tmp.noalias() = M_A.cwiseProduct(M_C);
+                        ws.PB_tmp.noalias() = get_P_br(1) * ws.QT_tmp;
+                        ws.D[nid].array() += wb.weights[1] * ws.PB_tmp.array() * M_B.array();
+                    }
+                    if (wb.weights[2] > 0.0) {
+                        ws.QT_tmp.noalias() = M_B.cwiseProduct(M_C);
+                        ws.PB_tmp.noalias() = get_P_br(2) * ws.QT_tmp;
+                        ws.D[nid].array() += wb.weights[2] * ws.PB_tmp.array() * M_A.array();
+                    }
+                } else {
+                    ws.D[nid].setOnes(S);
+                    for (int32_t cid : node.children) {
+                        ws.D[nid].array() *= ws.P_D[cid].array();
+                        child_scale_sum += ws.node_log_scale[cid];
+                        double cur_max = ws.D[nid].maxCoeff();
+                        while (cur_max < SCALER_THRESH && cur_max > 0.0) {
+                            ws.D[nid] *= SCALER_UP;
+                            cur_max *= SCALER_UP;
+                            boost_cnt++;
+                        }
+                    }
+                }
+
+                double max_val = ws.D[nid].maxCoeff();
+                while (max_val < SCALER_THRESH && max_val > 0.0) {
+                    ws.D[nid] *= SCALER_UP;
+                    max_val *= SCALER_UP;
+                    boost_cnt++;
+                }
                 ws.boost_counts[nid] = boost_cnt;
-                ws.node_log_scale[nid] = child_scale_sum;
+                ws.node_log_scale[nid] = child_scale_sum - boost_cnt * LOG_SCALER;
             }
         }
 
@@ -987,7 +1247,7 @@ public:
             ws.log_likelihood = -1e20;
         }
 
-        // 2. Pre-order (top-down) pass to compute U and V reusing cached P_D
+        // 2. Pre-order (top-down) pass to compute V and (for internal vid) U reusing cached P_D
         // Uses scaled prefix/suffix sibling products + integer boost counts to prevent
         // both sibling underflow and B[uid] = (1e150)^k overflow on high-degree polytomies.
         ws.U[tree.root_id] = pi;
@@ -1026,27 +1286,33 @@ public:
 
                 if (wb.weights[0] > 0.0) {
                     const Matrix& P0 = get_P_br(0);
-                    Vector PB0 = P0 * M_A.cwiseProduct(M_B);
-                    Vector QT0 = P0.transpose() * U_uid.cwiseProduct(M_C);
-                    ws.V[id_A].noalias() += wb.weights[0] * QT0.cwiseProduct(M_B);
-                    ws.V[id_B].noalias() += wb.weights[0] * QT0.cwiseProduct(M_A);
-                    ws.V[id_C].noalias() += wb.weights[0] * U_uid.cwiseProduct(PB0);
+                    ws.v_msg.noalias() = M_A.cwiseProduct(M_B);
+                    ws.PB_tmp.noalias() = P0 * ws.v_msg;
+                    ws.v_msg.noalias() = U_uid.cwiseProduct(M_C);
+                    ws.QT_tmp.noalias() = P0.transpose() * ws.v_msg;
+                    ws.V[id_A].array() += wb.weights[0] * ws.QT_tmp.array() * M_B.array();
+                    ws.V[id_B].array() += wb.weights[0] * ws.QT_tmp.array() * M_A.array();
+                    ws.V[id_C].array() += wb.weights[0] * U_uid.array() * ws.PB_tmp.array();
                 }
                 if (wb.weights[1] > 0.0) {
                     const Matrix& P1 = get_P_br(1);
-                    Vector PB1 = P1 * M_A.cwiseProduct(M_C);
-                    Vector QT1 = P1.transpose() * U_uid.cwiseProduct(M_B);
-                    ws.V[id_A].noalias() += wb.weights[1] * QT1.cwiseProduct(M_C);
-                    ws.V[id_B].noalias() += wb.weights[1] * U_uid.cwiseProduct(PB1);
-                    ws.V[id_C].noalias() += wb.weights[1] * QT1.cwiseProduct(M_A);
+                    ws.v_msg.noalias() = M_A.cwiseProduct(M_C);
+                    ws.PB_tmp.noalias() = P1 * ws.v_msg;
+                    ws.v_msg.noalias() = U_uid.cwiseProduct(M_B);
+                    ws.QT_tmp.noalias() = P1.transpose() * ws.v_msg;
+                    ws.V[id_A].array() += wb.weights[1] * ws.QT_tmp.array() * M_C.array();
+                    ws.V[id_B].array() += wb.weights[1] * U_uid.array() * ws.PB_tmp.array();
+                    ws.V[id_C].array() += wb.weights[1] * ws.QT_tmp.array() * M_A.array();
                 }
                 if (wb.weights[2] > 0.0) {
                     const Matrix& P2 = get_P_br(2);
-                    Vector PB2 = P2 * M_B.cwiseProduct(M_C);
-                    Vector QT2 = P2.transpose() * U_uid.cwiseProduct(M_A);
-                    ws.V[id_A].noalias() += wb.weights[2] * U_uid.cwiseProduct(PB2);
-                    ws.V[id_B].noalias() += wb.weights[2] * QT2.cwiseProduct(M_C);
-                    ws.V[id_C].noalias() += wb.weights[2] * QT2.cwiseProduct(M_B);
+                    ws.v_msg.noalias() = M_B.cwiseProduct(M_C);
+                    ws.PB_tmp.noalias() = P2 * ws.v_msg;
+                    ws.v_msg.noalias() = U_uid.cwiseProduct(M_A);
+                    ws.QT_tmp.noalias() = P2.transpose() * ws.v_msg;
+                    ws.V[id_A].array() += wb.weights[2] * U_uid.array() * ws.PB_tmp.array();
+                    ws.V[id_B].array() += wb.weights[2] * ws.QT_tmp.array() * M_C.array();
+                    ws.V[id_C].array() += wb.weights[2] * ws.QT_tmp.array() * M_B.array();
                 }
 
                 int total_boost = ws.boost_counts[uid];
@@ -1060,16 +1326,18 @@ public:
                         ws.V[vid] *= SCALER_DOWN;
                         net_boost++;
                     }
-                    ws.U[vid].noalias() = P_branches[vid].transpose() * ws.V[vid];
+                    if (!tree.nodes[vid].is_leaf) {
+                        ws.U[vid].noalias() = P_branches[vid].transpose() * ws.V[vid];
+                    }
                 }
                 continue;
             }
 
-            if (ws.pref.size() < num_children) {
-                ws.pref.resize(num_children, Vector::Ones(S));
-                ws.suff.resize(num_children, Vector::Ones(S));
-                ws.pref_boost.resize(num_children, 0);
-                ws.suff_boost.resize(num_children, 0);
+            if (ws.pref.size() < num_children || (num_children > 0 && ws.pref[0].size() != S)) {
+                ws.pref.assign(num_children, Vector::Ones(S));
+                ws.suff.assign(num_children, Vector::Ones(S));
+                ws.pref_boost.assign(num_children, 0);
+                ws.suff_boost.assign(num_children, 0);
             }
 
             // Prefix products: pref[i] = prod_{j < i} P_D[children[j]] (with dynamic rescaling)
@@ -1118,7 +1386,9 @@ public:
                     net_boost++;
                 }
                 ws.V[vid] = ws.v_msg;
-                ws.U[vid].noalias() = P_branches[vid].transpose() * ws.v_msg;
+                if (!tree.nodes[vid].is_leaf) {
+                    ws.U[vid].noalias() = P_branches[vid].transpose() * ws.v_msg;
+                }
             }
         }
     }
@@ -1250,15 +1520,26 @@ public:
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         Matrix pattern_grad = Matrix::Zero(num_nodes, num_patterns);
         int n_threads = optimal_omp_threads(num_patterns, 32);
+        (void)n_threads;
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
 
         #pragma omp parallel num_threads(n_threads)
         {
-            BatchedInsideOutsideWorkspace ws;
+            thread_local BatchedInsideOutsideWorkspace ws;
             ws.init(num_nodes, S, tile_size);
-            Matrix dP_D(S, tile_size);
-            Vector inv_L_vec(tile_size);
+            thread_local Matrix dP_D;
+            if (dP_D.rows() != S || static_cast<size_t>(dP_D.cols()) < tile_size) {
+                dP_D.resize(S, tile_size);
+            }
+            thread_local Vector inv_L_vec;
+            if (static_cast<size_t>(inv_L_vec.size()) < tile_size) {
+                inv_L_vec.resize(tile_size);
+            }
+            thread_local Vector row_sum_grad;
+            if (row_sum_grad.size() != S) {
+                row_sum_grad.resize(S);
+            }
 
             #pragma omp for schedule(static)
             for (size_t t = 0; t < num_tiles; ++t) {
@@ -1285,8 +1566,14 @@ public:
                     if (node.id != tree.root_id) {
                         int32_t vid = node.id;
                         auto dP_D_sub = dP_D.leftCols(B);
-                        // Batched GEMM: (S x S) * (S x B) -> (S x B)
-                        dP_D_sub.noalias() = dP_branches[vid] * ws.D[vid].leftCols(B);
+                        if (node.is_leaf) {
+                            compute_leaf_P_D_batch(
+                                dP_branches[vid], aln, p_start, B, leaf_to_taxon[vid], S, dP_D_sub, row_sum_grad
+                            );
+                        } else {
+                            // Batched GEMM: (S x S) * (S x B) -> (S x B)
+                            dP_D_sub.noalias() = dP_branches[vid] * ws.D[vid].leftCols(B);
+                        }
                         for (Eigen::Index b = 0; b < B; ++b) {
                             if (inv_L_vec(b) > 0.0) {
                                 pattern_grad(vid, p_start + b) = inv_L_vec(b) * ws.V[vid].col(b).dot(dP_D_sub.col(b));
@@ -1405,116 +1692,141 @@ public:
             : (local_map = build_leaf_to_taxon_map(tree, aln));
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
-        Matrix pattern_dL = Matrix::Zero(num_nodes, num_patterns);
-        // Pack V and D across patterns for each branch so A_branches[bid] = V_mat[bid] * D_mat[bid]^T is a single deterministic BLAS GEMM!
-        std::vector<Matrix> V_mat(num_nodes, Matrix::Zero(S, num_patterns));
-        std::vector<Matrix> D_mat(num_nodes, Matrix::Zero(S, num_patterns));
-        size_t num_bridge_res = 3 * tree.bridges.size();
-        Matrix pattern_dL_bridge = Matrix::Zero(num_bridge_res, num_patterns);
-        std::vector<Matrix> V_bridge_mat(num_bridge_res, Matrix::Zero(S, num_patterns));
-        std::vector<Matrix> D_bridge_mat(num_bridge_res, Matrix::Zero(S, num_patterns));
-        int n_threads = optimal_omp_threads(num_patterns, 32);
+        const size_t num_bridge_res = 3 * tree.bridges.size();
+        const int n_threads = optimal_omp_threads(num_patterns, 32);
+        (void)n_threads;
         const size_t tile_size = std::min<size_t>(64, std::max<size_t>(1, num_patterns));
         const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
 
-        #pragma omp parallel num_threads(n_threads)
-        {
-            const double SCALER_UP = 1e150;
-            const double SCALER_DOWN = 1e-150;
-            BatchedInsideOutsideWorkspace ws;
-            ws.init(num_nodes, S, tile_size);
-            Matrix dP_D(S, tile_size);
-            Matrix D_br(S, tile_size);
-            Matrix V_br(S, tile_size);
-            Vector inv_L_vec(tile_size);
+        // Accumulate non-negative rank-B outer products A_b = sum_{tiles} V_scaled * D^T per thread
+        // directly without storing O(B S P) pattern matrices or performing per-tile dP * D GEMMs.
+        std::vector<std::vector<Matrix>> thr_A_branches(static_cast<size_t>(n_threads));
+        std::vector<std::vector<Matrix>> thr_A_bridges(static_cast<size_t>(n_threads));
 
-            #pragma omp for schedule(static)
-            for (size_t t = 0; t < num_tiles; ++t) {
-                size_t p_start = t * tile_size;
-                size_t p_end = std::min(num_patterns, p_start + tile_size);
-                Eigen::Index B = static_cast<Eigen::Index>(p_end - p_start);
-
-                compute_inside_outside_batch_in_place(
-                    tree, aln, p_start, p_end, leaf_to_taxon, P_branches, aln.codon_frequencies_f3x4, S, ws, p_bridges_ptr
-                );
-
-                for (Eigen::Index b = 0; b < B; ++b) {
-                    size_t p = p_start + b;
-                    Scalar L = ws.likelihood(b);
-                    if (L > 0.0) {
-                        pattern_ll[p] = aln.patterns[p].weight * ws.log_likelihood(b);
-                        inv_L_vec(b) = aln.patterns[p].weight / L;
-                    } else {
-                        inv_L_vec(b) = 0.0;
-                    }
-                }
-
+        if (num_patterns > 0) {
+            #pragma omp parallel num_threads(n_threads)
+            {
+                const double SCALER_UP = 1e150;
+                const double SCALER_DOWN = 1e-150;
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+#else
+                const int tid = 0;
+#endif
+                auto& local_A_branches = thr_A_branches[static_cast<size_t>(tid)];
+                local_A_branches.assign(num_nodes, Matrix());
                 for (const auto& node : tree.nodes) {
                     if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
-                        int32_t bid = node.id;
-                        auto D_sub = ws.D[bid].leftCols(B);
-                        auto V_sub = ws.V[bid].leftCols(B);
-                        auto dP_D_sub = dP_D.leftCols(B);
-                        dP_D_sub.noalias() = dP_branches[bid] * D_sub;
-                        for (Eigen::Index b = 0; b < B; ++b) {
-                            Scalar w_inv_L = inv_L_vec(b);
-                            if (w_inv_L > 0.0) {
-                                size_t p = p_start + b;
-                                pattern_dL(bid, p) = w_inv_L * V_sub.col(b).dot(dP_D_sub.col(b));
-                                V_mat[bid].col(p) = w_inv_L * V_sub.col(b);
-                                D_mat[bid].col(p) = D_sub.col(b);
-                            }
+                        local_A_branches[node.id] = Matrix::Zero(S, S);
+                    }
+                }
+                auto& local_A_bridges = thr_A_bridges[static_cast<size_t>(tid)];
+                local_A_bridges.assign(num_bridge_res, Matrix());
+                for (size_t k = 0; k < tree.bridges.size(); ++k) {
+                    for (int r = 0; r < 3; ++r) {
+                        if (tree.bridges[k].weights[r] > 0.0) {
+                            local_A_bridges[3 * k + r] = Matrix::Zero(S, S);
                         }
                     }
                 }
 
-                for (size_t k = 0; k < tree.bridges.size(); ++k) {
-                    const auto& wb = tree.bridges[k];
-                    int32_t uid = wb.hub_node_id;
-                    int32_t id_A = wb.children[0];
-                    int32_t id_B = wb.children[1];
-                    int32_t id_C = wb.children[2];
-                    auto M_A = ws.P_D[id_A].leftCols(B);
-                    auto M_B = ws.P_D[id_B].leftCols(B);
-                    auto M_C = ws.P_D[id_C].leftCols(B);
-                    auto U_uid = ws.U[uid].leftCols(B);
-                    auto D_br_sub = D_br.leftCols(B);
-                    auto V_br_sub = V_br.leftCols(B);
-                    auto dP_D_sub = dP_D.leftCols(B);
+                thread_local BatchedInsideOutsideWorkspace ws;
+                ws.init(num_nodes, S, tile_size);
+                thread_local Matrix V_scaled, D_br, V_br;
+                if (V_scaled.rows() != S || static_cast<size_t>(V_scaled.cols()) < tile_size) {
+                    V_scaled.resize(S, tile_size);
+                    D_br.resize(S, tile_size);
+                    V_br.resize(S, tile_size);
+                }
+                thread_local Vector inv_L_vec;
+                if (static_cast<size_t>(inv_L_vec.size()) < tile_size) {
+                    inv_L_vec.resize(tile_size);
+                }
 
-                    for (int r = 0; r < 3; ++r) {
-                        if (wb.weights[r] <= 0.0) continue;
-                        size_t kr = 3 * k + r;
-                        if (r == 0) {
-                            D_br_sub.array() = M_A.array() * M_B.array();
-                            V_br_sub.array() = wb.weights[0] * (U_uid.array() * M_C.array());
-                        } else if (r == 1) {
-                            D_br_sub.array() = M_A.array() * M_C.array();
-                            V_br_sub.array() = wb.weights[1] * (U_uid.array() * M_B.array());
+                #pragma omp for schedule(static)
+                for (size_t t = 0; t < num_tiles; ++t) {
+                    size_t p_start = t * tile_size;
+                    size_t p_end = std::min(num_patterns, p_start + tile_size);
+                    Eigen::Index B = static_cast<Eigen::Index>(p_end - p_start);
+
+                    compute_inside_outside_batch_in_place(
+                        tree, aln, p_start, p_end, leaf_to_taxon, P_branches, aln.codon_frequencies_f3x4, S, ws, p_bridges_ptr
+                    );
+
+                    for (Eigen::Index b = 0; b < B; ++b) {
+                        size_t p = p_start + b;
+                        Scalar L = ws.likelihood(b);
+                        if (L > 0.0) {
+                            pattern_ll[p] = aln.patterns[p].weight * ws.log_likelihood(b);
+                            inv_L_vec(b) = aln.patterns[p].weight / L;
                         } else {
-                            D_br_sub.array() = M_B.array() * M_C.array();
-                            V_br_sub.array() = wb.weights[2] * (U_uid.array() * M_A.array());
+                            inv_L_vec(b) = 0.0;
                         }
-                        for (Eigen::Index b = 0; b < B; ++b) {
-                            int net_boost = ws.boost_counts(uid, b);
-                            while (net_boost > 0) {
-                                V_br_sub.col(b) *= SCALER_UP;
-                                net_boost--;
+                    }
+
+                    auto V_sc_sub = V_scaled.leftCols(B);
+                    for (const auto& node : tree.nodes) {
+                        if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                            int32_t bid = node.id;
+                            auto D_sub = ws.D[bid].leftCols(B);
+                            auto V_sub = ws.V[bid].leftCols(B);
+                            for (Eigen::Index b = 0; b < B; ++b) {
+                                const Scalar w_inv_L = inv_L_vec(b);
+                                if (w_inv_L > 0.0) {
+                                    V_sc_sub.col(b).noalias() = w_inv_L * V_sub.col(b);
+                                } else {
+                                    V_sc_sub.col(b).setZero();
+                                }
                             }
-                            while (net_boost < 0) {
-                                V_br_sub.col(b) *= SCALER_DOWN;
-                                net_boost++;
-                            }
+                            local_A_branches[bid].noalias() += V_sc_sub * D_sub.transpose();
                         }
-                        dP_D_sub.noalias() = dP_bridges[k][r] * D_br_sub;
-                        for (Eigen::Index b = 0; b < B; ++b) {
-                            Scalar w_inv_L = inv_L_vec(b);
-                            if (w_inv_L > 0.0) {
-                                size_t p = p_start + b;
-                                pattern_dL_bridge(kr, p) = w_inv_L * V_br_sub.col(b).dot(dP_D_sub.col(b));
-                                V_bridge_mat[kr].col(p) = w_inv_L * V_br_sub.col(b);
-                                D_bridge_mat[kr].col(p) = D_br_sub.col(b);
+                    }
+
+                    for (size_t k = 0; k < tree.bridges.size(); ++k) {
+                        const auto& wb = tree.bridges[k];
+                        int32_t uid = wb.hub_node_id;
+                        int32_t id_A = wb.children[0];
+                        int32_t id_B = wb.children[1];
+                        int32_t id_C = wb.children[2];
+                        auto M_A = ws.P_D[id_A].leftCols(B);
+                        auto M_B = ws.P_D[id_B].leftCols(B);
+                        auto M_C = ws.P_D[id_C].leftCols(B);
+                        auto U_uid = ws.U[uid].leftCols(B);
+                        auto D_br_sub = D_br.leftCols(B);
+                        auto V_br_sub = V_br.leftCols(B);
+
+                        for (int r = 0; r < 3; ++r) {
+                            if (wb.weights[r] <= 0.0) continue;
+                            size_t kr = 3 * k + r;
+                            if (r == 0) {
+                                D_br_sub.array() = M_A.array() * M_B.array();
+                                V_br_sub.array() = wb.weights[0] * (U_uid.array() * M_C.array());
+                            } else if (r == 1) {
+                                D_br_sub.array() = M_A.array() * M_C.array();
+                                V_br_sub.array() = wb.weights[1] * (U_uid.array() * M_B.array());
+                            } else {
+                                D_br_sub.array() = M_B.array() * M_C.array();
+                                V_br_sub.array() = wb.weights[2] * (U_uid.array() * M_A.array());
                             }
+                            for (Eigen::Index b = 0; b < B; ++b) {
+                                const Scalar w_inv_L = inv_L_vec(b);
+                                if (w_inv_L <= 0.0) {
+                                    V_br_sub.col(b).setZero();
+                                    continue;
+                                }
+                                Scalar col_scale = w_inv_L;
+                                int net_boost = ws.boost_counts(uid, b);
+                                while (net_boost > 0) {
+                                    V_br_sub.col(b) *= SCALER_UP;
+                                    net_boost--;
+                                }
+                                while (net_boost < 0) {
+                                    V_br_sub.col(b) *= SCALER_DOWN;
+                                    net_boost++;
+                                }
+                                V_br_sub.col(b) *= col_scale;
+                            }
+                            local_A_bridges[kr].noalias() += V_br_sub * D_br_sub.transpose();
                         }
                     }
                 }
@@ -1524,15 +1836,16 @@ public:
         Scalar total_log_l = neumaier_sum(pattern_ll);
         std::vector<Scalar> dL_dtau(num_nodes, 0.0);
         std::vector<Matrix> A_branches(num_nodes);
-        std::vector<Scalar> row_terms(num_patterns, 0.0);
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
                 int32_t bid = node.id;
-                for (size_t p = 0; p < num_patterns; ++p) {
-                    row_terms[p] = pattern_dL(bid, p);
+                A_branches[bid] = Matrix::Zero(S, S);
+                for (int t = 0; t < n_threads; ++t) {
+                    if (static_cast<size_t>(bid) < thr_A_branches[t].size() && thr_A_branches[t][bid].size() > 0) {
+                        A_branches[bid].noalias() += thr_A_branches[t][bid];
+                    }
                 }
-                dL_dtau[bid] = neumaier_sum(row_terms);
-                A_branches[bid].noalias() = V_mat[bid] * D_mat[bid].transpose();
+                dL_dtau[bid] = neumaier_frobenius_dot(dP_branches[bid], A_branches[bid]);
             }
         }
 
@@ -1540,6 +1853,8 @@ public:
         Scalar sum_tau_dL_dtau_test = 0.0;
         Matrix H_bg = Matrix::Zero(S, S);
         Scalar sum_tau_dL_dtau_bg = 0.0;
+        Matrix E_loewner(S, S);
+        Matrix A_tilde(S, S);
 
         for (const auto& node : tree.nodes) {
             if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
@@ -1552,24 +1867,13 @@ public:
                 Scalar tb = tau[bid];
                 sum_target += tb * dL_dtau[bid];
 
-                Matrix A_tilde = mg_b.U_pi.transpose() * A_branches[bid] * mg_b.V_pi.transpose();
-
-                Matrix E(S, S);
-                for (int i = 0; i < S; ++i) {
-                    for (int j = 0; j < S; ++j) {
-                        Scalar diff = mg_b.eigenvalues(i) - mg_b.eigenvalues(j);
-                        if (std::abs(diff) < 1e-9) {
-                            E(i, j) = tb * std::exp(mg_b.eigenvalues(i) * tb);
-                        } else {
-                            E(i, j) = (std::exp(mg_b.eigenvalues(i) * tb) - std::exp(mg_b.eigenvalues(j) * tb)) / diff;
-                        }
-                    }
-                }
-
-                H_target.noalias() += A_tilde.cwiseProduct(E);
+                A_tilde.noalias() = mg_b.U_pi.transpose() * A_branches[bid] * mg_b.V_pi.transpose();
+                compute_symmetric_loewner(mg_b.eigenvalues, tb, E_loewner);
+                H_target.noalias() += A_tilde.cwiseProduct(E_loewner);
             }
         }
 
+        Matrix A_kr(S, S);
         for (size_t k = 0; k < tree.bridges.size(); ++k) {
             const auto& wb = tree.bridges[k];
             int32_t bid = (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id) ? wb.bridge_node_id : wb.hub_node_id;
@@ -1582,92 +1886,95 @@ public:
             for (int r = 0; r < 3; ++r) {
                 if (wb.weights[r] <= 0.0) continue;
                 size_t kr = 3 * k + r;
-                for (size_t p = 0; p < num_patterns; ++p) {
-                    row_terms[p] = pattern_dL_bridge(kr, p);
+                A_kr.setZero();
+                for (int t = 0; t < n_threads; ++t) {
+                    if (kr < thr_A_bridges[t].size() && thr_A_bridges[t][kr].size() > 0) {
+                        A_kr.noalias() += thr_A_bridges[t][kr];
+                    }
                 }
-                Scalar dL_dtau_kr = neumaier_sum(row_terms);
+                Scalar dL_dtau_kr = neumaier_frobenius_dot(dP_bridges[k][r], A_kr);
                 Scalar tb = wb.branch_lengths[r] * conv_b;
                 sum_target += tb * dL_dtau_kr;
 
-                Matrix A_kr = V_bridge_mat[kr] * D_bridge_mat[kr].transpose();
-                Matrix A_tilde = mg_b.U_pi.transpose() * A_kr * mg_b.V_pi.transpose();
-
-                Matrix E(S, S);
-                for (int i = 0; i < S; ++i) {
-                    for (int j = 0; j < S; ++j) {
-                        Scalar diff = mg_b.eigenvalues(i) - mg_b.eigenvalues(j);
-                        if (std::abs(diff) < 1e-9) {
-                            E(i, j) = tb * std::exp(mg_b.eigenvalues(i) * tb);
-                        } else {
-                            E(i, j) = (std::exp(mg_b.eigenvalues(i) * tb) - std::exp(mg_b.eigenvalues(j) * tb)) / diff;
-                        }
-                    }
-                }
-
-                H_target.noalias() += A_tilde.cwiseProduct(E);
+                A_tilde.noalias() = mg_b.U_pi.transpose() * A_kr * mg_b.V_pi.transpose();
+                compute_symmetric_loewner(mg_b.eigenvalues, tb, E_loewner);
+                H_target.noalias() += A_tilde.cwiseProduct(E_loewner);
             }
         }
 
-        auto compute_part_grad = [&](const MG94Matrix& mg_part, Scalar mu_part, const Matrix& H_part, Scalar sum_part, const Matrix& dQ_k) -> Scalar {
-            Matrix M_k = mg_part.V_pi * dQ_k * mg_part.U_pi;
-            Scalar part1 = (M_k.cwiseProduct(H_part)).sum();
-            Scalar dmu_k = 0.0;
-            for (int i = 0; i < S; ++i) {
-                dmu_k -= mg_part.pi(i) * dQ_k(i, i);
-            }
-            Scalar part2 = -(dmu_k / mu_part) * sum_part;
-            return part1 + part2;
-        };
+        // Single back-projection W_part = V_pi^T H_part U_pi^T per partition + single sparse O(|E_1|) pass
+        // Exploit zero row sums of dQ_k: sum_{i,j} dQ_k(i,j) W(i,j) = sum_{i != j} dQ_k(i,j) * (W(i,j) - W(i,i))
+        // and dmu_k = -sum_i pi(i) dQ_k(i,i) = sum_{i != j} pi(i) dQ_k(i,j).
+        const Matrix W_test = mg_test.V_pi.transpose() * H_test * mg_test.U_pi.transpose();
+        Matrix W_bg;
+        if (has_partition) {
+            W_bg.noalias() = mg_bg.V_pi.transpose() * H_bg * mg_bg.U_pi.transpose();
+        }
 
-        Scalar r_nuc[4][4] = {
+        const Scalar r_nuc[4][4] = {
             {0.0, params.theta_AC, 1.0, params.theta_AT},
             {params.theta_AC, 0.0, params.theta_CG, params.theta_CT},
             {1.0, params.theta_CG, 0.0, params.theta_GT},
             {params.theta_AT, params.theta_CT, params.theta_GT, 0.0}
         };
 
-        Matrix dQ_omega = Matrix::Zero(S, S);
+        auto pair_to_theta_idx = [](int u, int v) -> int {
+            const int lo = std::min(u, v);
+            const int hi = std::max(u, v);
+            if (lo == 0 && hi == 1) return 0; // AC
+            if (lo == 0 && hi == 3) return 1; // AT
+            if (lo == 1 && hi == 2) return 2; // CG
+            if (lo == 1 && hi == 3) return 3; // CT
+            if (lo == 2 && hi == 3) return 4; // GT
+            return -1;                        // AG (reference = 1.0)
+        };
+
+        Scalar part1_omega_test = 0.0, dmu_omega_test = 0.0;
+        Scalar part1_omega_bg = 0.0, dmu_omega_bg = 0.0;
+        std::array<Scalar, 5> part1_theta_test{0.0, 0.0, 0.0, 0.0, 0.0};
+        std::array<Scalar, 5> dmu_theta_test{0.0, 0.0, 0.0, 0.0, 0.0};
+        std::array<Scalar, 5> part1_theta_bg{0.0, 0.0, 0.0, 0.0, 0.0};
+        std::array<Scalar, 5> dmu_theta_bg{0.0, 0.0, 0.0, 0.0, 0.0};
+
         for (int i = 0; i < S; ++i) {
+            const Scalar w_test_ii = W_test(i, i);
+            const Scalar w_bg_ii = has_partition ? W_bg(i, i) : 0.0;
+            const Scalar pi_test_i = mg_test.pi(i);
+            const Scalar pi_bg_i = has_partition ? mg_bg.pi(i) : 0.0;
             for (int j = 0; j < S; ++j) {
                 if (i == j) continue;
                 const auto& diff = gcode.diff_matrix[i][j];
-                if (diff.num_diffs == 1 && !diff.synonymous) {
-                    Scalar nuc_rate = r_nuc[diff.diff_from[0]][diff.diff_to[0]];
-                    Scalar target_nuc_freq = aln.pos_nuc_frequencies(diff.diff_pos[0], diff.diff_to[0]);
-                    dQ_omega(i, j) = 1.0 * nuc_rate * target_nuc_freq;
-                }
-            }
-            dQ_omega(i, i) = -dQ_omega.row(i).sum();
-        }
+                if (diff.num_diffs != 1) continue;
 
-        auto build_dQ_nuc = [&](int u, int v, Scalar beta_val) -> Matrix {
-            Matrix dQ = Matrix::Zero(S, S);
-            for (int i = 0; i < S; ++i) {
-                for (int j = 0; j < S; ++j) {
-                    if (i == j) continue;
-                    const auto& diff = gcode.diff_matrix[i][j];
-                    if (diff.num_diffs == 1) {
-                        int from = diff.diff_from[0];
-                        int to = diff.diff_to[0];
-                        if ((from == u && to == v) || (from == v && to == u)) {
-                            Scalar rate_mod = diff.synonymous ? params.alpha : beta_val;
-                            Scalar target_nuc_freq = aln.pos_nuc_frequencies(diff.diff_pos[0], to);
-                            dQ(i, j) = rate_mod * 1.0 * target_nuc_freq;
-                        }
+                const int from = diff.diff_from[0];
+                const int to = diff.diff_to[0];
+                const Scalar target_nuc_freq = aln.pos_nuc_frequencies(diff.diff_pos[0], to);
+                const Scalar dw_test = W_test(i, j) - w_test_ii;
+                const Scalar dw_bg = has_partition ? (W_bg(i, j) - w_bg_ii) : 0.0;
+
+                if (!diff.synonymous) {
+                    const Scalar dq_omega = r_nuc[from][to] * target_nuc_freq;
+                    part1_omega_test += dq_omega * dw_test;
+                    dmu_omega_test += pi_test_i * dq_omega;
+                    if (has_partition) {
+                        part1_omega_bg += dq_omega * dw_bg;
+                        dmu_omega_bg += pi_bg_i * dq_omega;
                     }
                 }
-                dQ(i, i) = -dQ.row(i).sum();
-            }
-            return dQ;
-        };
 
-        auto compute_theta_grad = [&](int u, int v) -> Scalar {
-            Scalar g = compute_part_grad(mg_test, mu_test, H_test, sum_tau_dL_dtau_test, build_dQ_nuc(u, v, params.beta));
-            if (has_partition) {
-                g += compute_part_grad(mg_bg, mu_bg, H_bg, sum_tau_dL_dtau_bg, build_dQ_nuc(u, v, omega_bg));
+                const int th_idx = pair_to_theta_idx(from, to);
+                if (th_idx >= 0) {
+                    const Scalar dq_test = (diff.synonymous ? params.alpha : params.beta) * target_nuc_freq;
+                    part1_theta_test[th_idx] += dq_test * dw_test;
+                    dmu_theta_test[th_idx] += pi_test_i * dq_test;
+                    if (has_partition) {
+                        const Scalar dq_bg = (diff.synonymous ? params.alpha : omega_bg) * target_nuc_freq;
+                        part1_theta_bg[th_idx] += dq_bg * dw_bg;
+                        dmu_theta_bg[th_idx] += pi_bg_i * dq_bg;
+                    }
+                }
             }
-            return g;
-        };
+        }
 
         JointMG94Gradients res;
         res.log_likelihood = total_log_l;
@@ -1680,15 +1987,22 @@ public:
             }
         }
 
-        res.grad_omega = compute_part_grad(mg_test, mu_test, H_test, sum_tau_dL_dtau_test, dQ_omega);
+        res.grad_omega = part1_omega_test - (dmu_omega_test / mu_test) * sum_tau_dL_dtau_test;
         if (has_partition) {
-            res.grad_omega_bg = compute_part_grad(mg_bg, mu_bg, H_bg, sum_tau_dL_dtau_bg, dQ_omega);
+            res.grad_omega_bg = part1_omega_bg - (dmu_omega_bg / mu_bg) * sum_tau_dL_dtau_bg;
         }
-        res.grad_theta_AC = compute_theta_grad(0, 1);
-        res.grad_theta_AT = compute_theta_grad(0, 3);
-        res.grad_theta_CG = compute_theta_grad(1, 2);
-        res.grad_theta_CT = compute_theta_grad(1, 3);
-        res.grad_theta_GT = compute_theta_grad(2, 3);
+        auto finalize_theta = [&](int idx) -> Scalar {
+            Scalar g = part1_theta_test[idx] - (dmu_theta_test[idx] / mu_test) * sum_tau_dL_dtau_test;
+            if (has_partition) {
+                g += part1_theta_bg[idx] - (dmu_theta_bg[idx] / mu_bg) * sum_tau_dL_dtau_bg;
+            }
+            return g;
+        };
+        res.grad_theta_AC = finalize_theta(0);
+        res.grad_theta_AT = finalize_theta(1);
+        res.grad_theta_CG = finalize_theta(2);
+        res.grad_theta_CT = finalize_theta(3);
+        res.grad_theta_GT = finalize_theta(4);
 
         return res;
     }
@@ -2186,6 +2500,7 @@ public:
 
                 // Accumulate spectral Fréchet sensitivity matrix H_r across all branches and bridges
                 Matrix61Codon H_r = Matrix61Codon::Zero(N, N);
+                Matrix E(N, N);
                 for (const auto& node : tree.nodes) {
                     if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
                         int32_t bid = node.id;
@@ -2195,21 +2510,7 @@ public:
                         Vector61Codon v_d = site_eigen.V_pi * ws.D[bid];
                         Matrix61Codon A_tilde = inv_L * (u_v * v_d.transpose());
 
-                        Matrix61Codon E(N, N);
-                        for (int i = 0; i < N; ++i) {
-                            Scalar li = site_eigen.eigenvalues(i);
-                            Scalar exp_li = std::exp(li * tb);
-                            for (int j = 0; j < N; ++j) {
-                                Scalar lj = site_eigen.eigenvalues(j);
-                                Scalar diff = li - lj;
-                                if (std::fabs(diff) < 1e-9) {
-                                    E(i, j) = tb * exp_li;
-                                } else {
-                                    E(i, j) = (exp_li - std::exp(lj * tb)) / diff;
-                                }
-                            }
-                        }
-
+                        compute_symmetric_loewner(site_eigen.eigenvalues, tb, E);
                         H_r.noalias() += A_tilde.cwiseProduct(E);
                     }
                 }
@@ -2244,21 +2545,7 @@ public:
                         Vector61Codon v_d = site_eigen.V_pi * D_br;
                         Matrix61Codon A_tilde = inv_L * (u_v * v_d.transpose());
 
-                        Matrix61Codon E(N, N);
-                        for (int i = 0; i < N; ++i) {
-                            Scalar li = site_eigen.eigenvalues(i);
-                            Scalar exp_li = std::exp(li * tb);
-                            for (int j = 0; j < N; ++j) {
-                                Scalar lj = site_eigen.eigenvalues(j);
-                                Scalar diff = li - lj;
-                                if (std::fabs(diff) < 1e-9) {
-                                    E(i, j) = tb * exp_li;
-                                } else {
-                                    E(i, j) = (exp_li - std::exp(lj * tb)) / diff;
-                                }
-                            }
-                        }
-
+                        compute_symmetric_loewner(site_eigen.eigenvalues, tb, E);
                         H_r.noalias() += A_tilde.cwiseProduct(E);
                     }
                 }

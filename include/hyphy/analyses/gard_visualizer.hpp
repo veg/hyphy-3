@@ -72,6 +72,7 @@ public:
 
     GARDVisualizer(size_t sites, size_t taxa, bool q = false, bool force_tty = false, bool enable_chart = true)
         : num_sites(sites), num_taxa(taxa), quiet(q), dynamic_chart(enable_chart) {
+        if (quiet) return;
         is_tty = force_tty || core::Console::is_terminal();
         int term_w = core::Console::terminal_width(80);
         chart_width = std::clamp(term_w - 14, 30, 75);
@@ -85,7 +86,7 @@ public:
     }
 
     void record_candidate(const std::vector<size_t>& bps, Scalar /* aicc */) {
-        if (num_sites <= 1 || chart_width <= 1) return;
+        if (quiet || num_sites <= 1 || chart_width <= 1) return;
         for (size_t b : bps) {
             int bin = std::clamp(
                 static_cast<int>(std::round(static_cast<double>(b) / (num_sites - 1) * (chart_width - 1))),
@@ -98,6 +99,7 @@ public:
     }
 
     void update_best(const std::vector<size_t>& bps, Scalar aicc) {
+        if (quiet) return;
         bool improved = false;
         std::vector<size_t> snap_bps;
         Scalar snap_caic = 0.0;
@@ -122,6 +124,7 @@ public:
     }
 
     void tick(size_t count = 1) {
+        if (quiet) return;
         models_evaluated.fetch_add(count, std::memory_order_relaxed);
         try_render(false);
     }
@@ -230,6 +233,7 @@ public:
         const std::vector<size_t>& best_bps_for_B,
         Scalar best_caic_for_B
     ) {
+        if (quiet) return;
         std::ostringstream ss;
         ss << "Gen " << generation
            << " • Diversity: " << std::fixed << std::setprecision(3) << diversity

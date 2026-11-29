@@ -438,7 +438,7 @@ int run_gard(int argc, char* argv[]) {
     return 0;
 }
 
-#ifndef HYPHY3_COMBINED_DRIVER
+#ifdef HYPHY3_LEGACY_STANDALONE_MAIN
 int main(int argc, char* argv[]) {
     try {
         return run_gard(argc, argv);

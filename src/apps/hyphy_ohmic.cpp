@@ -5,9 +5,11 @@
 #include "hyphy/core/provenance.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/analyses/ohmic.hpp"
-#if __has_include("hyphy/report/html_report.hpp")
+#if __has_include("hyphy/report/viewer_assets.hpp")
 #include "hyphy/report/html_report.hpp"
+#ifndef HYPHY3_HAS_HTML_REPORT
 #define HYPHY3_HAS_HTML_REPORT 1
+#endif
 #endif
 
 #include <iostream>
@@ -352,7 +354,7 @@ int run_ohmic(int argc, char* argv[]) {
     return 0;
 }
 
-#ifndef HYPHY3_COMBINED_DRIVER
+#ifdef HYPHY3_LEGACY_STANDALONE_MAIN
 int main(int argc, char* argv[]) {
     try {
         return run_ohmic(argc, argv);

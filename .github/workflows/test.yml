@@ -31,8 +31,10 @@ permissions:
 env:
   # The commit is a compile definition of every target; pinning it lets ccache
   # reuse objects across commits.
-  CMAKE_ARGS: -DCMAKE_BUILD_TYPE=Release -DHYPHY3_GIT_COMMIT=ci
+  CMAKE_ARGS: -G Ninja -DCMAKE_BUILD_TYPE=Release -DHYPHY3_GIT_COMMIT=ci
   CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: "true"
   CCACHE_MAXSIZE: 2G
   # Needed for ccache to cache translation units that use the shared precompiled header
   CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
@@ -48,7 +50,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libomp-dev ccache
+          sudo apt-get install -y cmake ninja-build g++ libomp-dev ccache
 
       - uses: actions/cache/restore@v4
         with:
@@ -92,7 +94,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libomp-dev ccache
+          sudo apt-get install -y cmake ninja-build g++ libomp-dev ccache
 
       - uses: actions/cache/restore@v4
         with:
@@ -169,7 +171,7 @@ jobs:
         if: steps.changed.outputs.run == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libomp-dev ccache
+          sudo apt-get install -y cmake ninja-build g++ libomp-dev ccache
           python -m pip install --upgrade pip
           python -m pip install pytest nanobind jsonschema numpy
 
@@ -204,4 +206,4 @@ jobs:
 
       - name: Test
         if: steps.changed.outputs.run == 'true'
-        run: ctest --test-dir build --output-on-failure
+        run: OMP_NUM_THREADS=2 ctest --test-dir build --output-on-failure -j2
