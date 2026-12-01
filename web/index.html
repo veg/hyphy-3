@@ -855,6 +855,27 @@
       padding: 24px;
     }
     .modal-backdrop.open { display: flex; }
+    .window-drop-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 400;
+      background: rgba(25, 25, 24, 0.45);
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      pointer-events: none;
+    }
+    .window-drop-overlay.open { display: flex; }
+    .window-drop-card {
+      background: var(--bg-card);
+      border: 2px dashed var(--orange);
+      border-radius: 12px;
+      padding: 28px 36px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.2);
+      max-width: 460px;
+    }
     .modal-card {
       background: var(--bg-card);
       border-radius: 10px;
@@ -1783,8 +1804,8 @@
     </nav>
 
     <div class="topbar-actions">
-      <input type="file" id="fileInput" accept=".fa,.fasta,.fna,.cds,.nex,.nexus,.txt,.json" style="display:none" onchange="handleFileUpload(event)" />
-      <button class="btn btn-sm" onclick="document.getElementById('fileInput').click()" title="Upload a FASTA, NEXUS, or WALRUS JSON file">Upload</button>
+      <input type="file" id="fileInput" accept=".fa,.fasta,.fna,.cds,.nex,.nexus,.txt,.json,.gz,.zip" style="display:none" onchange="handleFileUpload(event)" />
+      <button class="btn btn-sm" onclick="document.getElementById('fileInput').click()" title="Upload a FASTA, NEXUS, .gz, .zip, or WALRUS JSON file">Upload</button>
       <button class="btn btn-sm" onclick="openPasteModal()" title="Paste raw FASTA or NEXUS sequences">Paste</button>
       <button class="btn btn-sm" onclick="openStreamModal()" title="Stream coding sequences live from NCBI GenBank/RefSeq, ENA, or URL">🌐 Fetch</button>
       <button id="btnTopWalkthrough" class="btn btn-sm" onclick="toggleWalkthroughTour()" title="Interactive Step-by-Step Guided Walkthrough">🎓 Tour</button>
@@ -2940,7 +2961,7 @@
         <div style="display:grid; grid-template-columns: 1fr 1.2fr 110px; gap:10px;">
           <div style="display:flex; flex-direction:column; gap:4px;">
             <label style="font-size:12px; font-weight:600; color:var(--ink-secondary);">Gene Symbol</label>
-            <input type="text" id="streamGeneInput" class="clean-input" value="IFITM3" placeholder="e.g. IFITM3, MX1, BRCA1" />
+            <input type="text" id="streamGeneInput" class="clean-input" value="IFITM3" placeholder="e.g. IFITM3, MX1, BRCA1" onkeydown="if(event.key==='Enter'){event.preventDefault();executeDatasourceStream();}" />
           </div>
           <div style="display:flex; flex-direction:column; gap:4px;">
             <label style="font-size:12px; font-weight:600; color:var(--ink-secondary);">Taxonomic Clade / Organism</label>
@@ -2995,13 +3016,27 @@
       <!-- TAB 3: REMOTE URL / GITHUB / ZENODO -->
       <div id="streamPanelUrl" style="display:none; flex-direction:column; gap:10px;">
         <div style="font-size:13px; color:var(--ink-secondary); line-height:1.45;">
-          Stream any CORS-enabled <code>.fasta</code>, <code>.fa</code>, <code>.fna</code>, <code>.cds</code>, <code>.nex</code>, or <code>.json</code> file directly via HTTPS (GitHub <code>blob</code> links are automatically converted to <code>raw.githubusercontent.com</code>).
+          Fetch <code>.fasta</code>, <code>.fa</code>, <code>.fna</code>, <code>.cds</code>, <code>.nex</code>, <code>.json</code>, or <code>.gz</code>/<code>.zip</code> datasets directly via HTTPS (no intermediary by default). <strong>GitHub</strong> (<code>blob</code>/<code>raw</code>/Gist), <strong>GitLab</strong>, <strong>Zenodo</strong>, <strong>Hugging Face</strong>, <strong>NCBI</strong>, and <strong>ENA</strong> links are automatically rewritten to CORS-enabled endpoints.
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-          <span style="font-family:var(--font-mono); font-size:11px; color:var(--ink-muted);">Sample URL:</span>
-          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='https://raw.githubusercontent.com/veg/hyphy-analyses/master/BUSTED-PH/examples/CD2.nex'">veg/hyphy-analyses CD2.nex</button>
+          <span style="font-family:var(--font-mono); font-size:11px; color:var(--ink-muted);">Sample URLs:</span>
+          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='https://github.com/veg/hyphy-3/raw/main/tests/data/CD2.nex'">GitHub /raw/ → raw (CD2.nex)</button>
+          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='https://raw.githubusercontent.com/veg/hyphy/develop/tests/hbltests/data/CD2.nex'">HyPhy CD2.nex (raw)</button>
         </div>
-        <input type="url" id="streamRemoteUrlInput" class="clean-input" placeholder="https://raw.githubusercontent.com/.../alignment.fasta" />
+        <input type="url" id="streamRemoteUrlInput" class="clean-input" placeholder="https://github.com/.../raw/.../alignment.nex or Zenodo / GitLab / Hugging Face URL" onkeydown="if(event.key==='Enter'){event.preventDefault();executeDatasourceStream();}" />
+
+        <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.5px; color:var(--ink-secondary); cursor:pointer; line-height:1.4;">
+          <input type="checkbox" id="chkStreamCorsRelay" style="width:15px; height:15px; margin-top:2px; flex-shrink:0;" onchange="onCorsRelayPrefsChange()" />
+          <span>Allow opt-in CORS relay fallback (<code>relay.slkp.info</code>) if direct fetch is blocked — public URLs only</span>
+        </label>
+
+        <details id="streamCustomRelayDetails" style="font-size:12px; color:var(--ink-muted);">
+          <summary style="cursor:pointer; user-select:none; color:var(--ink-secondary);">Custom CORS relay override (optional)</summary>
+          <div style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+            <input type="url" id="streamCustomRelayInput" class="clean-input" style="font-size:12.5px;" placeholder="https://relay.slkp.info/?url={url}" oninput="onCorsRelayPrefsChange()" />
+            <span style="font-size:11.5px; color:var(--ink-muted);">Accepts a <code>{url}</code> template (e.g. <code>https://my-relay.example/?url={url}</code>) or URL prefix. Origin-locked to approved static origins and localhost dev servers.</span>
+          </div>
+        </details>
       </div>
 
       <!-- Live Streaming Status Strip -->
@@ -3182,6 +3217,17 @@
     </div>
   </div>
 
+  <!-- GLOBAL WINDOW DRAG & DROP OVERLAY -->
+  <div id="windowDropOverlay" class="window-drop-overlay" aria-hidden="true">
+    <div class="window-drop-card">
+      <div style="font-size:28px; margin-bottom:6px;">📂</div>
+      <strong style="font-size:16px; color:var(--ink);">Drop Dataset Anywhere to Load into WALRUS</strong>
+      <div style="font-size:12.5px; color:var(--ink-muted); margin-top:6px;">
+        Supports <code>.fasta</code>, <code>.fa</code>, <code>.fna</code>, <code>.cds</code>, <code>.nex</code>, <code>.gz</code>, <code>.zip</code>, and <code>.json</code> dossiers
+      </div>
+    </div>
+  </div>
+
   <!-- CLEAN STICKY FOOTER (Context-Aware for Stage 0, Stage 1, Stage 2, and Stage 3) -->
   <footer class="bottom-bar">
     <!-- Stage 0 Footer Controls -->
@@ -3232,6 +3278,7 @@
   </footer>
 
   <script src="samples.js"></script>
+  <script src="remote_fetch.js"></script>
   <script>
     let worker = null;
     let wasmReady = false;
@@ -3484,6 +3531,54 @@
       }
     }
 
+    let windowDragDepth = 0;
+
+    function resetWindowDragOverlay() {
+      windowDragDepth = 0;
+      document.getElementById('windowDropOverlay')?.classList.remove('open');
+    }
+
+    function setupWindowDragDrop() {
+      const hasFiles = (ev) => {
+        const dt = ev && ev.dataTransfer;
+        if (!dt || !dt.types) return false;
+        return Array.from(dt.types).includes('Files');
+      };
+      window.addEventListener('dragenter', (ev) => {
+        if (!hasFiles(ev)) return;
+        ev.preventDefault();
+        windowDragDepth += 1;
+        document.getElementById('windowDropOverlay')?.classList.add('open');
+      });
+      window.addEventListener('dragover', (ev) => {
+        if (!hasFiles(ev)) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      });
+      window.addEventListener('dragleave', (ev) => {
+        if (!hasFiles(ev)) return;
+        ev.preventDefault();
+        windowDragDepth = Math.max(0, windowDragDepth - 1);
+        if (windowDragDepth === 0) {
+          document.getElementById('windowDropOverlay')?.classList.remove('open');
+        }
+      });
+      window.addEventListener('drop', (ev) => {
+        if (!hasFiles(ev)) return;
+        ev.preventDefault();
+        resetWindowDragOverlay();
+        document.getElementById('landingDropzone')?.classList.remove('dragover');
+        const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (file) {
+          closeStreamModal();
+          closePasteModal();
+          closePreflightModal();
+          closeClusterModal();
+          processUploadedFile(file);
+        }
+      });
+    }
+
     function onLandingDragOver(ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -3499,6 +3594,7 @@
     function onLandingDrop(ev) {
       ev.preventDefault();
       ev.stopPropagation();
+      resetWindowDragOverlay();
       document.getElementById('landingDropzone')?.classList.remove('dragover');
       const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
       if (file) processUploadedFile(file);
@@ -7017,14 +7113,181 @@
       }
     }
 
-    function setStreamStatus(msg, isError) {
+    function initCorsRelayPrefs() {
+      const rf = window.WalrusRemoteFetch;
+      const optKey = rf ? rf.STORAGE_KEY_RELAY_OPT_IN : 'walrus_cors_relay_opt_in';
+      const customKey = rf ? rf.STORAGE_KEY_RELAY_CUSTOM_URL : 'walrus_cors_relay_custom_url';
+      const chk = document.getElementById('chkStreamCorsRelay');
+      const inp = document.getElementById('streamCustomRelayInput');
+      try {
+        if (chk) chk.checked = (localStorage.getItem(optKey) === 'true');
+        const savedCustom = localStorage.getItem(customKey) || '';
+        if (inp && savedCustom) inp.value = savedCustom;
+      } catch (_) {
+        if (chk) chk.checked = false;
+      }
+    }
+
+    function onCorsRelayPrefsChange() {
+      const rf = window.WalrusRemoteFetch;
+      const optKey = rf ? rf.STORAGE_KEY_RELAY_OPT_IN : 'walrus_cors_relay_opt_in';
+      const customKey = rf ? rf.STORAGE_KEY_RELAY_CUSTOM_URL : 'walrus_cors_relay_custom_url';
+      const chk = document.getElementById('chkStreamCorsRelay');
+      const inp = document.getElementById('streamCustomRelayInput');
+      try {
+        if (chk) localStorage.setItem(optKey, chk.checked ? 'true' : 'false');
+        if (inp) localStorage.setItem(customKey, (inp.value || '').trim());
+      } catch (_) {}
+    }
+
+    function setStreamStatus(msg, isError, actions) {
       const box = document.getElementById('streamStatusBox');
       if (!box) return;
       box.style.display = 'block';
       box.style.borderColor = isError ? 'var(--danger-border)' : 'var(--border)';
       box.style.background = isError ? 'var(--danger-bg)' : 'var(--bg-subtle)';
       box.style.color = isError ? 'var(--danger)' : 'var(--ink-secondary)';
-      box.textContent = msg;
+      box.replaceChildren();
+
+      const textEl = document.createElement('div');
+      textEl.style.lineHeight = '1.45';
+      textEl.style.whiteSpace = 'pre-wrap';
+      textEl.style.wordBreak = 'break-word';
+      textEl.textContent = msg;
+      box.appendChild(textEl);
+
+      if (Array.isArray(actions) && actions.length > 0) {
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.gap = '6px';
+        row.style.flexWrap = 'wrap';
+        row.style.marginTop = '8px';
+        for (const act of actions) {
+          if (!act || !act.label || typeof act.onClick !== 'function') continue;
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = act.primary ? 'btn btn-primary btn-sm' : 'btn btn-sm';
+          b.textContent = act.label;
+          b.addEventListener('click', () => act.onClick(b));
+          row.appendChild(b);
+        }
+        if (row.childNodes.length > 0) box.appendChild(row);
+      }
+    }
+
+    function renderCorsDiagnosticCard(err) {
+      const box = document.getElementById('streamStatusBox');
+      if (!box) return;
+      box.style.display = 'block';
+      box.style.borderColor = 'var(--danger-border)';
+      box.style.background = 'var(--danger-bg)';
+      box.style.color = 'var(--danger)';
+      box.replaceChildren();
+
+      const blockedOrigin = (err && err.blockedOrigin) || 'remote HTTPS host';
+      const safeUrl = (err && (err.attemptedUrl || err.originalUrl)) || (document.getElementById('streamRemoteUrlInput')?.value || '').trim();
+      const safeLabel = (err && err.suggestedLabel) || 'remote_stream.fa';
+
+      const header = document.createElement('div');
+      header.style.display = 'flex';
+      header.style.alignItems = 'center';
+      header.style.justifyContent = 'space-between';
+      header.style.gap = '8px';
+      header.style.flexWrap = 'wrap';
+      header.style.marginBottom = '6px';
+
+      const title = document.createElement('strong');
+      title.style.fontSize = '12.5px';
+      title.textContent = `CORS Blocked by ${blockedOrigin}`;
+      header.appendChild(title);
+      box.appendChild(header);
+
+      const explain = document.createElement('div');
+      explain.style.lineHeight = '1.45';
+      explain.style.fontFamily = 'var(--font-sans)';
+      explain.style.fontSize = '12.5px';
+      explain.style.color = 'var(--ink)';
+      let note = `${blockedOrigin} did not send Access-Control-Allow-Origin headers, so your browser blocked direct cross-origin reading from this static client-side app.`;
+      if (err && err.relayTried) {
+        note += ` Opt-in relay attempt note: ${err.relayError || err.message || 'relay request failed'}.`;
+      } else {
+        note += ' Direct fetch ran privately with zero intermediary.';
+      }
+      explain.textContent = note;
+      box.appendChild(explain);
+
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.gap = '6px';
+      row.style.flexWrap = 'wrap';
+      row.style.marginTop = '10px';
+      row.style.fontFamily = 'var(--font-sans)';
+
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.id = 'btnRetryViaCorsRelay';
+      retryBtn.className = 'btn btn-primary btn-sm';
+      retryBtn.textContent = 'Retry via Opt-In CORS Relay';
+      retryBtn.addEventListener('click', () => {
+        const chk = document.getElementById('chkStreamCorsRelay');
+        if (chk) chk.checked = true;
+        onCorsRelayPrefsChange();
+        executeDatasourceStream({ forceRelayOptIn: true });
+      });
+      row.appendChild(retryBtn);
+
+      if (/^https?:\/\//i.test(safeUrl)) {
+        const openLink = document.createElement('a');
+        openLink.id = 'lnkCorsOpenDownload';
+        openLink.className = 'btn btn-sm';
+        openLink.href = safeUrl;
+        openLink.target = '_blank';
+        openLink.rel = 'noopener noreferrer';
+        openLink.textContent = 'Open / Download File ↗';
+        row.appendChild(openLink);
+
+        const curlBtn = document.createElement('button');
+        curlBtn.type = 'button';
+        curlBtn.id = 'btnCorsCopyCurl';
+        curlBtn.className = 'btn btn-sm';
+        curlBtn.textContent = 'Copy curl | pbcopy';
+        curlBtn.addEventListener('click', () => {
+          const escUrl = safeUrl.replace(/'/g, "'\\''");
+          const cmd = `curl -fsSL '${escUrl}' | pbcopy`;
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(cmd).then(() => {
+              const prev = curlBtn.textContent;
+              curlBtn.textContent = '✓ Copied!';
+              setTimeout(() => { curlBtn.textContent = prev; }, 1600);
+            }).catch(() => {});
+          }
+        });
+        row.appendChild(curlBtn);
+      }
+
+      const pasteBtn = document.createElement('button');
+      pasteBtn.type = 'button';
+      pasteBtn.id = 'btnCorsOpenPaste';
+      pasteBtn.className = 'btn btn-sm';
+      pasteBtn.textContent = 'Open Paste Modal';
+      pasteBtn.addEventListener('click', () => {
+        closeStreamModal();
+        const pi = document.getElementById('pasteLabelInput');
+        if (pi) pi.value = safeLabel;
+        openPasteModal();
+        document.getElementById('pasteSeqTextarea')?.focus();
+      });
+      row.appendChild(pasteBtn);
+
+      box.appendChild(row);
+
+      const tip = document.createElement('div');
+      tip.style.marginTop = '7px';
+      tip.style.fontFamily = 'var(--font-sans)';
+      tip.style.fontSize = '11.5px';
+      tip.style.color = 'var(--ink-secondary)';
+      tip.textContent = 'Tip: After downloading manually, drag & drop the file anywhere onto this page to load it.';
+      box.appendChild(tip);
     }
 
     function sanitizeTaxonToken(s) {
@@ -7089,7 +7352,7 @@
       return { fasta: outFasta, count };
     }
 
-    async function executeDatasourceStream() {
+    async function executeDatasourceStream(streamOpts) {
       const btn = document.getElementById('btnExecuteStream');
       if (btn) btn.disabled = true;
       try {
@@ -7249,39 +7512,35 @@
         }
 
         if (currentStreamTab === 'url') {
-          let url = (document.getElementById('streamRemoteUrlInput').value || '').trim();
-          if (!url) {
-            setStreamStatus('Please enter an HTTPS URL to a sequence file (.fa, .fasta, .nex, .json).', true);
-            return;
+          const rawUrl = (document.getElementById('streamRemoteUrlInput').value || '').trim();
+          const rf = window.WalrusRemoteFetch;
+          if (!rf || typeof rf.fetchRemoteDataset !== 'function') {
+            throw new Error('Remote fetch helper module is not loaded.');
           }
-          // Automatically rewrite GitHub blob URLs to raw.githubusercontent.com for CORS support
-          const ghMatch = url.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
-          if (ghMatch) {
-            url = `https://raw.githubusercontent.com/${ghMatch[1]}/${ghMatch[2]}/${ghMatch[3]}`;
-          }
+          const chkRelay = document.getElementById('chkStreamCorsRelay');
+          const inpRelay = document.getElementById('streamCustomRelayInput');
+          const allowRelay = !!((streamOpts && streamOpts.forceRelayOptIn) || (chkRelay && chkRelay.checked));
+          const customRelayUrl = (inpRelay && inpRelay.value ? inpRelay.value : '').trim();
 
-          setStreamStatus(`Fetching ${url}...`, false);
-          const uResp = await fetch(url);
-          if (!uResp.ok) throw new Error(`HTTP ${uResp.status} fetching remote URL`);
-          const content = await uResp.text();
-          if (!content || !content.trim()) {
-            setStreamStatus('Remote URL returned an empty response.', true);
-            return;
-          }
+          const res = await rf.fetchRemoteDataset(rawUrl, {
+            pageProtocol: window.location.protocol,
+            allowRelay,
+            customRelayUrl,
+            timeoutMs: 25000,
+            onStatus: (m) => setStreamStatus(m, false)
+          });
 
-          const urlParts = url.split('?')[0].split('/');
-          const label = urlParts[urlParts.length - 1] || 'remote_stream.fa';
+          sendTelemetry('remote_fetch', {
+            mode: res.via || 'direct',
+            stage: 'stream_url'
+          });
+
+          const content = res.content;
+          const label = res.label || 'remote_stream.fa';
           closeStreamModal();
 
-          if (label.endsWith('.json') || /^\s*\{/.test(content)) {
-            currentRawSeq = '';
-            currentDatasetLabel = label;
-            flushAnalysisResults(0);
-            abortRunningWorkerIfBusy();
-            runningStage = 'full';
-            document.getElementById('wasmLed').className = 'status-dot busy';
-            updatePipelineStepperUI();
-            worker.postMessage({ type: 'render_json', jsonContent: content, label });
+          if (label.toLowerCase().endsWith('.json') || /^\s*\{/.test(content)) {
+            loadWalrusJsonDossier(content, label);
             return;
           }
 
@@ -7294,7 +7553,88 @@
           launchCustomSequencePayload(content, label, defaultLaunchFullAuto);
         }
       } catch (err) {
-        setStreamStatus(`Stream error: ${err && err.message ? err.message : String(err)}`, true);
+        const rf = window.WalrusRemoteFetch;
+        if (currentStreamTab === 'url' && rf && err instanceof rf.RemoteFetchError) {
+          sendTelemetry('remote_fetch_error', {
+            mode: err.relayTried ? 'relay' : 'direct',
+            stage: 'stream_url',
+            err_kind: err.kind || 'http_error',
+            err_msg: err.message
+          });
+
+          if (err.kind === 'cors_blocked') {
+            renderCorsDiagnosticCard(err);
+            return;
+          }
+
+          const actions = [];
+          const safeUrl = (err.attemptedUrl || err.originalUrl || (document.getElementById('streamRemoteUrlInput')?.value || '').trim());
+          const safeLabel = err.suggestedLabel || 'remote_stream.fa';
+
+          if (err.kind === 'ambiguous_record' && Array.isArray(err.candidateLinks) && err.candidateLinks.length > 0) {
+            for (const cand of err.candidateLinks.slice(0, 6)) {
+              if (!cand || !cand.url) continue;
+              actions.push({
+                label: cand.label || 'Select file',
+                onClick: () => {
+                  const inp = document.getElementById('streamRemoteUrlInput');
+                  if (inp) {
+                    inp.value = cand.url;
+                    executeDatasourceStream();
+                  }
+                }
+              });
+            }
+          }
+
+          if (['html_page', 'http_error', 'timeout', 'binary_payload'].includes(err.kind)) {
+            if (/^https?:\/\//i.test(safeUrl)) {
+              actions.push({
+                label: 'Open / Download File ↗',
+                onClick: () => {
+                  if (/^https?:\/\//i.test(safeUrl)) {
+                    window.open(safeUrl, '_blank', 'noopener,noreferrer');
+                  }
+                }
+              });
+              actions.push({
+                label: 'Copy curl | pbcopy',
+                onClick: (btnEl) => {
+                  const escUrl = safeUrl.replace(/'/g, "'\\''");
+                  const cmd = `curl -fsSL '${escUrl}' | pbcopy`;
+                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    navigator.clipboard.writeText(cmd).then(() => {
+                      const prev = btnEl.textContent;
+                      btnEl.textContent = '✓ Copied!';
+                      setTimeout(() => { btnEl.textContent = prev; }, 1600);
+                    }).catch(() => {});
+                  }
+                }
+              });
+            }
+            actions.push({
+              label: 'Open Paste Modal',
+              onClick: () => {
+                closeStreamModal();
+                const pi = document.getElementById('pasteLabelInput');
+                if (pi) pi.value = safeLabel;
+                openPasteModal();
+                document.getElementById('pasteSeqTextarea')?.focus();
+              }
+            });
+            actions.push({
+              label: '📂 Upload File',
+              onClick: () => {
+                closeStreamModal();
+                document.getElementById('fileInput')?.click();
+              }
+            });
+          }
+
+          setStreamStatus(err.message, true, actions);
+        } else {
+          setStreamStatus(`Stream error: ${err && err.message ? err.message : String(err)}`, true);
+        }
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -7606,6 +7946,32 @@
       }
     }
 
+    function updateCustomDatasetSelector(label) {
+      const sel = document.getElementById('sampleSelect');
+      if (!sel) return;
+      let customOpt = sel.querySelector('option[data-custom="1"]');
+      if (!customOpt) {
+        customOpt = document.createElement('option');
+        customOpt.setAttribute('data-custom', '1');
+        sel.prepend(customOpt);
+      }
+      customOpt.value = '__custom__';
+      customOpt.textContent = `Custom // ${label}`;
+      sel.value = '__custom__';
+    }
+
+    function loadWalrusJsonDossier(content, label) {
+      currentRawSeq = '';
+      currentDatasetLabel = label;
+      updateCustomDatasetSelector(label);
+      flushAnalysisResults(0);
+      abortRunningWorkerIfBusy();
+      runningStage = 'full';
+      document.getElementById('wasmLed').className = 'status-dot busy';
+      updatePipelineStepperUI();
+      worker.postMessage({ type: 'render_json', jsonContent: content, label });
+    }
+
     function launchCustomSequencePayload(content, label, runFullAuto, forceLocal) {
       const est = estimateCohortResources(content, false);
       sendTelemetry('custom_input', {
@@ -7616,6 +7982,7 @@
       if (!forceLocal && defaultLaunchMode === 'cluster') {
         currentRawSeq = content;
         currentDatasetLabel = label;
+        updateCustomDatasetSelector(label);
         closePasteModal();
         openClusterModalWithPayload(content, label, '');
         return;
@@ -7627,18 +7994,7 @@
       manualAdmissionOverride.clear();
       manualFrameOverride.clear();
       customForegroundNodeIds.clear();
-      const sel = document.getElementById('sampleSelect');
-      if (sel) {
-        let customOpt = sel.querySelector('option[data-custom="1"]');
-        if (!customOpt) {
-          customOpt = document.createElement('option');
-          customOpt.setAttribute('data-custom', '1');
-          sel.prepend(customOpt);
-        }
-        customOpt.value = '__custom__';
-        customOpt.textContent = `Custom // ${label}`;
-        sel.value = '__custom__';
-      }
+      updateCustomDatasetSelector(label);
       closePasteModal();
       flushAnalysisResults(0);
       abortRunningWorkerIfBusy();
@@ -7660,37 +8016,40 @@
       launchCustomSequencePayload(txt, lbl, defaultLaunchFullAuto);
     }
 
-    function processUploadedFile(file) {
+    async function processUploadedFile(file) {
       if (!file) return;
-      // Guard against huge raw files (>50 MB) before FileReader allocates strings
+      // Guard against huge raw files (>50 MB) before allocating buffers
       if (file.size > 50 * 1024 * 1024 && !file.name.endsWith('.json')) {
         if (!confirm(`This file is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Loading sequence files larger than 50 MB in the browser may exceed the 2 GB WebAssembly memory limit. Continue reading file?`)) {
           return;
         }
       }
-      const reader = new FileReader();
-      reader.onload = function(e) {
-        const content = String(e.target.result || '');
-        if (file.name.endsWith('.json') || /^\s*\{/.test(content)) {
-          currentRawSeq = '';
-          currentDatasetLabel = file.name;
-          flushAnalysisResults(0);
-          abortRunningWorkerIfBusy();
-          runningStage = 'full';
-          document.getElementById('wasmLed').className = 'status-dot busy';
-          updatePipelineStepperUI();
-          worker.postMessage({ type: 'render_json', jsonContent: content, label: file.name });
+      try {
+        const rf = window.WalrusRemoteFetch;
+        let content = '';
+        let label = file.name || 'uploaded.fa';
+        if (rf && typeof rf.decodePayloadBytes === 'function' && typeof file.arrayBuffer === 'function') {
+          const buf = await file.arrayBuffer();
+          const decoded = await rf.decodePayloadBytes(buf, file.type || '', '', label);
+          content = decoded.content;
+          label = decoded.label || label;
+        } else {
+          content = await file.text();
+        }
+        if (label.toLowerCase().endsWith('.json') || /^\s*\{/.test(content)) {
+          loadWalrusJsonDossier(content, label);
           return;
         }
         preflightAcknowledgedForCurrentDataset = false;
         const est = estimateCohortResources(content, false);
         if (est.needsWarning) {
-          openPreflightModal(est, { mode: 'upload', content, label: file.name, runFullAuto: defaultLaunchFullAuto });
+          openPreflightModal(est, { mode: 'upload', content, label, runFullAuto: defaultLaunchFullAuto });
           return;
         }
-        launchCustomSequencePayload(content, file.name, defaultLaunchFullAuto);
-      };
-      reader.readAsText(file);
+        launchCustomSequencePayload(content, label, defaultLaunchFullAuto);
+      } catch (err) {
+        alert(err && err.message ? err.message : String(err));
+      }
     }
 
     function handleFileUpload(ev) {
@@ -8474,6 +8833,18 @@
       }
     }
 
+    function checkUrlParamsForRemoteDataset() {
+      if ((window.location.hash || '').startsWith('#job=')) return;
+      const urlParam = new URLSearchParams(window.location.search).get('url');
+      if (!urlParam || !urlParam.trim()) return;
+      openStreamModal('url');
+      const inp = document.getElementById('streamRemoteUrlInput');
+      if (inp) {
+        inp.value = urlParam.trim();
+        executeDatasourceStream();
+      }
+    }
+
     window.addEventListener('hashchange', checkUrlHashForClusterJob);
 
     window.addEventListener('keydown', (ev) => {
@@ -8492,6 +8863,8 @@
 
     window.addEventListener('DOMContentLoaded', () => {
       initSampleDropdown();
+      initCorsRelayPrefs();
+      setupWindowDragDrop();
       const firstSample = (window.WALRUS_SAMPLES || {})['stage0_torture_suite.fa'];
       if (firstSample) {
         currentRawSeq = firstSample.content;
@@ -8500,6 +8873,7 @@
       switchView('landing');
       initWorker();
       checkUrlHashForClusterJob();
+      checkUrlParamsForRemoteDataset();
       sendTelemetry('app_open', { mode: 'ui', stage: 'landing' });
     });
   </script>

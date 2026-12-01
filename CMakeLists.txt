@@ -399,6 +399,10 @@ if(HYPHY3_BUILD_TESTS)
             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/viz/fel-viewer/tests/*.test.mjs)
         add_test(NAME OhmicViewerUnitTests
             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/viz/ohmic-viewer/tests/*.test.mjs)
+        add_test(NAME WebRemoteFetchTests
+            COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_remote_fetch.mjs)
+        add_test(NAME CorsRelaySecurityTests
+            COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cors_relay.mjs)
     endif()
 endif()
 
