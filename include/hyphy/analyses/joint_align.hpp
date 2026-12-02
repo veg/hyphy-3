@@ -116,6 +116,8 @@ struct InputAdmissionReport {
     size_t admitted_sequences = 0;
     size_t rescued_frame_or_strand = 0;
     size_t quarantined_sequences = 0;
+    bool keep_pseudogenes = false;
+    Scalar max_msa_expansion_ratio = 2.0;
     Scalar median_pairwise_z = 0.0;
     Scalar median_aa_identity = 0.0;
     Scalar msa_expansion_ratio = 1.0;
@@ -2714,6 +2716,19 @@ public:
             res.map_alignment.finalize(res.map_alignment.code);
         }
         const Alignment& cur_aln = res.map_alignment;
+        res.admission_report.keep_pseudogenes = settings.keep_pseudogenes;
+        res.admission_report.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
+        {
+            std::vector<size_t> aln_lens;
+            aln_lens.reserve(res.admission_report.entries.size());
+            for (const auto& ent : res.admission_report.entries) {
+                aln_lens.push_back(ent.codon_length);
+            }
+            std::sort(aln_lens.begin(), aln_lens.end());
+            size_t med_len = aln_lens.empty() ? 1 : std::max<size_t>(1, aln_lens[aln_lens.size() / 2]);
+            res.admission_report.msa_expansion_ratio =
+                static_cast<Scalar>(cur_aln.num_codons) / static_cast<Scalar>(med_len);
+        }
 
         if (settings.enforce_admission_control && !settings.keep_pseudogenes &&
             (cur_aln.num_taxa - aligned_stop_failures < 3 ||
@@ -4683,7 +4698,8 @@ public:
                     << "(assembled columns = " << C_total << " vs median input length = " << med_len
                     << " codons, expansion ratio = " << std::fixed << std::setprecision(2) << expansion
                     << "x [max allowed: " << settings.max_msa_expansion_ratio << "x], core column fraction = "
-                    << (core_frac * 100.0) << "%). Input sequences lack colinear codon homology.";
+                    << (core_frac * 100.0) << "%). Input sequences lack colinear codon homology."
+                    << " Hint: If homologous sequences undergo genuine domain duplications or large indels, re-run with '--max-expansion <ratio>' (e.g., '--max-expansion 4.0').";
                 throw std::runtime_error(err.str());
             }
         }
@@ -4744,6 +4760,8 @@ public:
         if (!gcode) gcode = GeneticCode::universal();
         InputAdmissionReport report;
         report.total_input_sequences = raw_seqs.size();
+        report.keep_pseudogenes = settings.keep_pseudogenes;
+        report.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
         if (raw_seqs.size() < 3) {
             throw std::runtime_error(
                 "Gate 1 (Input Size Gate): Phylogenetic selection analysis requires at least 3 homologous coding sequences (received " +
@@ -5372,14 +5390,15 @@ public:
         std::sort(active_lengths.begin(), active_lengths.end());
         size_t median_codons = active_lengths.empty() ? 1 : active_lengths[active_lengths.size() / 2];
 
-        // Quarantine extreme length outliers (< 0.30x [0.15x with --keep-pseudogenes] or > 2.8x median length) before pairwise alignment
+        // Quarantine extreme length outliers (< 0.30x [0.15x with --keep-pseudogenes] or > max(2.80, max_msa_expansion_ratio) median length) before pairwise alignment
         const double min_len_ratio = settings.keep_pseudogenes ? 0.15 : 0.30;
+        const double max_len_ratio = std::max(2.80, static_cast<double>(settings.max_msa_expansion_ratio));
         std::vector<size_t> length_ok_indices;
         for (size_t idx : active_indices) {
             size_t L = candidates[idx].codons.size();
             if (settings.enforce_admission_control && median_codons >= 30 &&
                 (L < static_cast<size_t>(min_len_ratio * static_cast<double>(median_codons)) ||
-                 L > static_cast<size_t>(2.80 * static_cast<double>(median_codons)))) {
+                 L > static_cast<size_t>(max_len_ratio * static_cast<double>(median_codons)))) {
                 report.entries[idx].status = "Quarantined";
                 report.entries[idx].reason = "Extreme length outlier (" + std::to_string(L) + " codons vs cohort median " +
                                              std::to_string(median_codons) + " codons)";
@@ -5935,6 +5954,20 @@ public:
         auto [de_novo_aln, de_novo_tree] = build_de_novo_codon_alignment_and_tree(
             admitted_seqs, gcode, settings, &adm_report.admitted_dp_similarity);
         auto res = run(de_novo_aln, starting_tree.has_value() ? starting_tree : std::optional<Tree>(de_novo_tree));
+        {
+            std::vector<size_t> adm_lens;
+            adm_lens.reserve(admitted_seqs.size());
+            for (const auto& sq : admitted_seqs) {
+                adm_lens.push_back(sq.raw_seq.size() / 3);
+            }
+            std::sort(adm_lens.begin(), adm_lens.end());
+            size_t med_len = adm_lens.empty() ? 1 : std::max<size_t>(1, adm_lens[adm_lens.size() / 2]);
+            size_t assembled_cols = res.map_alignment.num_codons > 0
+                                    ? res.map_alignment.num_codons
+                                    : de_novo_aln.num_codons;
+            adm_report.msa_expansion_ratio =
+                static_cast<Scalar>(assembled_cols) / static_cast<Scalar>(med_len);
+        }
         res.admission_report = std::move(adm_report);
         auto t1 = std::chrono::steady_clock::now();
         res.runtime_seconds = std::chrono::duration<double>(t1 - t0).count();

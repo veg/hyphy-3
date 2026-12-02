@@ -88,6 +88,7 @@ bool load_codon_dataset(
             analyses::JointAlignSettings js;
             js.quiet = opts.quiet;
             js.keep_pseudogenes = opts.keep_pseudogenes;
+            js.max_msa_expansion_ratio = opts.max_msa_expansion_ratio;
             js.run_marginalized_fel = false; // Only co-estimate the MAP alignment + coupled-SPR Ohmic tree + POA!
             analyses::JointAlignEngine jengine(js);
             auto [admitted_seqs, adm_report] = analyses::JointAlignEngine::triage_and_admit_unaligned_sequences(

@@ -39,6 +39,7 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--gap-open") << " <float>      Codon deletion opening penalty in nats (default: 3.2)\n"
               << "  " << Console::brand("--gap-extend") << " <float>    Codon deletion extension penalty in nats (default: 0.85)\n"
               << "  " << Console::brand("--keep-pseudogenes") << "      Admit pseudogenized sequences (repair frameshifts & mask premature stops to NNN)\n"
+              << "  " << Console::brand("--max-expansion") << " <float> Maximum MSA length expansion ratio for Gate 4 (default: 2.0)\n"
               << "  " << Console::brand("--labels") << " <csv|tsv>       Apply 2-column taxon,group labels to the co-estimated tree\n"
               << "  " << Console::brand("--internal-nodes") << " <mode>  Internal branch labeling: All, Parsimony, MRCA, Paraphyletic, Only, or None (default: All)\n"
               << "  " << Console::brand("--out-msa") << " <file>        Write MAP co-estimated codon alignment to FASTA file\n"
@@ -115,6 +116,18 @@ int run_joint_align(int argc, char* argv[]) {
             settings.gap_extend_penalty = parse_double_full("--gap-extend", argv[++i]);
         } else if (arg == "--keep-pseudogenes" || arg == "--pseudogenes") {
             settings.keep_pseudogenes = true;
+        } else if (arg == "--max-expansion" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--max-expansion", val_str);
+                if (v < 1.0) {
+                    throw std::runtime_error("invalid --max-expansion value '" + val_str + "'. Expected a finite number >= 1.0.");
+                }
+                settings.max_msa_expansion_ratio = static_cast<Scalar>(v);
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
         } else if ((arg == "--labels" || arg == "--label-map" || arg == "--branch-labels" || arg == "--groups") && i + 1 < argc) {
             label_map_path = argv[++i];
         } else if ((arg == "--internal-nodes" || arg == "--label-mode") && i + 1 < argc) {

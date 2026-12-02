@@ -51,6 +51,7 @@ struct CharacterizeSettings {
     bool enable_segment_routing = true;
     bool enable_coevolution = false;   // Tier 3 (Opt-in): Epistatic co-substitution pairs (--coevolution)
     bool keep_pseudogenes = false;     // Admit foreground/background pseudogenes (repair frameshifts & mask premature stops to NNN)
+    Scalar max_msa_expansion_ratio = 2.0; // Gate 4 maximum allowed assembled_columns / median_input_codons (--max-expansion)
     bool emit_legacy_jsons = false;    // Decision 7: Optional Vision/Datamonkey legacy JSON bundle
     bool quiet = false;
     std::string genetic_code_name = "Universal";
@@ -376,6 +377,7 @@ public:
         jas.p_value_threshold = settings.p_value_threshold;
         jas.enable_coupled_topology_search = settings.enable_coupled_spr;
         jas.keep_pseudogenes = settings.keep_pseudogenes;
+        jas.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
         jas.run_marginalized_fel = true;
         jas.quiet = settings.quiet;
 
@@ -408,6 +410,7 @@ public:
         jas.p_value_threshold = settings.p_value_threshold;
         jas.enable_coupled_topology_search = settings.enable_coupled_spr;
         jas.keep_pseudogenes = settings.keep_pseudogenes;
+        jas.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
         if (input_tree.has_value() && !settings.enable_coupled_spr) {
             jas.em_iterations = 1;
         }
@@ -484,6 +487,9 @@ public:
             {"admitted_sequences", adm.admitted_sequences},
             {"rescued_frame_or_strand", adm.rescued_frame_or_strand},
             {"quarantined_sequences", adm.quarantined_sequences},
+            {"keep_pseudogenes", adm.keep_pseudogenes},
+            {"max_msa_expansion_ratio", finite_or_null(adm.max_msa_expansion_ratio)},
+            {"msa_expansion_ratio", finite_or_null(adm.msa_expansion_ratio)},
             {"median_pairwise_z", finite_or_null(adm.median_pairwise_z)},
             {"median_aa_identity", finite_or_null(adm.median_aa_identity)},
             {"taxa", adm_entries}

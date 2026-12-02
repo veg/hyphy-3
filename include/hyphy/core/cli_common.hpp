@@ -59,6 +59,7 @@ struct CommonCLIOptions {
     bool force_unaligned = false;
     bool auto_align = false;
     bool keep_pseudogenes = false;
+    Scalar max_msa_expansion_ratio = 2.0;
     bool use_ohmic = false;
     bool use_hyphaeon = false;
     bool full_model = true;
@@ -235,6 +236,23 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
     }
     if (arg == "--keep-pseudogenes" || arg == "--pseudogenes") {
         opts.keep_pseudogenes = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--max-expansion") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        try {
+            double v = parse_double_full("--max-expansion", val);
+            if (v < 1.0) {
+                throw std::runtime_error("invalid --max-expansion value '" + val + "'. Expected a finite number >= 1.0.");
+            }
+            opts.max_msa_expansion_ratio = static_cast<Scalar>(v);
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
         return CommonArgParseStatus::Handled;
     }
     if (arg == "--tree" || arg == "-t") {

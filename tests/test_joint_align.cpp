@@ -413,6 +413,78 @@ int main() {
         std::cout << "[PASS] NEXUS Space-Blocked / Quoted-[...] / Ragged Unaligned / Tree-Only, PHYLIP, & Commented FASTA Regressions\n";
     }
 
+    // 9. Test Gate 4 --max-expansion threshold and relaxed upper length bound
+    {
+        std::string ifitm3_path = std::string(HYPHY3_SOURCE_DIR) + "/tests/data/unaligned_cds/mammalian_ifitm3_unaligned.fa";
+        auto full_cohort = JointAlignEngine::load_unaligned_fasta(ifitm3_path);
+        assert(full_cohort.size() >= 6);
+
+        const std::vector<std::string> domain_codons = {
+            "GCT", "GAC", "GAG", "TTC", "GGT", "CAC", "ATC", "AAG", "CTG", "ATG",
+            "AAC", "CCT", "CAG", "CGT", "TCT", "ACC", "GTT", "TGG", "TAC", "GTG"
+        };
+        auto build_extra_domain = [&](size_t n_codons, size_t seed) {
+            std::string ext;
+            ext.reserve(3 * n_codons);
+            uint32_t x = static_cast<uint32_t>(seed);
+            for (size_t k = 0; k < n_codons; ++k) {
+                x = x * 1664525u + 1013904223u;
+                ext += domain_codons[(x >> 16) % domain_codons.size()];
+            }
+            return ext;
+        };
+
+        std::vector<Sequence> dup_cohort(full_cohort.begin(), full_cohort.begin() + 6);
+        // Extend 2 of 6 homologs with a shared 210-codon C-terminal domain (~2.5x median length)
+        const std::string ext210 = build_extra_domain(210, 42u);
+        dup_cohort[4].raw_seq += ext210;
+        dup_cohort[5].raw_seq += ext210;
+        dup_cohort[5].raw_seq[3 * 145 + 2] = 'C'; // minor divergence in the extra domain
+
+        // Default max_msa_expansion_ratio (2.0) must reject at Gate 4 with --max-expansion hint
+        JointAlignSettings js_strict;
+        js_strict.quiet = true;
+        js_strict.em_iterations = 1;
+        js_strict.enable_coupled_topology_search = false;
+        bool caught_gate4 = false;
+        try {
+            JointAlignEngine eng_strict(js_strict);
+            (void)eng_strict.run_from_unaligned(dup_cohort);
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            assert(msg.find("Gate 4") != std::string::npos);
+            assert(msg.find("--max-expansion") != std::string::npos);
+            caught_gate4 = true;
+        }
+        assert(caught_gate4);
+
+        // Relaxed max_msa_expansion_ratio (3.5) must admit all 6 taxa and populate msa_expansion_ratio
+        JointAlignSettings js_relaxed = js_strict;
+        js_relaxed.max_msa_expansion_ratio = 3.5;
+        JointAlignEngine eng_relaxed(js_relaxed);
+        auto res_relaxed = eng_relaxed.run_from_unaligned(dup_cohort);
+        assert(res_relaxed.admission_report.admitted_sequences == 6);
+        assert(res_relaxed.admission_report.max_msa_expansion_ratio == 3.5);
+        assert(res_relaxed.admission_report.msa_expansion_ratio > 2.0);
+        assert(res_relaxed.map_alignment.num_codons > 250);
+
+        // Also confirm >2.8x length homologs pass Gate 3 length filtering when max_msa_expansion_ratio >= 4.0
+        std::vector<Sequence> long_dup = dup_cohort;
+        const std::string ext310 = build_extra_domain(310, 99u);
+        long_dup[4].raw_seq = full_cohort[4].raw_seq + ext310;
+        long_dup[5].raw_seq = full_cohort[5].raw_seq + ext310;
+        auto [adm_def, rep_def] = JointAlignEngine::triage_and_admit_unaligned_sequences(long_dup, nullptr, js_strict);
+        assert(rep_def.quarantined_sequences == 2);
+
+        JointAlignSettings js_4x = js_strict;
+        js_4x.max_msa_expansion_ratio = 4.0;
+        auto [adm_4x, rep_4x] = JointAlignEngine::triage_and_admit_unaligned_sequences(long_dup, nullptr, js_4x);
+        assert(rep_4x.admitted_sequences == 6);
+        assert(rep_4x.quarantined_sequences == 0);
+
+        std::cout << "[PASS] Gate 4 --max-expansion Threshold, Audit Provenance & Upper Length Bound\n";
+    }
+
     return 0;
 }
 

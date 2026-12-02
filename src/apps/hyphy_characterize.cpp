@@ -50,6 +50,7 @@ static void print_characterize_usage(const char* prog) {
               << "  " << Console::brand("--internal-nodes") << " <strategy>  Internal branch labeling: All, Parsimony, MRCA, Paraphyletic, Only, or None (default: All)\n"
               << "  " << Console::brand("--coevolution") << "                Opt-in Tier 3 screen for epistatic co-substituting site pairs\n"
               << "  " << Console::brand("--keep-pseudogenes") << "           Admit pseudogenized sequences (repair frameshifts & mask premature stops to NNN)\n"
+              << "  " << Console::brand("--max-expansion") << " <float>      Maximum MSA length expansion ratio for Gate 4 (default: 2.0)\n"
               << "  " << Console::brand("--no-spr") << "                     Disable coupled SPR + indel search\n"
               << "  " << Console::brand("--threads") << " <int>              Number of OpenMP threads (0 = auto)\n"
               << "  " << Console::brand("--quiet, -q") << "                  Suppress progress output\n";
@@ -140,6 +141,18 @@ int run_characterize(int argc, char* argv[])
             settings.enable_coevolution = true;
         } else if (arg == "--keep-pseudogenes" || arg == "--pseudogenes") {
             settings.keep_pseudogenes = true;
+        } else if (arg == "--max-expansion" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--max-expansion", val_str);
+                if (v < 1.0) {
+                    throw std::runtime_error("invalid --max-expansion value '" + val_str + "'. Expected a finite number >= 1.0.");
+                }
+                settings.max_msa_expansion_ratio = static_cast<Scalar>(v);
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
         } else if (arg == "--no-spr") {
             settings.enable_coupled_spr = false;
         } else if (arg == "--threads" && i + 1 < argc) {
