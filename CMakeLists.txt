@@ -201,6 +201,7 @@ add_library(hyphy3_emitters STATIC
     src/analyses/prime.cpp
     src/analyses/relax.cpp
     src/analyses/slac.cpp
+    src/analyses/toggle.cpp
     src/analyses/tree_engine.cpp
     ${HYPHY3_VIEWER_CPP}
 )
@@ -288,6 +289,10 @@ if(HYPHY3_BUILD_TESTS)
     add_executable(hyphy_prime_test tests/test_prime.cpp)
     list(APPEND _hyphy3_test_targets hyphy_prime_test)
     add_test(NAME PRIMETest COMMAND hyphy_prime_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_toggle_test tests/test_toggle.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_toggle_test)
+    add_test(NAME ToggleTest COMMAND hyphy_toggle_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_forecast_test tests/test_forecast.cpp)
     list(APPEND _hyphy3_test_targets hyphy_forecast_test)
@@ -418,6 +423,7 @@ add_library(hyphy3_apps STATIC
     src/apps/hyphy_relax.cpp
     src/apps/hyphy_fubar.cpp
     src/apps/hyphy_prime.cpp
+    src/apps/hyphy_toggle.cpp
     src/apps/hyphy_forecast.cpp
     src/apps/hyphy_gard.cpp
     src/apps/hyphy_slac.cpp
@@ -466,6 +472,7 @@ if(NOT HYPHY3_STANDALONE_SYMLINKS)
     hyphy3_add_standalone(hyphy3-relax        hyphy-relax        run_relax)
     hyphy3_add_standalone(hyphy3-fubar        hyphy-fubar        run_fubar)
     hyphy3_add_standalone(hyphy3-prime        hyphy-prime        run_prime)
+    hyphy3_add_standalone(hyphy3-toggle       hyphy-toggle       run_toggle)
     hyphy3_add_standalone(hyphy3-forecast     hyphy-forecast     run_forecast)
     hyphy3_add_standalone(hyphy3-gard         hyphy-gard         run_gard)
     hyphy3_add_standalone(hyphy3-slac         hyphy-slac         run_slac)
@@ -486,7 +493,7 @@ else()
     set(_hyphy3_cli_targets
         hyphy3 hyphy3-characterize hyphy3-walrus hyphy3-busted hyphy3-fel
         hyphy3-absrel hyphy3-meme hyphy3-relax hyphy3-slac hyphy3-fubar
-        hyphy3-gard hyphy3-contrast-fel hyphy3-dfel hyphy3-prime hyphy3-forecast hyphy3-mss
+        hyphy3-gard hyphy3-contrast-fel hyphy3-dfel hyphy3-prime hyphy3-toggle hyphy3-forecast hyphy3-mss
         hyphy3-ohmic hyphy3-tree hyphy3-joint-align hyphy3-expcm
     )
     if(TARGET hyphy3-report)
@@ -503,7 +510,7 @@ if(HYPHY3_STANDALONE_SYMLINKS)
     # install(TARGETS) so the driver and bindir already exist; install()
     # commands run in declaration order.
     foreach(_alias IN ITEMS
-        fel contrast-fel meme busted absrel relax fubar prime forecast gard slac dfel
+        fel contrast-fel meme busted absrel relax fubar prime toggle forecast gard slac dfel
         mss ohmic tree joint-align characterize walrus expcm
     )
         install(CODE "

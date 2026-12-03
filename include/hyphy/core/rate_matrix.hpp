@@ -105,7 +105,7 @@ public:
 
 struct MG94Parameters {
     Scalar alpha = 1.0; // synonymous rate
-    Scalar beta = 1.0;  // nonsynonymous rate (or omega = beta/alpha)
+    Scalar beta = 1.0;  // nonsynonymous rate (or omega = beta/alpha; acts as beta_out when active_aa_mask != 0)
     Scalar theta_AC = 1.0;
     Scalar theta_AT = 1.0;
     Scalar theta_CG = 1.0;
@@ -115,7 +115,38 @@ struct MG94Parameters {
     Scalar delta = 0.0; // Double-hit rate parameter (default 0.0 = disabled)
     Scalar psi = 0.0;   // Triple-hit rate parameter (default 0.0 = disabled)
     const std::vector<Scalar>* syn_pair_rates = nullptr; // Optional S*S flat array of relative synonymous exchangeabilities
+
+    // Closed-alphabet toggling subspace (active_aa_mask == 0 => standard MG94)
+    uint32_t active_aa_mask = 0;   // Canonical A..Y (ACDEFGHIKLMNPQRSTVWY) 20-bit active repertoire S_i
+    Scalar beta_in = 1.0;          // Nonsynonymous rate between distinct amino acids inside S_i
+    bool multihit_in_only = false; // Allow reversible 2-nt/3-nt transitions strictly inside S_i
 };
+
+constexpr int canonical_aa_bit_index(char aa) {
+    switch (aa) {
+        case 'A': case 'a': return 0;
+        case 'C': case 'c': return 1;
+        case 'D': case 'd': return 2;
+        case 'E': case 'e': return 3;
+        case 'F': case 'f': return 4;
+        case 'G': case 'g': return 5;
+        case 'H': case 'h': return 6;
+        case 'I': case 'i': return 7;
+        case 'K': case 'k': return 8;
+        case 'L': case 'l': return 9;
+        case 'M': case 'm': return 10;
+        case 'N': case 'n': return 11;
+        case 'P': case 'p': return 12;
+        case 'Q': case 'q': return 13;
+        case 'R': case 'r': return 14;
+        case 'S': case 's': return 15;
+        case 'T': case 't': return 16;
+        case 'V': case 'v': return 17;
+        case 'W': case 'w': return 18;
+        case 'Y': case 'y': return 19;
+        default: return -1;
+    }
+}
 
 class MG94Matrix {
 public:
@@ -189,12 +220,28 @@ public:
 
         const bool has_mss = (params.syn_pair_rates != nullptr &&
                               params.syn_pair_rates->size() >= static_cast<size_t>(S * S));
+        const bool has_subspace = (params.active_aa_mask != 0);
+        int aa_bit[64];
+        if (has_subspace) {
+            for (int i = 0; i < S && i < 64; ++i) {
+                aa_bit[i] = (i < static_cast<int>(code.sense_codon_aa.size()))
+                                ? canonical_aa_bit_index(code.sense_codon_aa[i])
+                                : -1;
+            }
+        }
 
         for (int i = 0; i < S; ++i) {
+            const bool i_in_sub = has_subspace && (i < 64) && (aa_bit[i] >= 0) &&
+                                  ((params.active_aa_mask >> static_cast<uint32_t>(aa_bit[i])) & 1u);
             for (int j = 0; j < S; ++j) {
                 if (i == j) continue;
                 const auto& diff = code.diff_matrix[i][j];
-                Scalar rate_modifier = diff.synonymous ? params.alpha : params.beta;
+                const bool in_subspace_pair =
+                    has_subspace && !diff.synonymous && i_in_sub && (j < 64) && (aa_bit[j] >= 0) &&
+                    ((params.active_aa_mask >> static_cast<uint32_t>(aa_bit[j])) & 1u);
+                Scalar rate_modifier = diff.synonymous
+                                           ? params.alpha
+                                           : (in_subspace_pair ? params.beta_in : params.beta);
                 if (diff.num_diffs == 1) {
                     if (diff.synonymous && has_mss) {
                         rate_modifier *= (*params.syn_pair_rates)[i * S + j];
@@ -202,20 +249,30 @@ public:
                     Scalar nuc_rate = r_nuc[diff.diff_from[0]][diff.diff_to[0]];
                     Scalar target_nuc_freq = pos_nuc_freqs(diff.diff_pos[0], diff.diff_to[0]);
                     Q(i, j) = rate_modifier * nuc_rate * target_nuc_freq;
-                } else if (diff.num_diffs == 2 && params.delta > 0.0) {
+                } else if (diff.num_diffs == 2 && (params.delta > 0.0 || (params.multihit_in_only && in_subspace_pair))) {
                     Scalar nuc_rate = r_nuc[diff.diff_from[0]][diff.diff_to[0]] *
                                       r_nuc[diff.diff_from[1]][diff.diff_to[1]];
                     Scalar target_nuc_freq = pos_nuc_freqs(diff.diff_pos[0], diff.diff_to[0]) *
                                              pos_nuc_freqs(diff.diff_pos[1], diff.diff_to[1]);
-                    Q(i, j) = rate_modifier * params.delta * nuc_rate * target_nuc_freq;
-                } else if (diff.num_diffs == 3 && params.psi > 0.0) {
+                    if (params.multihit_in_only && in_subspace_pair && params.delta <= 0.0) {
+                        Scalar excess_in = std::max<Scalar>(0.0, params.beta_in - params.beta);
+                        Q(i, j) = excess_in * nuc_rate * target_nuc_freq;
+                    } else {
+                        Q(i, j) = rate_modifier * params.delta * nuc_rate * target_nuc_freq;
+                    }
+                } else if (diff.num_diffs == 3 && (params.psi > 0.0 || (params.multihit_in_only && in_subspace_pair))) {
                     Scalar nuc_rate = r_nuc[diff.diff_from[0]][diff.diff_to[0]] *
                                       r_nuc[diff.diff_from[1]][diff.diff_to[1]] *
                                       r_nuc[diff.diff_from[2]][diff.diff_to[2]];
                     Scalar target_nuc_freq = pos_nuc_freqs(diff.diff_pos[0], diff.diff_to[0]) *
                                              pos_nuc_freqs(diff.diff_pos[1], diff.diff_to[1]) *
                                              pos_nuc_freqs(diff.diff_pos[2], diff.diff_to[2]);
-                    Q(i, j) = rate_modifier * params.psi * nuc_rate * target_nuc_freq;
+                    if (params.multihit_in_only && in_subspace_pair && params.psi <= 0.0) {
+                        Scalar excess_in = std::max<Scalar>(0.0, params.beta_in - params.beta);
+                        Q(i, j) = excess_in * nuc_rate * target_nuc_freq;
+                    } else {
+                        Q(i, j) = rate_modifier * params.psi * nuc_rate * target_nuc_freq;
+                    }
                 }
             }
         }

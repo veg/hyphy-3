@@ -3,6 +3,7 @@
 #include "hyphy/analyses/joint_align.hpp"
 #include "hyphy/analyses/directional_fel.hpp"
 #include "hyphy/analyses/prime.hpp"
+#include "hyphy/analyses/toggle.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/stats.hpp"
 #include "hyphy/core/json_output.hpp"
@@ -236,6 +237,22 @@ struct UnifiedSiteAtlasEntry {
     std::string exchangeability_mode = "Baseline"; // "Toggle (A<->B)", "Convergent (->A)", "Focused Exchange", "Broadly Diversifying"
     std::string key_property_driver;         // Summary string (e.g., "V<->I Toggle (6.2 subs, p=0.002)" or "Convergent ->K (4 br, p=0.004)")
 
+    // Closed-Alphabet Super-Toggling Balancing Selection (TOGGLE-BS, Option C1)
+    std::string toggle_active_set;
+    size_t toggle_n_aa = 0;
+    bool toggle_is_1step = true;
+    Scalar toggle_omega_in = 0.0;
+    Scalar toggle_omega_out = 0.0;
+    Scalar toggle_lrt_super = 0.0;
+    Scalar toggle_p_super = 1.0;
+    Scalar toggle_lrt_closed = 0.0;
+    Scalar toggle_p_closed = 1.0;
+    Scalar toggle_p_joint = 1.0;
+    Scalar toggle_bh_q = 1.0;
+    size_t toggle_parsimony_in = 0;
+    Scalar toggle_frac_depth_shared = 0.0;
+    std::string toggle_regime = "invariable";
+
     // Tier 2 (#4): Mutational context annotations on selected sites
     bool cpg_hypermutable_context = false;
     bool apobec_motif_context = false;
@@ -296,6 +313,7 @@ struct CharacterizeResult {
     size_t sites_pervasive_purifying = 0;
     size_t sites_episodic_diversifying = 0;
     size_t sites_regime_differential = 0;
+    size_t sites_oligo_balancing = 0;
     size_t sites_property_constrained_or_shifting = 0; // Toggle / Convergent / Focused Exchange sites
     size_t sites_simes_fdr_significant = 0;
     size_t sites_simes_diversifying = 0;
@@ -720,6 +738,20 @@ public:
                 {"exchangeability_bh_q", finite_or_null(s.exchangeability_bh_q)},
                 {"exchangeability_mode", s.exchangeability_mode},
                 {"key_property_driver", s.key_property_driver},
+                {"toggle_active_set", s.toggle_active_set},
+                {"toggle_n_aa", s.toggle_n_aa},
+                {"toggle_is_1step", s.toggle_is_1step},
+                {"toggle_omega_in", finite_or_null(s.toggle_omega_in)},
+                {"toggle_omega_out", finite_or_null(s.toggle_omega_out)},
+                {"toggle_lrt_super", finite_or_null(s.toggle_lrt_super)},
+                {"toggle_p_super", finite_or_null(s.toggle_p_super)},
+                {"toggle_lrt_closed", finite_or_null(s.toggle_lrt_closed)},
+                {"toggle_p_closed", finite_or_null(s.toggle_p_closed)},
+                {"toggle_p_joint", finite_or_null(s.toggle_p_joint)},
+                {"toggle_bh_q", finite_or_null(s.toggle_bh_q)},
+                {"toggle_parsimony_in", s.toggle_parsimony_in},
+                {"toggle_frac_depth_shared", finite_or_null(s.toggle_frac_depth_shared)},
+                {"toggle_regime", s.toggle_regime},
                 {"cpg_hypermutable_context", s.cpg_hypermutable_context},
                 {"apobec_motif_context", s.apobec_motif_context},
                 {"simes_omnibus_p", finite_or_null(s.simes_omnibus_p)},
@@ -735,6 +767,7 @@ public:
             {"sites_pervasive_purifying", res.sites_pervasive_purifying},
             {"sites_episodic_diversifying", res.sites_episodic_diversifying},
             {"sites_regime_differential", res.sites_regime_differential},
+            {"sites_oligo_balancing", res.sites_oligo_balancing},
             {"sites_exchangeability_or_convergent", res.sites_property_constrained_or_shifting},
             {"sites_simes_fdr_significant", res.sites_simes_fdr_significant},
             {"sites_simes_diversifying", res.sites_simes_diversifying},
@@ -1731,7 +1764,7 @@ function getClassificationPillClass(cls) {
   if (cls.includes('Episodic')) return 'pill-epi';
   if (cls.includes('Regime')) return 'pill-diff';
   if (cls.includes('Purifying')) return 'pill-neg';
-  if (cls.includes('Toggle') || cls.includes('Convergent')) return 'pill-prop';
+  if (cls.includes('Balancing') || cls.includes('Toggle') || cls.includes('Convergent')) return 'pill-prop';
   return 'pill-neu';
 }
 
@@ -2482,6 +2515,7 @@ function renderSitesTab() {
     { id: 'SIMES_FDR', label: `Simes FDR q ≤ 0.10 (${sites.filter(s => s.simes_omnibus_q <= 0.10).length})` },
     { id: 'EPISODIC', label: `Episodic Diversifying (${sites.filter(s => (s.classification || '').includes('Episodic')).length})` },
     { id: 'PERVASIVE_POS', label: `Pervasive Diversifying (${sites.filter(s => (s.classification || '').includes('Pervasive') && (s.classification || '').includes('Diversifying')).length})` },
+    { id: 'OLIGO_BAL', label: `Oligo-Allelic Balancing (${sites.filter(s => (s.classification || '').includes('Balancing') || s.toggle_regime === 'oligo_balancing').length})` },
     { id: 'DFEL_DISCORD', label: `dFEL vs FEL Discordant (${sites.filter(isDfelDiscordant).length})` },
     { id: 'ARTIFACT_ELIM', label: `Artifact Eliminated (${sites.filter(s => s.artifact_eliminated).length})` },
     { id: 'CONVERGENT', label: `Convergent / Toggle (${sites.filter(s => (s.max_convergent_transitions || 0) >= 3 || (s.classification || '').includes('Toggle')).length})` },
@@ -2583,6 +2617,7 @@ function getFilteredSortedSites() {
     if (currentSiteFilter === 'SIMES_FDR' && s.simes_omnibus_q > 0.10) return false;
     if (currentSiteFilter === 'EPISODIC' && !cls.includes('Episodic')) return false;
     if (currentSiteFilter === 'PERVASIVE_POS' && !(cls.includes('Pervasive') && cls.includes('Diversifying'))) return false;
+    if (currentSiteFilter === 'OLIGO_BAL' && !cls.includes('Balancing') && s.toggle_regime !== 'oligo_balancing') return false;
     if (currentSiteFilter === 'DFEL_DISCORD' && !isDfelDiscordant(s)) return false;
     if (currentSiteFilter === 'ARTIFACT_ELIM' && !s.artifact_eliminated) return false;
     if (currentSiteFilter === 'CONVERGENT' && (s.max_convergent_transitions || 0) < 3 && !cls.includes('Toggle')) return false;
@@ -2702,6 +2737,9 @@ function openSiteDrawer(siteNum) {
         <div class="kv-box"><div class="k">Max Convergent Lineages (AA)</div><div class="v">${s.max_convergent_transitions || 0} (&rarr; ${escHtml(s.dominant_target_aa)})</div></div>
         <div class="kv-box"><div class="k">Pair Concentration</div><div class="v">${fmtNum((s.pair_concentration || 0) * 100, 1)}%</div></div>
         <div class="kv-box"><div class="k">Exchangeability p (BH q)</div><div class="v">${fmtP(s.exchangeability_p_value)} (${fmtNum(s.exchangeability_bh_q, 2)})</div></div>
+        <div class="kv-box"><div class="k">TOGGLE Repertoire (&omega;<sub>in</sub> / &omega;<sub>out</sub>)</div><div class="v">${escHtml(s.toggle_active_set || '—')} (${fmtNum(s.toggle_omega_in, 2)} / ${fmtNum(s.toggle_omega_out, 3)})</div></div>
+        <div class="kv-box"><div class="k">TOGGLE p<sub>super</sub> / p<sub>closed</sub></div><div class="v">${fmtP(s.toggle_p_super)} / ${fmtP(s.toggle_p_closed)}</div></div>
+        <div class="kv-box"><div class="k">Shared Depth (Fitch Sw.)</div><div class="v">${fmtNum((s.toggle_frac_depth_shared || 0) * 100, 0)}% (${s.toggle_parsimony_in || 0} sw)</div></div>
       </div>
       <div style="margin-top:8px;font-size:12px;"><b>Mechanism Summary:</b> ${escHtml(s.key_property_driver || 'Consistent with neutral amino-acid breadth')}</div>
     </div>
@@ -7016,6 +7054,89 @@ private:
             }
         }
 
+        // 4A.2 Closed-Alphabet Super-Toggling Balancing Selection (TOGGLE-BS, Always-On Tier 1)
+        {
+            ToggleSettings ts;
+            ts.max_alleles = 2;
+            ts.srv = true;
+            ts.multihit_in = false;
+            ts.p_value_threshold = std::min<Scalar>(0.05, settings.p_value_threshold);
+            ts.fdr_threshold = settings.fdr_threshold;
+
+            ToggleAnalyzer tog_eng(work_tree, aln, mg_params, ts);
+            auto tog_adj = ToggleAnalyzer::build_aa_1step_adjacency(gcode);
+
+            std::vector<ToggleSiteResult> warm_mg94(C);
+            std::vector<size_t> only_sites;
+            only_sites.reserve(C);
+
+            for (size_t c = 0; c < C; ++c) {
+                auto& entry = res.site_atlas[c];
+                const auto& pat = aln.patterns[aln.site_to_pattern[c]];
+                auto diag = tog_eng.compute_site_diagnostics(pat, leaf_to_taxon, tog_adj);
+
+                entry.toggle_active_set = diag.active_set;
+                entry.toggle_n_aa = diag.n_aa;
+                entry.toggle_is_1step = diag.is_1step_connected;
+                entry.toggle_parsimony_in = diag.parsimony_in;
+                entry.toggle_frac_depth_shared = diag.frac_tree_depth_shared;
+                entry.toggle_regime = diag.invariable ? "invariable" : "neutral_constrained";
+
+                auto& w = warm_mg94[c];
+                w.site_index = c;
+                w.invariable = diag.invariable;
+                w.alpha_mg94 = std::max<Scalar>(1e-4, entry.alpha);
+                w.beta_mg94 = std::max<Scalar>(1e-4, entry.beta_pervasive);
+                w.alpha_null_mg94 = w.alpha_mg94;
+                w.fel_lrt = entry.fel_lrt;
+                w.fel_p_value = entry.fel_p_value;
+                w.log_l_mg94 = 0.0;
+
+                if (!diag.invariable && entry.column_homology_posterior >= 0.40 &&
+                    (N <= 250 || diag.parsimony_in >= 2)) {
+                    only_sites.push_back(c);
+                }
+            }
+
+            if (!only_sites.empty()) {
+                tog_eng.run(false, &warm_mg94, &only_sites);
+                for (size_t c : only_sites) {
+                    const auto& tr = tog_eng.site_results[c];
+                    auto& entry = res.site_atlas[c];
+                    entry.toggle_active_set = tr.active_set;
+                    entry.toggle_n_aa = tr.n_aa;
+                    entry.toggle_is_1step = tr.is_1step_connected;
+                    entry.toggle_omega_in = tr.omega_in;
+                    entry.toggle_omega_out = tr.omega_out;
+                    entry.toggle_lrt_super = tr.lrt_super;
+                    entry.toggle_p_super = tr.p_super;
+                    entry.toggle_lrt_closed = tr.lrt_closed;
+                    entry.toggle_p_closed = tr.p_closed;
+                    entry.toggle_p_joint = tr.p_joint;
+                    entry.toggle_bh_q = tr.bh_q_value;
+                    entry.toggle_parsimony_in = tr.parsimony_in;
+                    entry.toggle_frac_depth_shared = tr.frac_tree_depth_shared;
+                    entry.toggle_regime = tr.classification;
+
+                    if (entry.toggle_regime == "oligo_balancing" && entry.column_homology_posterior >= 0.50) {
+                        entry.exchangeability_mode = "Oligo-Balancing (" + entry.toggle_active_set + ")";
+                        std::ostringstream ds;
+                        ds << "Oligo-Balancing " << entry.toggle_active_set
+                           << " (w_in=" << std::fixed << std::setprecision(2) << entry.toggle_omega_in
+                           << ", w_out=" << std::setprecision(3) << entry.toggle_omega_out
+                           << ", " << entry.toggle_parsimony_in << " sw)";
+                        entry.key_property_driver = ds.str();
+                    } else if (entry.exchangeability_mode.rfind("Toggle (", 0) == 0 &&
+                               entry.toggle_p_super > ts.p_value_threshold) {
+                        entry.exchangeability_mode = "Constrained " + entry.exchangeability_mode;
+                        if (entry.max_convergent_transitions < 3) {
+                            entry.key_property_driver.clear();
+                        }
+                    }
+                }
+            }
+        }
+
         // 4B. Lineage-Specific Loss-of-Constraint / Pseudogenization (Core-Invasion) Detector (Tier 1)
         {
             // Identify strongly conserved purifying core sites (FEL/dFEL purifying or 90%-trimmed invariant core)
@@ -7341,8 +7462,9 @@ private:
                 s.contrast_fel_bh_q = q_cfel[c];
                 s.exchangeability_bh_q = q_exch[c];
 
-                // Require exchangeability_p_value <= 0.05 and exchangeability_bh_q <= fdr_threshold for Toggle/Convergent calls
-                if (s.exchangeability_p_value > 0.05 || s.exchangeability_bh_q > settings.fdr_threshold) {
+                bool is_oligo_bal = (s.toggle_regime == "oligo_balancing" && s.column_homology_posterior >= 0.50);
+                // Require exchangeability_p_value <= 0.05 and exchangeability_bh_q <= fdr_threshold for non-TOGGLE calls
+                if (!is_oligo_bal && (s.exchangeability_p_value > 0.05 || s.exchangeability_bh_q > settings.fdr_threshold)) {
                     s.key_property_driver.clear();
                 }
 
@@ -7358,7 +7480,9 @@ private:
                 bool is_epi_pos = (s.meme_p_value <= settings.p_value_threshold && s.beta_plus > s.alpha);
                 bool is_cfel = res.clade_macro_regime.triggered && (s.contrast_fel_p_value <= 0.05);
                 bool is_exch = !s.key_property_driver.empty();
-                if (!is_perv_pos && !is_epi_pos && !is_cfel && !is_perv_neg && is_exch) {
+                if (is_oligo_bal) {
+                    p_simes[c] = std::min(p_simes[c], s.toggle_p_joint);
+                } else if (!is_perv_pos && !is_epi_pos && !is_cfel && !is_perv_neg && is_exch) {
                     // For a pure Toggle/Convergent site where rate tests (FEL/MEME) are neutral,
                     // include exchangeability significance in simes_omnibus_p before BH FDR adjustment
                     p_simes[c] = std::min(p_simes[c], s.exchangeability_p_value);
@@ -7378,8 +7502,15 @@ private:
                 bool is_epi_pos = (entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.alpha);
                 bool is_cfel = res.clade_macro_regime.triggered && (entry.contrast_fel_p_value <= 0.05);
                 bool is_exch = !entry.key_property_driver.empty();
+                bool is_oligo_bal = (entry.toggle_regime == "oligo_balancing" && entry.column_homology_posterior >= 0.50);
 
-                if (is_perv_pos && is_epi_pos) {
+                if (is_oligo_bal && !is_cfel) {
+                    entry.classification = "Oligo-Allelic Balancing";
+                    entry.simes_omnibus_q = std::min(entry.simes_omnibus_q, entry.toggle_bh_q);
+                    res.sites_oligo_balancing++;
+                    if (is_perv_pos) res.sites_pervasive_diversifying++;
+                    if (is_epi_pos) res.sites_episodic_diversifying++;
+                } else if (is_perv_pos && is_epi_pos) {
                     entry.classification = "Pervasive + Episodic Diversifying";
                     res.sites_pervasive_diversifying++;
                     res.sites_episodic_diversifying++;
@@ -7403,17 +7534,20 @@ private:
                 } else {
                     entry.classification = "Neutral";
                 }
+                if (is_oligo_bal && is_cfel) {
+                    res.sites_oligo_balancing++;
+                }
 
                 if (entry.simes_omnibus_q <= settings.fdr_threshold) {
                     res.sites_simes_fdr_significant++;
-                    if (is_perv_pos || is_epi_pos) {
+                    if (is_perv_pos || is_epi_pos || is_oligo_bal) {
                         res.sites_simes_diversifying++;
                     } else if (is_perv_neg) {
                         res.sites_simes_purifying++;
                     }
                 }
 
-                if (is_exch) res.sites_property_constrained_or_shifting++;
+                if (is_exch || is_oligo_bal) res.sites_property_constrained_or_shifting++;
                 if (is_cfel && entry.classification != "Regime-Specific Shift") {
                     res.sites_regime_differential++;
                 }

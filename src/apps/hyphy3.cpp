@@ -28,6 +28,7 @@ int run_characterize(int argc, char* argv[]);
 int run_mss(int argc, char* argv[]);
 int run_expcm(int argc, char* argv[]);
 int run_forecast(int argc, char* argv[]);
+int run_toggle(int argc, char* argv[]);
 int run_report(int argc, char* argv[]);
 
 void print_hyphy3_banner() {
@@ -58,6 +59,7 @@ void print_hyphy3_usage(const char* prog) {
               << "  " << Console::brand("relax        ") << "  Test for Selection Relaxation (branch set contrast)\n"
               << "  " << Console::brand("fubar        ") << "  Fast, Unconstrained Bayesian AppRoximation (Bayesian site selection)\n"
               << "  " << Console::brand("prime        ") << "  PRoperty Informed Models of Evolution (biophysical property selection)\n"
+              << "  " << Console::brand("toggle       ") << "  Closed-Alphabet Super-Toggling Model (oligo-allelic balancing selection)\n"
               << "  " << Console::brand("forecast     ") << "  Mutational Fitness & Codon Trajectory Forecasting (FEL-SRV + G+S-PRIME + SynREVCodon + AncAA)\n"
               << "  " << Console::brand("gard         ") << "  Genetic Algorithm for Recombination Detection (breakpoint screening)\n"
               << "  " << Console::brand("slac         ") << "  Single-Likelihood Ancestor Counting (counting site selection)\n"
@@ -124,6 +126,8 @@ static std::optional<int> try_dispatch_subcommand(const std::string& cmd, int ar
             return run_prime(argc, argv);
         } else if (cmd == "forecast" || cmd == "FORECAST" || cmd == "dms" || cmd == "DMS" || cmd == "predict") {
             return run_forecast(argc, argv);
+        } else if (cmd == "toggle" || cmd == "TOGGLE" || cmd == "toggle-bs" || cmd == "toggle_bs" || cmd == "oligo" || cmd == "ltbs") {
+            return run_toggle(argc, argv);
         } else if (cmd == "gard" || cmd == "GARD") {
             return run_gard(argc, argv);
         } else if (cmd == "slac" || cmd == "SLAC") {
