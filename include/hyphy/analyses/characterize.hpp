@@ -1950,10 +1950,14 @@ function renderOverviewTab() {
     const cls = s.classification || 'Neutral';
 
     let upVal = 0, downVal = 0, barCol = '#94a3b8';
+    const isConstrainedToggle = (s.exchangeability_mode || '').startsWith('Constrained Toggle');
     if (cls.includes('Diversifying')) {
       upVal = Math.max(0.9, qLog);
       barCol = cls.includes('Pervasive') ? '#dc2626' : '#7c3aed';
-    } else if (cls.includes('Toggle') || cls.includes('Convergent') || (s.max_convergent_transitions >= 3 && s.exchangeability_p_value <= 0.05)) {
+    } else if (cls.includes('Balancing')) {
+      upVal = Math.max(0.9, qLog);
+      barCol = '#0d9488';
+    } else if (cls.includes('Toggle') || cls.includes('Convergent') || (!isConstrainedToggle && s.max_convergent_transitions >= 3 && s.exchangeability_p_value <= 0.05)) {
       upVal = Math.max(0.7, Math.min(3.4, -Math.log10(Math.max(s.exchangeability_p_value || 1.0, 1e-4))));
       barCol = '#0d9488';
     } else if (cls.includes('Purifying')) {
@@ -2518,7 +2522,7 @@ function renderSitesTab() {
     { id: 'OLIGO_BAL', label: `Oligo-Allelic Balancing (${sites.filter(s => (s.classification || '').includes('Balancing') || s.toggle_regime === 'oligo_balancing').length})` },
     { id: 'DFEL_DISCORD', label: `dFEL vs FEL Discordant (${sites.filter(isDfelDiscordant).length})` },
     { id: 'ARTIFACT_ELIM', label: `Artifact Eliminated (${sites.filter(s => s.artifact_eliminated).length})` },
-    { id: 'CONVERGENT', label: `Convergent / Toggle (${sites.filter(s => (s.max_convergent_transitions || 0) >= 3 || (s.classification || '').includes('Toggle')).length})` },
+    { id: 'CONVERGENT', label: `Convergent / Toggle (${sites.filter(s => (!(s.exchangeability_mode || '').startsWith('Constrained Toggle') && (s.max_convergent_transitions || 0) >= 3) || (s.classification || '').includes('Toggle')).length})` },
     { id: 'PURIFYING', label: `Purifying (${sites.filter(s => (s.classification || '').includes('Purifying')).length})` },
     { id: 'CPG_APOBEC', label: `CpG / APOBEC Context (${sites.filter(s => s.cpg_hypermutable_context || s.apobec_motif_context).length})` }
   ];
@@ -2620,7 +2624,7 @@ function getFilteredSortedSites() {
     if (currentSiteFilter === 'OLIGO_BAL' && !cls.includes('Balancing') && s.toggle_regime !== 'oligo_balancing') return false;
     if (currentSiteFilter === 'DFEL_DISCORD' && !isDfelDiscordant(s)) return false;
     if (currentSiteFilter === 'ARTIFACT_ELIM' && !s.artifact_eliminated) return false;
-    if (currentSiteFilter === 'CONVERGENT' && (s.max_convergent_transitions || 0) < 3 && !cls.includes('Toggle')) return false;
+    if (currentSiteFilter === 'CONVERGENT' && ((s.exchangeability_mode || '').startsWith('Constrained Toggle') || (s.max_convergent_transitions || 0) < 3) && !cls.includes('Toggle')) return false;
     if (currentSiteFilter === 'PURIFYING' && !cls.includes('Purifying')) return false;
     if (currentSiteFilter === 'CPG_APOBEC' && !s.cpg_hypermutable_context && !s.apobec_motif_context) return false;
     if (q) {
@@ -7095,6 +7099,9 @@ private:
                 if (!diag.invariable && entry.column_homology_posterior >= 0.40 &&
                     (N <= 250 || diag.parsimony_in >= 2)) {
                     only_sites.push_back(c);
+                } else if (entry.exchangeability_mode.rfind("Toggle (", 0) == 0) {
+                    entry.exchangeability_mode = "Constrained " + entry.exchangeability_mode;
+                    entry.key_property_driver.clear();
                 }
             }
 
@@ -7127,11 +7134,9 @@ private:
                            << ", " << entry.toggle_parsimony_in << " sw)";
                         entry.key_property_driver = ds.str();
                     } else if (entry.exchangeability_mode.rfind("Toggle (", 0) == 0 &&
-                               entry.toggle_p_super > ts.p_value_threshold) {
+                               (entry.toggle_p_super > ts.p_value_threshold || entry.toggle_omega_in <= 1.0)) {
                         entry.exchangeability_mode = "Constrained " + entry.exchangeability_mode;
-                        if (entry.max_convergent_transitions < 3) {
-                            entry.key_property_driver.clear();
-                        }
+                        entry.key_property_driver.clear();
                     }
                 }
             }

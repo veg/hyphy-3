@@ -1080,7 +1080,8 @@ public:
                 {std::log(std::max<Scalar>(1e-4, mg_alpha)), std::log(std::max<Scalar>(1e-4, mg_beta)), std::log(std::max<Scalar>(1e-6, mg_beta))},
                 {std::log(std::max<Scalar>(1e-4, nn_a)), std::log(std::max<Scalar>(1e-4, nn_bin)), std::log(std::max<Scalar>(1e-6, nn_bout))},
                 {std::log(a_ref), std::log(5.0 * a_ref), std::log(0.05 * a_ref)},
-                {std::log(a_ref), std::log(25.0 * a_ref), std::log(0.002 * a_ref)}
+                {std::log(a_ref), std::log(25.0 * a_ref), std::log(0.002 * a_ref)},
+                {std::log(a_ref), std::log(25.0 * a_ref), std::log(1e-6)}
             };
             auto obj_tg_surr = [&](const std::array<Scalar, 3>& z) -> Scalar {
                 Scalar a = settings.srv ? std::exp(z[0]) : 1.0;
@@ -1111,6 +1112,23 @@ public:
         Scalar nn_post_active = best_post_active;
         uint32_t nn_map_mask = diag.active_mask;
         Scalar nn_map_post = best_post_active;
+
+        auto clamp_zero_escape_bout = [&]() {
+            if ((obs_mask_all & ~best_map_mask) == 0 && tg_bout > 1e-6 && tg_bin > tg_bout) {
+                Scalar z_post = 0.0, z_map_p = 0.0;
+                uint32_t z_map_m = best_map_mask;
+                Scalar z_ll = eval_exact_mix(tg_a, tg_bin, 1e-6, mg_bg, nullptr, -1e20, &z_post, &z_map_m, &z_map_p);
+                if (z_ll >= best_tg_ll - 1e-5) {
+                    tg_bout = 1e-6;
+                    if (z_ll > best_tg_ll) {
+                        best_tg_ll = z_ll;
+                        best_post_active = z_post;
+                        best_map_mask = z_map_m;
+                        best_map_post = z_map_p;
+                    }
+                }
+            }
+        };
 
         if (!needs_exact_polish && !small_full_exact) {
             if (mg_beta > mg_alpha + 1e-6 &&
@@ -1164,6 +1182,7 @@ public:
             } else {
                 best_tg_ll = eval_single_mask(tg_a, tg_bin, tg_bin, 0, mg_bg);
             }
+            clamp_zero_escape_bout();
         } else {
             std::vector<uint32_t> nn_support, tg_support;
             Scalar nn_tail_lse = -1e20, tg_tail_lse = -1e20;
@@ -1240,7 +1259,8 @@ public:
                     {std::log(std::max<Scalar>(1e-4, tg_a)), std::log(std::max<Scalar>(1e-4, tg_bin)), std::log(std::max<Scalar>(1e-6, tg_bout))},
                     {std::log(std::max<Scalar>(1e-4, nn_a)), std::log(std::max<Scalar>(1e-4, nn_bin)), std::log(std::max<Scalar>(1e-6, nn_bout))},
                     {std::log(std::max<Scalar>(1e-4, mg_alpha)), std::log(std::max<Scalar>(1e-4, mg_beta)), std::log(std::max<Scalar>(1e-6, mg_beta))},
-                    {std::log(a_ref), std::log(12.0 * a_ref), std::log(0.01 * a_ref)}
+                    {std::log(a_ref), std::log(12.0 * a_ref), std::log(0.01 * a_ref)},
+                    {std::log(a_ref), std::log(12.0 * a_ref), std::log(1e-6)}
                 };
                 auto obj_tg = [&](const std::array<Scalar, 3>& z) -> Scalar {
                     Scalar a = settings.srv ? std::exp(z[0]) : 1.0;
@@ -1265,6 +1285,7 @@ public:
                     best_map_post = cand_map_p;
                 }
             }
+            clamp_zero_escape_bout();
         }
 
         // Strict nesting invariant: L_toggle >= max(L_null_neut, L_MG94)
@@ -1291,8 +1312,12 @@ public:
         res.beta_in = tg_bin;
         res.beta_out = tg_bout;
         Scalar a_denom = std::max<Scalar>(tg_a, 1e-4);
+        Scalar a_out_floor = settings.srv
+                                 ? std::min<Scalar>(0.02, 0.05 / (1.0 + baseline_tested_tree_length))
+                                 : 1.0;
+        Scalar a_out_denom = std::max<Scalar>(a_denom, a_out_floor);
         res.omega_in = tg_bin / a_denom;
-        res.omega_out = tg_bout / a_denom;
+        res.omega_out = tg_bout / a_out_denom;
         res.log_l_null_neut = best_nn_ll;
         res.log_l_toggle = best_tg_ll;
         res.posterior_active_set = best_post_active;

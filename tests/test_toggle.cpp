@@ -501,12 +501,20 @@ TEST_CASE("TOGGLE-BS 6: JSON Output Contract & Always-On WALRUS Integration Smok
     CharacterizeResult cres = engine.run_from_alignment(aln, tree);
 
     CHECK(cres.sites_oligo_balancing >= 3);
-    size_t vi_false_bal = 0, vi_false_exch_driver = 0, ga_true_bal = 0;
+    size_t vi_false_bal = 0, vi_false_exch_driver = 0, ga_true_bal = 0, constrained_toggles_checked = 0;
+    for (size_t c = 0; c < cres.site_atlas.size(); ++c) {
+        const auto& sa = cres.site_atlas[c];
+        if (sa.exchangeability_mode.rfind("Constrained Toggle", 0) == 0) {
+            constrained_toggles_checked++;
+            CHECK(sa.key_property_driver.empty());
+            CHECK(sa.classification != "Toggle / Convergent");
+            CHECK(sa.classification != "Purifying (Toggle/Convergent)");
+        }
+    }
     for (size_t c = 30; c < 45; ++c) {
         if (cres.site_atlas[c].classification == "Oligo-Allelic Balancing") vi_false_bal++;
         if (cres.site_atlas[c].exchangeability_mode.rfind("Toggle (", 0) == 0 &&
-            !cres.site_atlas[c].key_property_driver.empty() &&
-            cres.site_atlas[c].max_convergent_transitions < 3) {
+            !cres.site_atlas[c].key_property_driver.empty()) {
             vi_false_exch_driver++;
         }
     }
@@ -523,6 +531,39 @@ TEST_CASE("TOGGLE-BS 6: JSON Output Contract & Always-On WALRUS Integration Smok
     std::string html = CharacterizeEngine::render_standalone_html(cres, "toggle_smoke");
     CHECK(html.find("OLIGO_BAL") != std::string::npos);
 
+    // 3. Low-alpha / zero-escape --multihit-in boundary check
+    Tree tree24 = Tree::from_newick(make_24taxon_newick());
+    Alignment aln_mh = simulate_codon_alignment(
+        tree24, base_p,
+        {
+            {1.0, 0.2, 0.2, 0, 0, 20},
+            {1e-6, 18.0, 0.0, ga_mask, ga_mask, 12}
+        },
+        20260407ULL
+    );
+    ToggleSettings ts_mh;
+    ts_mh.max_alleles = 2;
+    ts_mh.multihit_in = true;
+    ToggleAnalyzer tog_mh(tree24, aln_mh, base_p, ts_mh);
+    tog_mh.run(false);
+    size_t mh_ga_bal = 0, mh_zero_escape_false_open = 0;
+    for (size_t c = 20; c < 32; ++c) {
+        const auto& r = tog_mh.site_results[c];
+        if (r.p_super < 0.05 && r.p_closed < 0.05 &&
+            r.parsimony_in >= 3 && r.frac_tree_depth_shared >= 0.20) {
+            CHECK(r.omega_out < 1.0);
+            CHECK(r.classification == "oligo_balancing");
+            mh_ga_bal++;
+        }
+        if (r.n_aa == 2 && r.active_set == "AG" && r.p_super < 0.05 && r.classification == "open_diversifying") {
+            mh_zero_escape_false_open++;
+        }
+    }
+    CHECK(mh_ga_bal >= 3);
+    CHECK(mh_zero_escape_false_open == 0);
+
     std::cout << "[TOGGLE Test 6] WALRUS smoke: sites_oligo_balancing=" << cres.sites_oligo_balancing
-              << " (GA TP=" << ga_true_bal << "/15, VI false_bal=" << vi_false_bal << ")\n";
+              << " (GA TP=" << ga_true_bal << "/15, VI false_bal=" << vi_false_bal
+              << ", constrained_toggles=" << constrained_toggles_checked
+              << ", K2MH zero-escape GA=" << mh_ga_bal << "/12)\n";
 }
