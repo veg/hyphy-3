@@ -2373,9 +2373,9 @@
           </div>
 
           <div class="metric-block" onclick="setStage3Tab('findings')">
-            <div class="metric-caption">Adaptive &amp; PRIME Sites</div>
+            <div class="metric-caption">Adaptive, Balancing &amp; PRIME</div>
             <div id="s3StatSelectedSites" class="metric-num" style="color:var(--orange);">0</div>
-            <div id="s3StatSelectedSitesSub" class="metric-sub">MEME • FEL • Contrast • PRIME</div>
+            <div id="s3StatSelectedSitesSub" class="metric-sub">MEME • FEL • Contrast • TOGGLE • PRIME</div>
           </div>
 
           <div class="metric-block" onclick="setStage3Tab('lineages')">
@@ -2411,7 +2411,7 @@
           </div>
 
           <span id="s3ListHint" style="font-size:12px; font-family:var(--font-mono); color:var(--ink-muted);">
-            ● Orange = Positive • ● Blue = Contrast • ● Purple = PRIME • ● Green = Purifying
+            ● Orange = Positive • ● Blue = Contrast • ● Teal = Balancing • ● Purple = PRIME • ● Green = Purifying
           </span>
         </div>
 
@@ -2444,6 +2444,7 @@
               <button class="btn btn-sm s3-codon-filter" data-cfilter="all" style="border-color:var(--ink); font-weight:600;" onclick="setStage3CodonFilter('all')">All Codons</button>
               <button class="btn btn-sm s3-codon-filter" data-cfilter="positive" onclick="setStage3CodonFilter('positive')">Positive / Episodic</button>
               <button class="btn btn-sm s3-codon-filter" data-cfilter="contrast" onclick="setStage3CodonFilter('contrast')">Clade Contrast</button>
+              <button class="btn btn-sm s3-codon-filter" data-cfilter="balancing" onclick="setStage3CodonFilter('balancing')">Oligo-Balancing</button>
               <button class="btn btn-sm s3-codon-filter" data-cfilter="prime" onclick="setStage3CodonFilter('prime')">PRIME Property</button>
               <button class="btn btn-sm s3-codon-filter" data-cfilter="purifying" onclick="setStage3CodonFilter('purifying')">Purifying</button>
             </div>
@@ -5842,7 +5843,12 @@
       if (cladeTriggered && typeof s.contrast_fel_p_value === 'number') {
         p = Math.min(p, s.contrast_fel_p_value);
       }
-      if (typeof s.exchangeability_p_value === 'number' && s.key_property_driver) {
+      const isBal = (String(s.classification || '') === 'Oligo-Allelic Balancing' || s.toggle_regime === 'oligo_balancing');
+      const isConstrainedToggle = (String(s.exchangeability_mode || '').indexOf('Constrained Toggle') === 0);
+      if (isBal && typeof s.toggle_p_joint === 'number') {
+        p = Math.min(p, s.toggle_p_joint);
+      }
+      if (!isBal && !isConstrainedToggle && typeof s.exchangeability_p_value === 'number' && s.key_property_driver) {
         p = Math.min(p, s.exchangeability_p_value);
       }
       return Math.max(1e-12, Math.min(1.0, p));
@@ -5853,7 +5859,12 @@
       if (cladeTriggered && typeof s.contrast_fel_bh_q === 'number') {
         q = Math.min(q, s.contrast_fel_bh_q);
       }
-      if (typeof s.exchangeability_bh_q === 'number' && s.key_property_driver) {
+      const isBal = (String(s.classification || '') === 'Oligo-Allelic Balancing' || s.toggle_regime === 'oligo_balancing');
+      const isConstrainedToggle = (String(s.exchangeability_mode || '').indexOf('Constrained Toggle') === 0);
+      if (isBal && typeof s.toggle_bh_q === 'number') {
+        q = Math.min(q, s.toggle_bh_q);
+      }
+      if (!isBal && !isConstrainedToggle && typeof s.exchangeability_bh_q === 'number' && s.key_property_driver) {
         q = Math.min(q, s.exchangeability_bh_q);
       }
       return Math.max(0.0, Math.min(1.0, q));
@@ -5861,11 +5872,15 @@
 
     function classifySiteRole(s, cladeTriggered) {
       const cls = String(s.classification || '');
+      const isBal = (cls === 'Oligo-Allelic Balancing' || s.toggle_regime === 'oligo_balancing');
+      const isConstrainedToggle = (String(s.exchangeability_mode || '').indexOf('Constrained Toggle') === 0);
       const minP = getSiteMinP(s, cladeTriggered);
       const minQ = getSiteMinQ(s, cladeTriggered);
+      if (cls === 'Oligo-Allelic Balancing') return 'balancing';
       if (cls.indexOf('Diversifying') !== -1 && minP <= 0.05 && minQ <= 0.10) return 'positive';
       if (cladeTriggered && (s.contrast_fel_p_value <= 0.05 || cls === 'Regime-Specific Shift') && (s.contrast_fel_bh_q ?? minQ) <= 0.10) return 'contrast';
-      if (s.key_property_driver && s.key_property_driver.length > 0 && (s.exchangeability_p_value ?? 1.0) <= 0.05 && (s.exchangeability_bh_q ?? 1.0) <= 0.10) return 'prime';
+      if (isBal) return 'balancing';
+      if (!isConstrainedToggle && s.key_property_driver && s.key_property_driver.length > 0 && (s.exchangeability_p_value ?? 1.0) <= 0.05 && (s.exchangeability_bh_q ?? 1.0) <= 0.10) return 'prime';
       if (cls.indexOf('Purifying') !== -1) return 'purifying';
       if (cls === 'Invariant') return 'invariant';
       return 'neutral';
@@ -5896,20 +5911,21 @@
       document.getElementById('s3StatGeneWideSub').textContent =
         `p = ${bpStr} • ω₃ = ${w3} (${p3}%)`;
 
-      // 2. Hero Metric 2: Adaptive & PRIME Sites
+      // 2. Hero Metric 2: Adaptive, Balancing & PRIME Sites
       const nPosSites = (sc.sites_pervasive_diversifying || 0) + (sc.sites_episodic_diversifying || 0)
         - sites.filter(s => s.classification === 'Pervasive + Episodic Diversifying').length;
       const nContrast = cm.triggered ? (cm.contrast_fel_differing_sites || 0) : 0;
-      const nPrime = sc.sites_exchangeability_or_convergent || 0;
+      const nBal = sc.sites_oligo_balancing || 0;
+      const nPrime = Math.max(0, (sc.sites_exchangeability_or_convergent || 0) - nBal);
       const totalHeadlineSites = sites.filter(s => {
         const r = classifySiteRole(s, !!cm.triggered);
-        return r === 'positive' || r === 'contrast' || r === 'prime';
+        return r === 'positive' || r === 'contrast' || r === 'balancing' || r === 'prime';
       }).length;
       const selEl = document.getElementById('s3StatSelectedSites');
       selEl.textContent = totalHeadlineSites;
       selEl.style.color = totalHeadlineSites > 0 ? 'var(--orange)' : 'var(--ink)';
       document.getElementById('s3StatSelectedSitesSub').textContent =
-        `${nPosSites} Pos • ${nContrast} Contrast • ${nPrime} PRIME`;
+        `${nPosSites} Pos • ${nContrast} Contrast • ${nBal} Bal • ${nPrime} PRIME`;
 
       // 3. Hero Metric 3: Clade / Lineage Regimes
       const nEpiBr = sc.branches_episodic_diversifying || 0;
@@ -5944,15 +5960,24 @@
         `${pairs.length} epistatic pair${pairs.length === 1 ? '' : 's'} • ${islands.length} syn island${islands.length === 1 ? '' : 's'}`;
 
       // 5. Crisp 1-Line Topline Verdict + Non-Redundant Context Chips
-      if (hasPos || totalHeadlineSites > 0) {
+      if (hasPos || nBal > 0 || totalHeadlineSites > 0) {
+        const parts = [];
+        if (hasPos) parts.push('episodic diversifying selection');
+        if (nBal > 0) parts.push(`oligo-allelic balancing (${nBal} site${nBal > 1 ? 's' : ''})`);
+        if (parts.length === 0) parts.push('site-level selective or exchangeability signals');
+        const label = parts.join(' &amp; ');
+        const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
         document.getElementById('s3HeroSentence').innerHTML =
-          `Episodic diversifying selection active against a conserved core (${purPct}% purifying)`;
+          `${capLabel} active against a conserved core (${purPct}% purifying)`;
       } else {
         document.getElementById('s3HeroSentence').innerHTML =
           `<span style="color:var(--green);">✓ Purifying constraint dominates (${purPct}% conserved across ${branches.length} branches)</span>`;
       }
 
       const chips = [];
+      if (nBal > 0) {
+        chips.push(`<span class="hero-chip" style="background:#CCFBF1; color:#0F766E; border-color:#5EEAD4;">${nBal} Oligo-Allelic Balancing</span>`);
+      }
       if (cm.triggered) {
         chips.push(`<span class="hero-chip warn">Clade ${escapeHtml(cm.test_regime_label || 'Foreground')}: ${escapeHtml(cm.clade_relax_call || 'Tested')}</span>`);
       }
@@ -6104,7 +6129,7 @@
         const cx = xCodon(s.site);
         const cy = yNlp(nlp);
 
-        if (role === 'positive' || role === 'contrast' || role === 'prime') {
+        if (role === 'positive' || role === 'contrast' || role === 'balancing' || role === 'prime') {
           fgSites.push({ s, role, nlp, cx, cy });
         } else if (role === 'purifying') {
           svg += `<circle cx="${cx}" cy="${cy}" r="3.2" fill="#18794E" fill-opacity="0.65" style="cursor:pointer;" onclick="openStage3SiteDrawer(${s.site})">`;
@@ -6115,10 +6140,10 @@
         }
       });
 
-      // Foreground Lollipops (Positive, Contrast, PRIME)
+      // Foreground Lollipops (Positive, Contrast, Balancing, PRIME)
       fgSites.forEach(item => {
         const { s, role, cx, cy } = item;
-        const col = (role === 'positive') ? '#E04F16' : (role === 'contrast' ? '#2563EB' : '#7C3AED');
+        const col = (role === 'positive') ? '#E04F16' : (role === 'contrast' ? '#2563EB' : (role === 'balancing' ? '#0D9488' : '#7C3AED'));
         svg += `<g style="cursor:pointer;" onclick="openStage3SiteDrawer(${s.site})">`;
         svg += `<line x1="${cx}" y1="${plotBot}" x2="${cx}" y2="${cy}" stroke="${col}" stroke-width="1.7" stroke-opacity="0.65" />`;
         svg += `<circle cx="${cx}" cy="${cy}" r="5.2" fill="${col}" stroke="#FFFFFF" stroke-width="1.4" />`;
@@ -6159,23 +6184,35 @@
 
       const rows = [];
 
-      // 1. Positive / Contrast / PRIME Sites
+      // 1. Positive / Contrast / Balancing / PRIME Sites
       sites.forEach(s => {
         const role = classifySiteRole(s, cladeTriggered);
-        if (role !== 'positive' && role !== 'contrast' && role !== 'prime') return;
+        if (role !== 'positive' && role !== 'contrast' && role !== 'balancing' && role !== 'prime') return;
         const pVal = getSiteMinP(s, cladeTriggered);
         const qVal = getSiteMinQ(s, cladeTriggered);
         const badgeCls = (role === 'positive') ? 'rescued' : 'admitted';
         const badgeTxt = (role === 'positive')
           ? (s.classification.indexOf('Episodic') !== -1 ? 'Episodic +' : 'Pervasive +')
-          : (role === 'contrast' ? 'Clade Contrast' : 'PRIME Property');
-        const subParts = [
-          `α = ${Number(s.alpha || 0).toFixed(2)}`,
-          `β+ = ${Number(s.beta_plus || s.beta_pervasive || 0).toFixed(2)}`,
-          `p = ${fmtPVal(pVal)}`,
-          `q = ${fmtQVal(qVal)}`
-        ];
-        if (s.key_property_driver) subParts.push(`Driver: ${s.key_property_driver}`);
+          : (role === 'contrast' ? 'Clade Contrast' : (role === 'balancing' ? 'Oligo-Balancing' : 'PRIME Property'));
+        const subParts = (role === 'balancing')
+          ? [
+              `Active: ${s.toggle_active_set || '—'} (K=${s.toggle_n_aa || 0})`,
+              `ω_in = ${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(2) : '—'}`,
+              `ω_out = ${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(3) : '—'}`,
+              `p_joint = ${fmtPVal(s.toggle_p_joint)}`,
+              `q = ${fmtQVal(s.toggle_bh_q)}`
+            ]
+          : [
+              `α = ${Number(s.alpha || 0).toFixed(2)}`,
+              `β+ = ${Number(s.beta_plus || s.beta_pervasive || 0).toFixed(2)}`,
+              `p = ${fmtPVal(pVal)}`,
+              `q = ${fmtQVal(qVal)}`
+            ];
+        if (role === 'balancing') {
+          subParts.push(`Switches: ${s.toggle_parsimony_in || 0} (${Math.round((s.toggle_frac_depth_shared || 0) * 100)}% shared)`);
+        } else if (s.key_property_driver && String(s.exchangeability_mode || '').indexOf('Constrained Toggle') !== 0) {
+          subParts.push(`Driver: ${s.key_property_driver}`);
+        }
         if (s.top_episodic_branches) subParts.push(`Branches: ${s.top_episodic_branches}`);
 
         rows.push({
@@ -6391,7 +6428,7 @@
         const role = classifySiteRole(s, cladeTriggered);
         if (stage3CodonFilter !== 'all' && role !== stage3CodonFilter) return false;
         if (q) {
-          const hay = `${s.site} ${s.classification || ''} ${s.key_property_driver || ''} ${s.dominant_target_aa || ''} ${s.spatial_domain || ''}`.toLowerCase();
+          const hay = `${s.site} ${s.classification || ''} ${s.key_property_driver || ''} ${s.dominant_target_aa || ''} ${s.spatial_domain || ''} ${s.toggle_active_set || ''} ${s.exchangeability_mode || ''}`.toLowerCase();
           if (hay.indexOf(q) === -1) return false;
         }
         return true;
@@ -6405,8 +6442,13 @@
       container.innerHTML = filtered.map(s => {
         const role = classifySiteRole(s, cladeTriggered);
         const badgeCls = (role === 'positive') ? 'rescued' : (role === 'purifying' ? 'admitted' : '');
-        const badgeTxt = (role === 'positive') ? 'Diversifying' : (role === 'contrast' ? 'Clade Contrast' : (role === 'prime' ? 'PRIME' : (role === 'purifying' ? 'Purifying' : 'Neutral')));
+        const badgeTxt = (role === 'positive') ? 'Diversifying' : (role === 'contrast' ? 'Clade Contrast' : (role === 'balancing' ? 'Balancing' : (role === 'prime' ? 'PRIME' : (role === 'purifying' ? 'Purifying' : 'Neutral'))));
+        const badgeStyle = (role === 'balancing') ? 'background:#CCFBF1; color:#0F766E;' : (!badgeCls ? 'background:#F2F1ED; color:#5A5955;' : '');
         const minP = getSiteMinP(s, cladeTriggered);
+        const showDriver = s.key_property_driver && String(s.exchangeability_mode || '').indexOf('Constrained Toggle') !== 0;
+        const reasonSub = (role === 'balancing')
+          ? `Active: ${escapeHtml(s.toggle_active_set || '—')} (K=${s.toggle_n_aa || 0}) • ω_in = ${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(2) : '—'} • ω_out = ${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(3) : '—'} • p_joint = ${fmtPVal(s.toggle_p_joint)}`
+          : `α = ${Number(s.alpha || 0).toFixed(2)} • β = ${Number(s.beta_pervasive || 0).toFixed(2)} • β+ = ${Number(s.beta_plus || 0).toFixed(2)} • Min p = ${minP < 0.0001 ? minP.toExponential(1) : minP.toFixed(4)}`;
         return `
           <div class="seq-row no-checkbox" onclick="openStage3SiteDrawer(${s.site})">
             <div>
@@ -6414,11 +6456,11 @@
               <div class="seq-meta">Domain: ${escapeHtml(s.spatial_domain || '—')} • E[Nonsyn] = ${Number(s.expected_nonsyn_subs || 0).toFixed(1)} • AA N_eff = ${Number(s.effective_aa_alphabet || 1).toFixed(1)}</div>
             </div>
             <div>
-              <span class="badge ${badgeCls}" style="${!badgeCls ? 'background:#F2F1ED; color:#5A5955;' : ''}">${escapeHtml(badgeTxt)}</span>
+              <span class="badge ${badgeCls}" style="${badgeStyle}">${escapeHtml(badgeTxt)}</span>
             </div>
             <div class="seq-reason-col">
-              <div class="reason-title">${escapeHtml(s.classification || 'Neutral')}${s.key_property_driver ? ' • ' + escapeHtml(s.key_property_driver) : ''}</div>
-              <div class="reason-sub">α = ${Number(s.alpha || 0).toFixed(2)} • β = ${Number(s.beta_pervasive || 0).toFixed(2)} • β+ = ${Number(s.beta_plus || 0).toFixed(2)} • Min p = ${minP < 0.0001 ? minP.toExponential(1) : minP.toFixed(4)}</div>
+              <div class="reason-title">${escapeHtml(s.classification || 'Neutral')}${showDriver ? ' • ' + escapeHtml(s.key_property_driver) : ''}</div>
+              <div class="reason-sub">${reasonSub}</div>
             </div>
             <div class="row-chevron">→</div>
           </div>`;
@@ -6581,11 +6623,28 @@
             <div class="drawer-stat-lbl">Substitutions</div>
             <div class="drawer-stat-val">${Number(s.expected_nonsyn_subs || 0).toFixed(1)} ΔAA</div>
             <div class="drawer-stat-sub">AA N_eff = ${Number(s.effective_aa_alphabet || 1).toFixed(2)}</div>
-          </div>`;
+          </div>
+          ${(s.toggle_active_set || (s.toggle_n_aa || 0) > 0) ? `
+          <div class="drawer-stat-cell">
+            <div class="drawer-stat-lbl">TOGGLE Repertoire</div>
+            <div class="drawer-stat-val">${escapeHtml(s.toggle_active_set || '—')} (K=${s.toggle_n_aa || 0})</div>
+            <div class="drawer-stat-sub">ω_in=${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(2) : '—'} • ω_out=${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(3) : '—'}</div>
+          </div>
+          <div class="drawer-stat-cell">
+            <div class="drawer-stat-lbl">TOGGLE Depth &amp; p</div>
+            <div class="drawer-stat-val">${fmtPVal(s.toggle_p_joint)} (q=${fmtQVal(s.toggle_bh_q)})</div>
+            <div class="drawer-stat-sub">${s.toggle_parsimony_in || 0} sw • ${Math.round((s.toggle_frac_depth_shared || 0) * 100)}% shared</div>
+          </div>` : ''}`;
       }
 
       const notes = [];
-      if (s.key_property_driver) {
+      const exchMode = String(s.exchangeability_mode || '');
+      if (s.classification === 'Oligo-Allelic Balancing' || s.toggle_regime === 'oligo_balancing') {
+        notes.push(`TOGGLE-BS Oligo-Allelic Balancing on [${s.toggle_active_set || '—'}] (ω_in = ${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(2) : '—'}, ω_out = ${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(3) : '—'}, p_joint = ${fmtPVal(s.toggle_p_joint)}, BH q = ${fmtQVal(s.toggle_bh_q)}).`);
+      } else if (exchMode.indexOf('Constrained Toggle') === 0) {
+        notes.push(`${exchMode}: shared switching repertoire without net diversifying signal (excluded from PRIME property drivers).`);
+      }
+      if (s.key_property_driver && exchMode.indexOf('Constrained Toggle') !== 0 && s.classification !== 'Oligo-Allelic Balancing' && s.toggle_regime !== 'oligo_balancing') {
         notes.push(`PRIME physicochemical driver: ${s.key_property_driver} (p = ${fmtPVal(s.exchangeability_p_value)}, BH q = ${fmtQVal(s.exchangeability_bh_q)}).`);
       }
       if (s.top_episodic_branches) {
@@ -6816,9 +6875,9 @@
 
     function exportStage3SiteAtlasCsv() {
       if (!stage3Data || !stage3Data.site_atlas) return;
-      let csv = 'site,classification,spatial_domain,alpha,beta_pervasive,fel_p,beta_plus,meme_p,contrast_fel_p,simes_q,expected_nonsyn_subs,aa_neff,key_property_driver\n';
+      let csv = 'site,classification,spatial_domain,alpha,beta_pervasive,fel_p,beta_plus,meme_p,contrast_fel_p,simes_q,expected_nonsyn_subs,aa_neff,key_property_driver,exchangeability_mode,toggle_active_set,toggle_n_aa,toggle_omega_in,toggle_omega_out,toggle_p_joint,toggle_bh_q,toggle_parsimony_in,toggle_frac_depth_shared,toggle_regime\n';
       stage3Data.site_atlas.forEach(s => {
-        csv += `${s.site},"${(s.classification || '').replace(/"/g, '""')}","${(s.spatial_domain || '').replace(/"/g, '""')}",${Number(s.alpha || 0).toFixed(4)},${Number(s.beta_pervasive || 0).toFixed(4)},${Number(s.fel_p_value || 1).toExponential(4)},${Number(s.beta_plus || 0).toFixed(4)},${Number(s.meme_p_value || 1).toExponential(4)},${Number(s.contrast_fel_p_value || 1).toExponential(4)},${Number(s.simes_omnibus_q || 1).toFixed(4)},${Number(s.expected_nonsyn_subs || 0).toFixed(2)},${Number(s.effective_aa_alphabet || 1).toFixed(2)},"${(s.key_property_driver || '').replace(/"/g, '""')}"\n`;
+        csv += `${s.site},"${(s.classification || '').replace(/"/g, '""')}","${(s.spatial_domain || '').replace(/"/g, '""')}",${Number(s.alpha || 0).toFixed(4)},${Number(s.beta_pervasive || 0).toFixed(4)},${Number(s.fel_p_value || 1).toExponential(4)},${Number(s.beta_plus || 0).toFixed(4)},${Number(s.meme_p_value || 1).toExponential(4)},${Number(s.contrast_fel_p_value || 1).toExponential(4)},${Number(s.simes_omnibus_q || 1).toFixed(4)},${Number(s.expected_nonsyn_subs || 0).toFixed(2)},${Number(s.effective_aa_alphabet || 1).toFixed(2)},"${(s.key_property_driver || '').replace(/"/g, '""')}","${(s.exchangeability_mode || '').replace(/"/g, '""')}","${(s.toggle_active_set || '').replace(/"/g, '""')}",${Number(s.toggle_n_aa || 0)},${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(4) : ''},${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(4) : ''},${s.toggle_p_joint != null ? Number(s.toggle_p_joint).toExponential(4) : ''},${s.toggle_bh_q != null ? Number(s.toggle_bh_q).toFixed(4) : ''},${Number(s.toggle_parsimony_in || 0)},${s.toggle_frac_depth_shared != null ? Number(s.toggle_frac_depth_shared).toFixed(4) : ''},"${(s.toggle_regime || '').replace(/"/g, '""')}"\n`;
       });
       const base = (currentDatasetLabel || 'cohort').replace(/\.[^.]+$/, '');
       downloadBlob(`${base}.stage3_site_atlas.csv`, csv, 'text/csv');
