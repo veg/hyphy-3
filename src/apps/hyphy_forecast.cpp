@@ -34,9 +34,12 @@ static void print_forecast_usage(const char* prog) {
               << "  " << Console::brand("--property-file") << " <file>      Custom amino acid properties JSON file\n"
               << "  " << Console::brand("--shrinkage") << " <val>           Empirical Bayes Ridge penalty on site lambdas (default: 0.5)\n"
               << "  " << Console::brand("--prior") << " <mode>              Shrinkage center: 'global' (default, G-PRIME EB) or 'zero'\n"
-              << "  " << Console::brand("--syn-model") << " <model>         Synonymous model: SynREVCodon (default), SynREV, SynREV2g, MG94, or TSV\n"
+              << "  " << Console::brand("--syn-model") << " <model>         Synonymous model: None/MG94 (default), SynREVCodon, SynREV, SynREV2g, or TSV\n"
               << "  " << Console::brand("--syn-shrinkage") << " <val>       Log-normal EB regularization on synonymous pair rates (default: 0.5)\n"
+              << "  " << Console::brand("--ancestral-weighting") << " <m>   AncAA pooling: 'residence_time' (default) or 'uniform_nodes'\n"
               << "  " << Console::brand("--ancestral-exponent") << " <val>  Exponent on internal-node AA posterior tilt (default: 0.5; 0 disables)\n"
+              << "  " << Console::brand("--mode") << " <mode>               Execution mode: 'auto' (<=1500 exact, >1500 fast), 'exact', or 'fast'\n"
+              << "  " << Console::brand("--no-compress-tips") << "          Disable lossless zero-mutation identical-tip contraction\n"
               << "  " << Console::brand("--horizon") << " <float>           Forecast horizon in expected codon substitutions/site (default: 0.05)\n"
               << "  " << Console::brand("--reference") << " <taxon>         Focal/wildtype taxon name (default: ML trunk consensus codon)\n"
               << "  " << Console::brand("--dms-tsv") << " <file>            Write tidy [L x 20] amino-acid DMS & stationary preference TSV\n"
@@ -46,7 +49,7 @@ static void print_forecast_usage(const char* prog) {
               << "  " << Console::brand("--help, -h") << "                  Show this help message\n\n"
               << Console::bold("Examples:") << "\n"
               << "  " << prog << " --alignment benchmarks/data/cd2.fna --tree benchmarks/data/cd2.nwk --dms-tsv cd2.dms.tsv\n"
-              << "  " << prog << " --alignment H3N2_HA.fa --branches Internal --property-set 3PROP --syn-model SynREVCodon --reference A/Perth/16/2009\n\n";
+              << "  " << prog << " --alignment H3N2_HA.fa --branches Internal --property-set 3PROP --mode auto --reference A/Perth/16/2009\n\n";
 }
 
 int run_forecast(int argc, char* argv[]) {
@@ -93,10 +96,18 @@ int run_forecast(int argc, char* argv[]) {
             settings.syn_model = argv[++i];
         } else if (arg == "--syn-shrinkage" && i + 1 < argc) {
             settings.syn_shrinkage = parse_double_full("--syn-shrinkage", argv[++i]);
+        } else if (arg == "--ancestral-weighting" && i + 1 < argc) {
+            settings.ancestral_weighting = ForecastAnalyzer::normalize_ancestral_weighting(argv[++i]);
         } else if ((arg == "--ancestral-exponent" || arg == "--anc-exp") && i + 1 < argc) {
             settings.ancestral_exponent = parse_double_full("--ancestral-exponent", argv[++i]);
         } else if (arg == "--ancestral-pseudocount" && i + 1 < argc) {
             settings.ancestral_pseudocount = parse_double_full("--ancestral-pseudocount", argv[++i]);
+        } else if (arg == "--mode" && i + 1 < argc) {
+            settings.mode = ForecastAnalyzer::normalize_mode(argv[++i]);
+        } else if (arg == "--no-compress-tips") {
+            settings.compress_identical_tips = false;
+        } else if (arg == "--compress-tips") {
+            settings.compress_identical_tips = true;
         } else if (arg == "--horizon" && i + 1 < argc) {
             settings.horizon = parse_double_full("--horizon", argv[++i]);
             if (settings.horizon <= 0.0) {
@@ -132,6 +143,9 @@ int run_forecast(int argc, char* argv[]) {
     if (!load_codon_dataset(cli, ds, false)) {
         return 1;
     }
+    for (auto& sq : ds.aln.sequences) {
+        std::vector<uint64_t>{}.swap(sq.codon_masks);
+    }
 
     std::cout << "\n" << Console::bold("Configuration:") << "\n"
               << "  " << Console::muted("Alignment file : ") << Console::bold(cli.alignment_file) << "\n"
@@ -141,15 +155,20 @@ int run_forecast(int argc, char* argv[]) {
               << "  " << Console::muted("Property model : ") << Console::bold(settings.custom_property_file.empty() ? settings.property_set : settings.custom_property_file)
               << Console::success(" [prior=" + settings.shrinkage_prior + ", λ=" + std::to_string(settings.shrinkage_lambda) + "]") << "\n"
               << "  " << Console::muted("Synonymous MSS : ") << Console::bold(settings.syn_model) << "\n"
-              << "  " << Console::muted("AncAA exponent : ") << Console::bold(std::to_string(settings.ancestral_exponent)) << "\n"
+              << "  " << Console::muted("AncAA weight   : ") << Console::bold(settings.ancestral_weighting) << " (exp=" << settings.ancestral_exponent << ")\n"
+              << "  " << Console::muted("Execution mode : ") << Console::bold(settings.mode)
+              << " (compress_tips=" << (settings.compress_identical_tips ? "on" : "off") << ")\n"
               << "  " << Console::muted("Horizon Δt     : ") << Console::bold(std::to_string(settings.horizon) + " expected codon subs/site") << "\n\n";
 
     auto start_iso = Provenance::current_iso8601();
-    ForecastAnalyzer analyzer(ds.tree, ds.aln, settings);
+    ForecastAnalyzer analyzer(std::move(ds.tree), std::move(ds.aln), settings);
     ForecastResult res = analyzer.run(cli.show_progress, cli.force_progress);
 
     std::cout << Console::bold("Global Evolutionary Landscape Summary:") << "\n"
+              << "  " << Console::muted("• Effective mode     : ") << Console::bold(res.effective_mode)
+              << " (taxa: " << res.original_taxa_count << " -> " << res.compressed_taxa_count << ")\n"
               << "  " << Console::muted("• Effective branches : ") << Console::bold(res.effective_branches) << "\n"
+              << "  " << Console::muted("• Effective AncAA    : ") << Console::bold(res.effective_ancestral_weighting) << "\n"
               << "  " << Console::muted("• Global ω (G-PRIME) : ") << std::fixed << std::setprecision(3) << res.global_omega
               << " (lnL = " << std::setprecision(2) << res.prime_global_log_l << ")\n"
               << "  " << Console::muted("• Global λ prior     : [");
@@ -223,7 +242,7 @@ int run_forecast(int argc, char* argv[]) {
     std::cout << "\n";
 
     Provenance prov = build_cli_provenance(cli, join_cli_command(argc, argv), start_iso, res.runtime_seconds);
-    std::string json_str = res.to_modern_json(analyzer.tree, ds.aln, prov, cli.alignment_file).dump(2);
+    std::string json_str = res.to_modern_json(analyzer.tree, analyzer.aln, prov, cli.alignment_file).dump(2);
     if (!write_cli_json_and_html(cli, json_str)) {
         return 1;
     }

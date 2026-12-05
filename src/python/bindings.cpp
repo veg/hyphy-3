@@ -646,11 +646,14 @@ NB_MODULE(_hyphy3, m) {
         .def_rw("max_bound", &ForecastSettings::max_bound)
         .def_rw("syn_model", &ForecastSettings::syn_model)
         .def_rw("syn_shrinkage", &ForecastSettings::syn_shrinkage)
+        .def_rw("ancestral_weighting", &ForecastSettings::ancestral_weighting)
         .def_rw("ancestral_exponent", &ForecastSettings::ancestral_exponent)
         .def_rw("ancestral_pseudocount", &ForecastSettings::ancestral_pseudocount)
         .def_rw("omega_prior_weight", &ForecastSettings::omega_prior_weight)
         .def_rw("rate_prior_weight", &ForecastSettings::rate_prior_weight)
         .def_rw("horizon", &ForecastSettings::horizon)
+        .def_rw("compress_identical_tips", &ForecastSettings::compress_identical_tips)
+        .def_rw("mode", &ForecastSettings::mode)
         .def_rw("reference_taxon", &ForecastSettings::reference_taxon)
         .def_rw("p_value_threshold", &ForecastSettings::p_value_threshold);
 
@@ -678,6 +681,10 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("settings", &ForecastResult::settings)
         .def_ro("effective_branches", &ForecastResult::effective_branches)
         .def_ro("effective_syn_model", &ForecastResult::effective_syn_model)
+        .def_ro("effective_ancestral_weighting", &ForecastResult::effective_ancestral_weighting)
+        .def_ro("effective_mode", &ForecastResult::effective_mode)
+        .def_ro("original_taxa_count", &ForecastResult::original_taxa_count)
+        .def_ro("compressed_taxa_count", &ForecastResult::compressed_taxa_count)
         .def_ro("resolved_reference_taxon", &ForecastResult::resolved_reference_taxon)
         .def_ro("aa_alphabet", &ForecastResult::aa_alphabet)
         .def_ro("sense_codons", &ForecastResult::sense_codons)
@@ -709,6 +716,7 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("codon_log_prob_matrix", &ForecastResult::codon_log_prob_matrix)
         .def_ro("site_results", &ForecastResult::site_results)
         .def_ro("runtime_seconds", &ForecastResult::runtime_seconds)
+        .def("aa_horizon_prob_matrix", &ForecastResult::aa_horizon_prob_matrix)
         .def("write_dms_tsv", &ForecastResult::write_dms_tsv, "filepath"_a)
         .def("write_codon_tsv", &ForecastResult::write_codon_tsv, "filepath"_a)
         .def("to_modern_json", [](const ForecastResult& res, const Tree& tree, const Alignment& aln, const std::string& input_filepath) {

@@ -54,16 +54,26 @@ nlohmann::json ForecastResult::to_modern_json(
         {"max_bound", finite_or_null(settings.max_bound)},
         {"syn_model", effective_syn_model},
         {"syn_shrinkage", finite_or_null(settings.syn_shrinkage)},
+        {"ancestral_weighting", effective_ancestral_weighting},
         {"ancestral_exponent", finite_or_null(settings.ancestral_exponent)},
         {"ancestral_pseudocount", finite_or_null(settings.ancestral_pseudocount)},
         {"omega_prior_weight", finite_or_null(settings.omega_prior_weight)},
         {"rate_prior_weight", finite_or_null(settings.rate_prior_weight)},
         {"horizon", finite_or_null(settings.horizon)},
+        {"compress_identical_tips", settings.compress_identical_tips},
+        {"mode", settings.mode},
+        {"effective_mode", effective_mode},
         {"reference_taxon", resolved_reference_taxon}
     };
 
     nlohmann::json j = new_analysis_json(meta, prov, input_filepath);
     j["dataset"] = dataset_block(aln);
+    if (original_taxa_count > 0) {
+        j["dataset"]["original_taxa_count"] = original_taxa_count;
+    }
+    if (compressed_taxa_count > 0) {
+        j["dataset"]["compressed_taxa_count"] = compressed_taxa_count;
+    }
     j["phylogeny"] = phylogeny_block(
         tree, "",
         [](const TreeNode& node) {

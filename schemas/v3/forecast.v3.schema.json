@@ -31,7 +31,15 @@
         "category": { "type": "string" },
         "description": { "type": "string" },
         "citations": { "type": "array" },
-        "settings": { "type": "object" }
+        "settings": {
+          "type": "object",
+          "properties": {
+            "ancestral_weighting": { "type": "string", "enum": ["residence_time", "uniform_nodes"] },
+            "compress_identical_tips": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["auto", "exact", "fast"] },
+            "effective_mode": { "type": "string", "enum": ["exact", "fast"] }
+          }
+        }
       }
     },
     "software": {
@@ -51,6 +59,8 @@
       "required": ["taxa_count", "codon_sites", "nucleotide_sites", "unique_patterns", "taxa", "genetic_code"],
       "properties": {
         "taxa_count": { "type": "integer", "minimum": 3 },
+        "original_taxa_count": { "type": "integer", "minimum": 3 },
+        "compressed_taxa_count": { "type": "integer", "minimum": 3 },
         "codon_sites": { "type": "integer", "minimum": 1 },
         "nucleotide_sites": { "type": "integer", "minimum": 3 },
         "unique_patterns": { "type": "integer", "minimum": 1 },

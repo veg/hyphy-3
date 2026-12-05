@@ -590,6 +590,14 @@ def test_forecast_modern_json_schema_and_numpy():
     aln = hp.Alignment.from_fasta(aln_path)
     tree = hp.Tree.from_newick_file(tree_path)
 
+    import numpy as np
+
+    default_settings = hp.ForecastSettings()
+    assert default_settings.syn_model == "None"
+    assert default_settings.ancestral_weighting == "residence_time"
+    assert default_settings.compress_identical_tips is True
+    assert default_settings.mode == "auto"
+
     settings = hp.ForecastSettings()
     settings.branches = "Internal"
     settings.property_set = "3PROP"
@@ -600,16 +608,30 @@ def test_forecast_modern_json_schema_and_numpy():
     analyzer = hp.ForecastAnalyzer(tree, aln, settings)
     res = analyzer.run(False, False)
 
+    assert res.effective_mode == "exact"
+    assert res.effective_ancestral_weighting == "residence_time"
+    assert res.original_taxa_count == 10
+    assert res.compressed_taxa_count == 10
+
     assert res.aa_dms_matrix.shape == (187, 20)
     assert res.aa_stationary_matrix.shape == (187, 20)
     assert res.ancestral_aa_matrix.shape == (187, 20)
     assert res.codon_rate_matrix.shape == (187, 61)
     assert res.codon_log_prob_matrix.shape == (187, 61)
 
+    aa_horizon = res.aa_horizon_prob_matrix()
+    assert aa_horizon.shape == (187, 20)
+    assert np.allclose(aa_horizon.sum(axis=1), 1.0, atol=1e-10)
+    assert np.all(np.isfinite(aa_horizon))
+
     modern = json.loads(res.to_modern_json(analyzer.tree, aln, aln_path))
     jsonschema.validate(instance=modern, schema=schema)
     assert modern["schema_version"] == "3.0.0"
     assert modern["analysis"]["id"] == "forecast"
+    assert modern["analysis"]["settings"]["effective_mode"] == "exact"
+    assert modern["analysis"]["settings"]["ancestral_weighting"] == "residence_time"
+    assert modern["dataset"]["original_taxa_count"] == 10
+    assert modern["dataset"]["compressed_taxa_count"] == 10
     assert modern["site_results"]["row_count"] == 187
     print("FORECAST Modern JSON Schema & NumPy tensor tests passed successfully!")
 

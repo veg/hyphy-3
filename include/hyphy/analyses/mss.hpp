@@ -56,7 +56,7 @@ struct MSSSynPair {
 
 struct MSSPartition {
     std::string name = "SynREV";
-    std::vector<MSSSynPair> pairs;             // All 68 single-step synonymous pairs (for Universal code)
+    std::vector<MSSSynPair> pairs;             // All 67 single-step synonymous pairs (for Universal code)
     std::vector<std::string> class_names;      // Size K
     int neutral_class_id = -1;                 // >= 0 if a neutral reference class is designated
     bool is_empirical_fixed = false;           // True for Empirical TSV with fixed pair rates
