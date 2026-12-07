@@ -13,8 +13,22 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <string_view>
 
 namespace hyphy::core {
+
+struct HierarchicalComponentMeta;
+
+bool is_hierarchical_hdb_filepath(const std::string& filepath);
+bool is_hierarchical_hnex_content(std::string_view raw);
+class Alignment;
+Alignment load_hierarchical_alignment_dispatch(
+    const std::string& filepath,
+    const std::string* preloaded_raw,
+    std::shared_ptr<const GeneticCode> gcode,
+    bool as_nucleotide,
+    bool do_finalize
+);
 
 struct Sequence {
     std::string name;
@@ -27,6 +41,8 @@ struct SitePattern {
     std::vector<int8_t> states; // State per taxon (size = num_taxa)
     std::vector<uint64_t> ambiguous_masks; // Bitmask of compatible states when states[t] < 0
     size_t weight = 0;          // Number of alignment sites matching this pattern
+    Scalar effective_weight = 0.0; // Optional homology-posterior-weighted pattern weight
+    bool has_custom_weight = false;
     std::vector<size_t> sites;  // Original site indices
 };
 
@@ -60,9 +76,112 @@ public:
     Vector codon_frequencies_f1x4;
     Vector codon_frequencies_f3x4;
 
-    // Optional alignment quality & Partial Order Alignment (POA) metadata from JointAlignEngine
+    // Optional alignment quality & Partial Order Alignment (POA) metadata from JointAlignEngine / SQUINT
     std::vector<Scalar> site_homology_posteriors; // Posterior column confidence in [0, 1] per codon site
+    std::vector<size_t> site_partition_ids;       // Optional partition tag per site (empty => single partition)
+    std::shared_ptr<const HierarchicalComponentMeta> hierarchical_meta;
     std::string poa_gfa;                          // GFAv1 Partial Order Alignment codon DAG representation
+
+    void apply_homology_weights(bool enabled) {
+        if (!enabled || site_homology_posteriors.empty()) {
+            for (auto& p : patterns) {
+                p.effective_weight = static_cast<Scalar>(p.weight);
+                p.has_custom_weight = false;
+            }
+            return;
+        }
+        for (auto& p : patterns) {
+            if (p.sites.empty()) {
+                p.effective_weight = static_cast<Scalar>(p.weight);
+                p.has_custom_weight = false;
+                continue;
+            }
+            Scalar w = 0.0;
+            for (size_t s : p.sites) {
+                Scalar ps = (s < site_homology_posteriors.size()) ? site_homology_posteriors[s] : 1.0;
+                if (!std::isfinite(ps)) ps = 1.0;
+                w += std::clamp<Scalar>(ps, 0.0, 1.0);
+            }
+            p.effective_weight = w;
+            p.has_custom_weight = true;
+        }
+    }
+
+    void set_custom_pos_nuc_frequencies(const Eigen::Matrix<Scalar, 3, 4>& raw_pos_freqs) {
+        std::shared_ptr<const GeneticCode> gcode = code ? code : GeneticCode::universal();
+        code = gcode;
+        pos_nuc_frequencies = raw_pos_freqs;
+        for (int pos = 0; pos < 3; ++pos) {
+            for (int b = 0; b < 4; ++b) {
+                if (!std::isfinite(pos_nuc_frequencies(pos, b)) || pos_nuc_frequencies(pos, b) < 1e-8) {
+                    pos_nuc_frequencies(pos, b) = 1e-8;
+                }
+            }
+            Scalar s = pos_nuc_frequencies.row(pos).sum();
+            if (s > 0.0) pos_nuc_frequencies.row(pos) /= s;
+        }
+        nuc_frequencies = pos_nuc_frequencies.colwise().mean().transpose();
+        Scalar ns = nuc_frequencies.sum();
+        if (ns > 0.0) nuc_frequencies /= ns;
+
+        const int S = gcode->num_sense_codons;
+        codon_frequencies_f1x4.resize(S);
+        codon_frequencies_f3x4.resize(S);
+        Scalar sum_f1x4 = 0.0;
+        for (int idx = 0; idx < S; ++idx) {
+            const auto& codon = gcode->sense_codons[idx];
+            int8_t n1 = char_to_nuc(codon[0]);
+            int8_t n2 = char_to_nuc(codon[1]);
+            int8_t n3 = char_to_nuc(codon[2]);
+            codon_frequencies_f1x4(idx) = nuc_frequencies(n1) * nuc_frequencies(n2) * nuc_frequencies(n3);
+            sum_f1x4 += codon_frequencies_f1x4(idx);
+        }
+        if (sum_f1x4 > 0.0) codon_frequencies_f1x4 /= sum_f1x4;
+
+        Eigen::Matrix<Scalar, 3, 4> p_cur = pos_nuc_frequencies;
+        for (int it = 0; it < 200; ++it) {
+            Eigen::Matrix<Scalar, 3, 4> p_prev = p_cur;
+            Scalar sum_cf3x4 = 0.0;
+            for (int idx = 0; idx < S; ++idx) {
+                const auto& codon = gcode->sense_codons[idx];
+                int8_t n1 = char_to_nuc(codon[0]);
+                int8_t n2 = char_to_nuc(codon[1]);
+                int8_t n3 = char_to_nuc(codon[2]);
+                codon_frequencies_f3x4(idx) = p_cur(0, n1) * p_cur(1, n2) * p_cur(2, n3);
+                sum_cf3x4 += codon_frequencies_f3x4(idx);
+            }
+            if (sum_cf3x4 > 0.0) codon_frequencies_f3x4 /= sum_cf3x4;
+            Eigen::Matrix<Scalar, 3, 4> q = Eigen::Matrix<Scalar, 3, 4>::Zero();
+            for (int idx = 0; idx < S; ++idx) {
+                const auto& codon = gcode->sense_codons[idx];
+                int8_t n1 = char_to_nuc(codon[0]);
+                int8_t n2 = char_to_nuc(codon[1]);
+                int8_t n3 = char_to_nuc(codon[2]);
+                q(0, n1) += codon_frequencies_f3x4(idx);
+                q(1, n2) += codon_frequencies_f3x4(idx);
+                q(2, n3) += codon_frequencies_f3x4(idx);
+            }
+            for (int pos = 0; pos < 3; ++pos) {
+                for (int b = 0; b < 4; ++b) {
+                    p_cur(pos, b) *= (pos_nuc_frequencies(pos, b) / std::max(q(pos, b), 1e-12));
+                }
+                Scalar s = p_cur.row(pos).sum();
+                if (s > 0.0) p_cur.row(pos) /= s;
+            }
+            if ((p_cur - p_prev).cwiseAbs().maxCoeff() < 1e-14) break;
+        }
+        Scalar sum_cf3x4 = 0.0;
+        for (int idx = 0; idx < S; ++idx) {
+            const auto& codon = gcode->sense_codons[idx];
+            int8_t n1 = char_to_nuc(codon[0]);
+            int8_t n2 = char_to_nuc(codon[1]);
+            int8_t n3 = char_to_nuc(codon[2]);
+            codon_frequencies_f3x4(idx) = p_cur(0, n1) * p_cur(1, n2) * p_cur(2, n3);
+            sum_cf3x4 += codon_frequencies_f3x4(idx);
+        }
+        if (sum_cf3x4 > 0.0) codon_frequencies_f3x4 /= sum_cf3x4;
+        pos_nuc_frequencies = p_cur;
+    }
 
     static std::string read_file_or_gzip(const std::string& filepath) {
         std::ifstream test_f(filepath, std::ios::binary);
@@ -190,8 +309,14 @@ public:
     }
 
     static Alignment from_nexus(const std::string& filepath, std::shared_ptr<const GeneticCode> gcode = nullptr, bool as_nucleotide = false, bool do_finalize = true) {
+        if (is_hierarchical_hdb_filepath(filepath)) {
+            return load_hierarchical_alignment_dispatch(filepath, nullptr, gcode, as_nucleotide, do_finalize);
+        }
         Alignment aln;
         std::string raw = read_file_or_gzip(filepath);
+        if (is_hierarchical_hnex_content(raw)) {
+            return load_hierarchical_alignment_dispatch(filepath, &raw, gcode, as_nucleotide, do_finalize);
+        }
 
         // 1. Remove NEXUS comments [ ... ], preserving '[' and ']' inside quoted labels ('...' or "...")
         std::string text = strip_nexus_comments(raw);
@@ -597,7 +722,13 @@ public:
     }
 
     static Alignment dispatch_load(const std::string& filepath, std::shared_ptr<const GeneticCode> gcode, bool as_nucleotide, bool do_finalize) {
+        if (is_hierarchical_hdb_filepath(filepath)) {
+            return load_hierarchical_alignment_dispatch(filepath, nullptr, gcode, as_nucleotide, do_finalize);
+        }
         std::string raw = read_file_or_gzip(filepath);
+        if (is_hierarchical_hnex_content(raw)) {
+            return load_hierarchical_alignment_dispatch(filepath, &raw, gcode, as_nucleotide, do_finalize);
+        }
         std::istringstream file(raw);
         std::string line;
         while (std::getline(file, line)) {
@@ -787,6 +918,7 @@ public:
             if (it != pattern_map.end()) {
                 size_t p_idx = it->second;
                 patterns[p_idx].weight++;
+                patterns[p_idx].effective_weight = static_cast<Scalar>(patterns[p_idx].weight);
                 patterns[p_idx].sites.push_back(site);
                 site_to_pattern[site] = p_idx;
             } else {
@@ -797,6 +929,7 @@ public:
                 p.states = std::move(states);
                 p.ambiguous_masks = std::move(masks);
                 p.weight = 1;
+                p.effective_weight = 1.0;
                 p.sites.push_back(site);
                 patterns.push_back(std::move(p));
                 site_to_pattern[site] = p_idx;
@@ -870,6 +1003,7 @@ public:
             if (it != pattern_map.end()) {
                 size_t p_idx = it->second;
                 nuc_aln.patterns[p_idx].weight++;
+                nuc_aln.patterns[p_idx].effective_weight = static_cast<Scalar>(nuc_aln.patterns[p_idx].weight);
                 nuc_aln.patterns[p_idx].sites.push_back(site);
                 nuc_aln.site_to_pattern[site] = p_idx;
             } else {
@@ -880,6 +1014,7 @@ public:
                 p.states = std::move(states);
                 p.ambiguous_masks = std::move(masks);
                 p.weight = 1;
+                p.effective_weight = 1.0;
                 p.sites.push_back(site);
                 nuc_aln.patterns.push_back(std::move(p));
                 nuc_aln.site_to_pattern[site] = p_idx;
@@ -1023,16 +1158,17 @@ private:
         site_to_pattern.resize(num_codons);
 
         struct PatternKey {
+            size_t part_id = 0;
             std::vector<int8_t> states;
             std::vector<uint64_t> masks;
             bool operator==(const PatternKey& o) const {
-                return states == o.states && masks == o.masks;
+                return part_id == o.part_id && states == o.states && masks == o.masks;
             }
         };
 
         struct PatternHash {
             size_t operator()(const PatternKey& k) const {
-                size_t h = k.states.size();
+                size_t h = k.states.size() ^ (k.part_id * 0x9e3779b97f4a7c15ULL);
                 for (size_t i = 0; i < k.states.size(); ++i) {
                     size_t v = (k.states[i] >= 0)
                         ? static_cast<size_t>(k.states[i] + 1)
@@ -1050,6 +1186,7 @@ private:
         key.masks.resize(num_taxa);
 
         for (size_t c = 0; c < num_codons; ++c) {
+            key.part_id = (c < site_partition_ids.size()) ? site_partition_ids[c] : 0;
             for (size_t t = 0; t < num_taxa; ++t) {
                 key.states[t] = sequences[t].codons[c];
                 key.masks[t] = (sequences[t].codon_masks.size() > c)
@@ -1065,12 +1202,14 @@ private:
                 p.states = key.states;
                 p.ambiguous_masks = key.masks;
                 p.weight = 1;
+                p.effective_weight = 1.0;
                 p.sites.push_back(c);
                 patterns.push_back(std::move(p));
                 site_to_pattern[c] = new_idx;
             } else {
                 size_t p_idx = it->second;
                 patterns[p_idx].weight += 1;
+                patterns[p_idx].effective_weight = static_cast<Scalar>(patterns[p_idx].weight);
                 patterns[p_idx].sites.push_back(c);
                 site_to_pattern[c] = p_idx;
             }

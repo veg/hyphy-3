@@ -102,7 +102,8 @@
               "items": { "type": "string" }
             }
           }
-        }
+        },
+        "partitions": { "type": "array" }
       }
     },
     "properties": {
@@ -223,13 +224,19 @@
             "total_branch_length": { "type": "array", "items": { "type": "number" } },
             "nonsynonymous_substitutions": { "type": "array", "items": { "type": "integer" } },
             "unique_amino_acids": { "type": "array", "items": { "type": "integer" } },
-            "redundancy_ratio": { "type": "array", "items": { "type": "number" } }
+            "redundancy_ratio": { "type": "array", "items": { "type": "number" } },
+            "homology_posterior": { "type": "array", "items": { "type": ["number", "null"] } },
+            "component_column": { "type": "array", "items": { "type": "integer" } },
+            "column_scale": { "type": "array", "items": { "type": "string" } },
+            "owner_clade": { "type": "array", "items": { "type": "string" } }
           },
           "additionalProperties": {
             "type": "array"
           }
         }
       }
-    }
+    },
+    "hierarchical": { "type": "object" },
+    "components": { "type": "array" }
   }
 }

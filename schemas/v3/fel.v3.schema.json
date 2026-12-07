@@ -258,7 +258,11 @@
             "substitutions_3nt": { "type": "array", "items": { "type": "integer" } },
             "mean_substitution_surprise": { "type": "array", "items": { "type": "number" } },
             "mean_substitution_branch_length": { "type": "array", "items": { "type": "number" } },
-            "substitution_history": { "type": "array", "items": { "type": "string" } }
+            "substitution_history": { "type": "array", "items": { "type": "string" } },
+            "homology_posterior": { "type": "array", "items": { "type": ["number", "null"] } },
+            "component_column": { "type": "array", "items": { "type": "integer" } },
+            "column_scale": { "type": "array", "items": { "type": "string" } },
+            "owner_clade": { "type": "array", "items": { "type": "string" } }
           }
         }
       }
@@ -268,6 +272,8 @@
     },
     "substitution_events": {
       "type": "array"
-    }
+    },
+    "hierarchical": { "type": "object" },
+    "components": { "type": "array" }
   }
 }

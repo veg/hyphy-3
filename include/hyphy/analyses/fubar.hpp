@@ -503,7 +503,7 @@ public:
                             for (size_t p = p_start; p < p_end; ++p) {
                                 Scalar lnl = ws_in.root_log_L(static_cast<Eigen::Index>(p - p_start));
                                 pat_log_l_grid(g_row, static_cast<Eigen::Index>(p)) = lnl;
-                                total_ll += aln.patterns[p].weight * lnl;
+                                total_ll += LikelihoodEngine::pattern_weight(aln.patterns[p]) * lnl;
                             }
                         }
                         if (out_total_ll) {
@@ -597,7 +597,7 @@ public:
         Matrix C_pat(G, num_patterns);
         Vector pat_weights(num_patterns);
         for (size_t p = 0; p < num_patterns; ++p) {
-            pat_weights(static_cast<Eigen::Index>(p)) = static_cast<Scalar>(aln.patterns[p].weight);
+            pat_weights(static_cast<Eigen::Index>(p)) = LikelihoodEngine::pattern_weight(aln.patterns[p]);
             Scalar max_ll = pat_log_l_grid.col(static_cast<Eigen::Index>(p)).maxCoeff();
             Scalar norm_sum = 0.0;
             for (size_t g = 0; g < G; ++g) {

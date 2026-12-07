@@ -132,6 +132,8 @@
           }
         }
       }
-    }
+    },
+    "hierarchical": { "type": "object" },
+    "components": { "type": "array" }
   }
 }

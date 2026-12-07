@@ -150,6 +150,7 @@ struct JointAlignSettings {
     size_t subquadratic_length_threshold = 200; // switch to O(B * L) seed-chain anchor-banded profile DP when min(L1, L2) > threshold
 
     // Stage 2 settings
+    bool skip_window_realignment = false;
     bool enable_coupled_topology_search = true;
     size_t max_coupled_spr_candidates = 8;
 
@@ -3023,80 +3024,97 @@ public:
         OhmicNetwork cached_ohm;
         bool cached_ohm_valid = false;
         std::vector<std::vector<TransducerTaxonResult>> window_taxon_results;
-        res.windows = run_stage1_window_realignment(
-            res.map_alignment,
-            res.optimized_tree,
-            mg_params,
-            settings,
-            res.site_homology_posteriors,
-            window_taxon_results,
-            &cached_ohm,
-            &cached_ohm_valid
-        );
-
-        for (const auto& w : res.windows) {
-            res.total_taxa_realigned += w.num_taxa_realigned;
-            res.total_codons_shifted += w.num_codons_shifted;
-        }
-
-        // Evaluate global MG94 log-likelihood after Stage 1
-        {
-            MG94Fitter mg_stage1(res.optimized_tree, res.map_alignment);
-            auto fit1 = mg_stage1.fit_omega_and_scale(mg_params.beta, mg_params);
-            mg_params.beta = fit1.x_opt(0);
-            res.optimized_tree = fit1.tree;
-            res.stage1_mg94_log_l = fit1.log_likelihood;
-        }
-
-        if (!settings.quiet) {
-            std::ostringstream ss;
-            ss << std::fixed << std::setprecision(2)
-               << "      Screened " << res.windows.size() << " indel/entropy window(s)"
-               << "  │  Realigned " << res.total_taxa_realigned << " taxon-window(s) ("
-               << res.total_codons_shifted << " codons shifted)"
-               << "  │  Stage 1 MG94 lnL = " << res.stage1_mg94_log_l
-               << " (Δ = " << std::showpos << (res.stage1_mg94_log_l - res.initial_mg94_log_l) << std::noshowpos << ")\n";
-            std::cout << Console::muted(ss.str()) << std::flush;
-        }
-
-        // ---------------------------------------------------------------------
-        // Stage 2: Coupled Ohmic SPR / Port-Slide + Boundary Indel Transducer
-        // ---------------------------------------------------------------------
-        if (!settings.quiet) {
-            Panel::print_step(
-                3, settings.run_marginalized_fel ? 5 : 4,
-                "Stage 2: Coupled Ohmic SPR + Boundary Indel Transducer",
-                "Foster Effective Resistance • Joint Topology + Indel Re-homologization"
-            );
-        }
-        res.coupled_moves = run_stage2_coupled_topology_search(
-            res.optimized_tree,
-            res.map_alignment,
-            mg_params,
-            res.windows,
-            settings,
-            &cached_ohm,
-            &cached_ohm_valid
-        );
-        res.total_coupled_moves_accepted = res.coupled_moves.size();
-
-        if (res.total_coupled_moves_accepted > 0) {
-            MG94Fitter mg_stage2(res.optimized_tree, res.map_alignment);
-            auto fit2 = mg_stage2.fit_omega_and_scale(mg_params.beta, mg_params);
-            mg_params.beta = fit2.x_opt(0);
-            res.optimized_tree = fit2.tree;
-            res.stage2_mg94_log_l = fit2.log_likelihood;
+        const bool bypass_realign = settings.skip_window_realignment || (input_aln.hierarchical_meta != nullptr);
+        if (bypass_realign) {
+            res.windows.clear();
+            if (input_aln.site_homology_posteriors.size() == res.map_alignment.num_codons) {
+                res.site_homology_posteriors = input_aln.site_homology_posteriors;
+            } else {
+                res.site_homology_posteriors.assign(res.map_alignment.num_codons, 1.0);
+            }
+            res.map_alignment.site_homology_posteriors = res.site_homology_posteriors;
+            res.map_alignment.hierarchical_meta = input_aln.hierarchical_meta;
+            res.stage1_mg94_log_l = res.initial_mg94_log_l;
+            res.stage2_mg94_log_l = res.initial_mg94_log_l;
+            if (!settings.quiet) {
+                std::cout << Console::muted("      [SQUINT Provenance] Bypassing Pair-HMM window realignment & coupled SPR; preserving exact hierarchical homology posteriors.\n") << std::flush;
+            }
         } else {
-            res.stage2_mg94_log_l = res.stage1_mg94_log_l;
-        }
+            res.windows = run_stage1_window_realignment(
+                res.map_alignment,
+                res.optimized_tree,
+                mg_params,
+                settings,
+                res.site_homology_posteriors,
+                window_taxon_results,
+                &cached_ohm,
+                &cached_ohm_valid
+            );
 
-        if (!settings.quiet) {
-            std::ostringstream ss;
-            ss << std::fixed << std::setprecision(2)
-               << "      Accepted " << res.total_coupled_moves_accepted << " coupled topology+indel move(s)"
-               << "  │  Stage 2 MG94 lnL = " << res.stage2_mg94_log_l
-               << " (Δ = " << std::showpos << (res.stage2_mg94_log_l - res.stage1_mg94_log_l) << std::noshowpos << ")\n";
-            std::cout << Console::muted(ss.str()) << std::flush;
+            for (const auto& w : res.windows) {
+                res.total_taxa_realigned += w.num_taxa_realigned;
+                res.total_codons_shifted += w.num_codons_shifted;
+            }
+
+            // Evaluate global MG94 log-likelihood after Stage 1
+            {
+                MG94Fitter mg_stage1(res.optimized_tree, res.map_alignment);
+                auto fit1 = mg_stage1.fit_omega_and_scale(mg_params.beta, mg_params);
+                mg_params.beta = fit1.x_opt(0);
+                res.optimized_tree = fit1.tree;
+                res.stage1_mg94_log_l = fit1.log_likelihood;
+            }
+
+            if (!settings.quiet) {
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(2)
+                   << "      Screened " << res.windows.size() << " indel/entropy window(s)"
+                   << "  │  Realigned " << res.total_taxa_realigned << " taxon-window(s) ("
+                   << res.total_codons_shifted << " codons shifted)"
+                   << "  │  Stage 1 MG94 lnL = " << res.stage1_mg94_log_l
+                   << " (Δ = " << std::showpos << (res.stage1_mg94_log_l - res.initial_mg94_log_l) << std::noshowpos << ")\n";
+                std::cout << Console::muted(ss.str()) << std::flush;
+            }
+
+            // ---------------------------------------------------------------------
+            // Stage 2: Coupled Ohmic SPR / Port-Slide + Boundary Indel Transducer
+            // ---------------------------------------------------------------------
+            if (!settings.quiet) {
+                Panel::print_step(
+                    3, settings.run_marginalized_fel ? 5 : 4,
+                    "Stage 2: Coupled Ohmic SPR + Boundary Indel Transducer",
+                    "Foster Effective Resistance • Joint Topology + Indel Re-homologization"
+                );
+            }
+            res.coupled_moves = run_stage2_coupled_topology_search(
+                res.optimized_tree,
+                res.map_alignment,
+                mg_params,
+                res.windows,
+                settings,
+                &cached_ohm,
+                &cached_ohm_valid
+            );
+            res.total_coupled_moves_accepted = res.coupled_moves.size();
+
+            if (res.total_coupled_moves_accepted > 0) {
+                MG94Fitter mg_stage2(res.optimized_tree, res.map_alignment);
+                auto fit2 = mg_stage2.fit_omega_and_scale(mg_params.beta, mg_params);
+                mg_params.beta = fit2.x_opt(0);
+                res.optimized_tree = fit2.tree;
+                res.stage2_mg94_log_l = fit2.log_likelihood;
+            } else {
+                res.stage2_mg94_log_l = res.stage1_mg94_log_l;
+            }
+
+            if (!settings.quiet) {
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(2)
+                   << "      Accepted " << res.total_coupled_moves_accepted << " coupled topology+indel move(s)"
+                   << "  │  Stage 2 MG94 lnL = " << res.stage2_mg94_log_l
+                   << " (Δ = " << std::showpos << (res.stage2_mg94_log_l - res.stage1_mg94_log_l) << std::noshowpos << ")\n";
+                std::cout << Console::muted(ss.str()) << std::flush;
+            }
         }
 
         // ---------------------------------------------------------------------

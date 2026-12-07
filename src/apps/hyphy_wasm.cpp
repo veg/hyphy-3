@@ -18,6 +18,9 @@
 #define HYPHY3_WASM_KEEPALIVE
 #endif
 
+#include "hyphy/core/hierarchical_alignment.hpp"
+#include "hyphy/analyses/horizon_bubbles.hpp"
+
 namespace {
 std::string g_last_html_report;
 std::string g_last_json_report;
@@ -26,6 +29,137 @@ std::string g_last_stage1_json;
 std::string g_last_stage2_json;
 std::string g_last_stage3_json;
 std::string g_last_error;
+
+struct HnexWasmCache {
+    bool valid = false;
+    std::string raw_hnex;
+    std::string requested_code_name;
+    std::string effective_code_name;
+    size_t active_comp_idx = 0;
+    hyphy::core::Alignment alignment;
+    std::string aligned_cds_fasta;
+    nlohmann::json components_summary = nlohmann::json::array();
+    nlohmann::json frameshifts_json = nlohmann::json::array();
+    nlohmann::json bubbles_json = nlohmann::json::array();
+};
+
+HnexWasmCache g_hnex_cache;
+
+std::shared_ptr<const hyphy::core::GeneticCode> safe_genetic_code(const std::string& code_name);
+
+size_t select_default_hnex_comp_idx(const hyphy::core::HierarchicalArchive& arch) {
+    for (size_t i = 0; i < arch.components.size(); ++i) {
+        if (arch.components[i].seq_ids.size() >= 3) return i;
+    }
+    return 0;
+}
+
+std::string serialize_alignment_cds_fasta(const hyphy::core::Alignment& aln) {
+    std::ostringstream oss;
+    for (const auto& sq : aln.sequences) {
+        oss << ">" << sq.name << "\n" << sq.raw_seq << "\n";
+    }
+    return oss.str();
+}
+
+nlohmann::json build_squint_components_json(const hyphy::core::HierarchicalArchive& arch, size_t active_idx) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (size_t i = 0; i < arch.components.size(); ++i) {
+        const auto& cp = arch.components[i];
+        arr.push_back({
+            {"component_index", i},
+            {"component_id", cp.comp_id},
+            {"num_taxa", cp.seq_ids.size()},
+            {"num_columns", cp.num_columns},
+            {"num_global_fine_cols", cp.num_global_fine_cols},
+            {"num_clade_local_cols", cp.num_clade_local_cols},
+            {"num_lineage_private_cols", cp.num_lineage_private_cols},
+            {"mean_core_posterior", cp.mean_core_posterior},
+            {"horizon_bubbles_count", cp.horizon_bubbles.size()},
+            {"frameshifts_repaired_count", cp.frameshifts_repaired.size()},
+            {"active", (i == active_idx)}
+        });
+    }
+    return arr;
+}
+
+const HnexWasmCache& ensure_hnex_wasm_cache(const std::string& raw_hnex, const std::string& code_name) {
+    if (g_hnex_cache.valid && g_hnex_cache.raw_hnex == raw_hnex && g_hnex_cache.requested_code_name == code_name) {
+        return g_hnex_cache;
+    }
+    auto arch = hyphy::core::HierarchicalArchive::from_hnex_str(raw_hnex);
+    size_t comp_idx = select_default_hnex_comp_idx(arch);
+    std::string eff_code = code_name.empty() ? "Universal" : code_name;
+    if (arch.mito_tga_trp && (code_name.empty() || code_name == "Universal")) {
+        eff_code = "Mold-Protozoan-mtDNA";
+    }
+    auto gcode = safe_genetic_code(eff_code);
+    hyphy::core::MaterializeOptions opts;
+    auto aln = arch.materialize_component(comp_idx, opts, gcode);
+    auto bubbles = hyphy::analyses::HorizonBubbleAnalyzer::analyze(arch, comp_idx, gcode.get());
+    nlohmann::json bubs_j = hyphy::analyses::HorizonBubbleAnalyzer::to_json(bubbles);
+
+    nlohmann::json hier_blk;
+    if (aln.hierarchical_meta) {
+        hier_blk = hyphy::analyses::HorizonBubbleAnalyzer::build_hierarchical_json_block(
+            *aln.hierarchical_meta, true, gcode.get(), &bubs_j, nullptr);
+    }
+
+    HnexWasmCache next;
+    next.valid = true;
+    next.raw_hnex = raw_hnex;
+    next.requested_code_name = code_name;
+    next.effective_code_name = eff_code;
+    next.active_comp_idx = comp_idx;
+    next.aligned_cds_fasta = serialize_alignment_cds_fasta(aln);
+    next.alignment = std::move(aln);
+    next.components_summary = build_squint_components_json(arch, comp_idx);
+    next.frameshifts_json = hier_blk.contains("frameshifts_repaired") ? hier_blk["frameshifts_repaired"] : nlohmann::json::array();
+    next.bubbles_json = hier_blk.contains("horizon_bubbles") ? hier_blk["horizon_bubbles"] : std::move(bubs_j);
+    g_hnex_cache = std::move(next);
+    return g_hnex_cache;
+}
+
+bool payload_matches_cached_hnex(const std::string& raw_payload) {
+    if (hyphy::core::HierarchicalArchive::is_hnex_text(raw_payload)) return true;
+    if (!g_hnex_cache.valid) return false;
+    if (raw_payload == g_hnex_cache.aligned_cds_fasta) return true;
+
+    // Normalize whitespace/newlines and check FASTA sequence alignment equality against cached .hnex materialization
+    std::istringstream iss(raw_payload);
+    std::string line, cur_name, cur_seq;
+    std::vector<std::pair<std::string, std::string>> recs;
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        if (line.empty()) continue;
+        if (line[0] == '>') {
+            if (!cur_name.empty()) {
+                recs.emplace_back(cur_name, cur_seq);
+                cur_seq.clear();
+            }
+            std::string hdr = line.substr(1);
+            size_t sp = 0;
+            while (sp < hdr.size() && std::isspace(static_cast<unsigned char>(hdr[sp]))) ++sp;
+            hdr = hdr.substr(sp);
+            size_t en = 0;
+            while (en < hdr.size() && !std::isspace(static_cast<unsigned char>(hdr[en]))) ++en;
+            cur_name = hdr.substr(0, en);
+        } else {
+            cur_seq += line;
+        }
+    }
+    if (!cur_name.empty()) recs.emplace_back(cur_name, cur_seq);
+    if (recs.size() != g_hnex_cache.alignment.sequences.size() || recs.empty()) return false;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        if (recs[i].first != g_hnex_cache.alignment.sequences[i].name ||
+            recs[i].second != g_hnex_cache.alignment.sequences[i].raw_seq) {
+            return false;
+        }
+    }
+    return true;
+}
 
 inline std::shared_ptr<const hyphy::core::GeneticCode> safe_genetic_code(const std::string& cname) {
     try {
@@ -112,6 +246,16 @@ std::vector<RawParsedSeq> parse_raw_sequences_preserving_gaps(const std::string&
         out.push_back(std::move(rec));
     };
 
+    // Detect SQUINT hierarchical .hnex archives directly before standard NEXUS/FASTA inspection
+    if (hyphy::core::HierarchicalArchive::is_hnex_text(raw_text)) {
+        const auto& hcache = ensure_hnex_wasm_cache(raw_text, g_hnex_cache.valid ? g_hnex_cache.requested_code_name : "Universal");
+        for (const auto& sq : hcache.alignment.sequences) {
+            finalize_record(sq.name, sq.raw_seq);
+        }
+        out_is_prealigned = (out.size() >= 2);
+        return out;
+    }
+
     // Inspect first non-whitespace, non-FASTA-comment line to detect NEXUS, PHYLIP, Stockholm, or bare Newick
     size_t p0 = 0;
     while (p0 < raw_text.size() && std::isspace(static_cast<unsigned char>(raw_text[p0]))) ++p0;
@@ -195,6 +339,7 @@ std::vector<RawParsedSeq> parse_raw_sequences_preserving_gaps(const std::string&
 }
 
 bool looks_unaligned_or_needs_stage0(const std::string& raw_text) {
+    if (hyphy::core::HierarchicalArchive::is_hnex_text(raw_text)) return false;
     bool is_prealigned = false;
     auto recs = parse_raw_sequences_preserving_gaps(raw_text, is_prealigned);
     return !is_prealigned;
@@ -549,6 +694,13 @@ const char* walrus_stage0_run(
         }
         std::string lbl = (dataset_label && dataset_label[0] != '\0') ? dataset_label : "DATASET";
         std::string cname = (code_name && code_name[0] != '\0') ? code_name : "Universal";
+        const bool input_is_hnex = hyphy::core::HierarchicalArchive::is_hnex_text(raw_seq);
+        if (input_is_hnex) {
+            const auto& hcache = ensure_hnex_wasm_cache(raw_seq, cname);
+            cname = hcache.effective_code_name;
+        } else {
+            g_hnex_cache = HnexWasmCache{};
+        }
         auto gcode = safe_genetic_code(cname);
 
         bool input_is_prealigned = false;
@@ -1084,8 +1236,14 @@ const char* walrus_stage0_run(
             {"genetic_code", cname},
             {"keep_pseudogenes", jsettings.keep_pseudogenes},
             {"elapsed_ms", elapsed_ms},
+            {"is_hnex", input_is_hnex && g_hnex_cache.valid},
             {"input_is_prealigned", input_is_prealigned},
-            {"alignment_mode", (input_is_prealigned && strip_gaps_realign == 0) ? "preserve_alignment" : "de_novo_unaligned"},
+            {"alignment_mode", (input_is_hnex && g_hnex_cache.valid)
+                                   ? "squint_hierarchical"
+                                   : ((input_is_prealigned && strip_gaps_realign == 0) ? "preserve_alignment" : "de_novo_unaligned")},
+            {"squint_components", (input_is_hnex && g_hnex_cache.valid) ? g_hnex_cache.components_summary : nlohmann::json::array()},
+            {"frameshifts_repaired", (input_is_hnex && g_hnex_cache.valid) ? g_hnex_cache.frameshifts_json : nlohmann::json::array()},
+            {"horizon_bubbles", (input_is_hnex && g_hnex_cache.valid) ? g_hnex_cache.bubbles_json : nlohmann::json::array()},
             {"thresholds", {
                 {"min_sense_codons", jsettings.min_sense_codons},
                 {"min_homology_z", safe_json_num(jsettings.min_homology_z)},
@@ -1106,7 +1264,9 @@ const char* walrus_stage0_run(
                 {"recommended_code", (best_alt_clean > active_code_clean) ? recommended_code : ""},
                 {"recommended_code_clean_count", best_alt_clean},
                 {"active_code_clean_count", active_code_clean},
-                {"embedded_tree_newick", extract_translated_embedded_newick(raw_seq)}
+                {"embedded_tree_newick", (input_is_hnex && g_hnex_cache.valid && !g_hnex_cache.alignment.embedded_tree_newick.empty())
+                                             ? g_hnex_cache.alignment.embedded_tree_newick
+                                             : extract_translated_embedded_newick(raw_seq)}
             }},
             {"code_compatibility", code_compat},
             {"taxa", taxa_json}
@@ -1141,8 +1301,96 @@ const char* walrus_stage1_run(
         }
         std::string lbl = (dataset_label && dataset_label[0] != '\0') ? dataset_label : "STAGE1_COHORT";
         std::string cname = (code_name && code_name[0] != '\0') ? code_name : "Universal";
+        const bool raw_is_hnex = hyphy::core::HierarchicalArchive::is_hnex_text(raw_seq);
+        const bool using_hnex = raw_is_hnex || payload_matches_cached_hnex(raw_seq);
+        if (using_hnex) {
+            const std::string& hsrc = raw_is_hnex ? raw_seq : g_hnex_cache.raw_hnex;
+            const auto& hcache = ensure_hnex_wasm_cache(hsrc, cname);
+            cname = hcache.effective_code_name;
+        } else {
+            g_hnex_cache = HnexWasmCache{};
+        }
         auto gcode = safe_genetic_code(cname);
 
+        struct FrameshiftRepairRecord {
+            size_t taxon_index = 0;
+            std::string taxon_name;
+            size_t split_codon = 0; // 1-based
+            size_t split_nt = 0;    // 1-based
+            int shift_bp = 1;       // 1 or 2 bp excised
+            std::string excised_nt;
+            size_t stops_before = 0;
+            std::string before_aa;
+            std::string after_aa;
+            std::string headline;
+            std::string explanation;
+        };
+        std::vector<FrameshiftRepairRecord> fs_repairs;
+        std::unordered_map<size_t, size_t> taxon_to_fs_idx;
+
+        hyphy::analyses::JointAlignSettings jsettings;
+        jsettings.quiet = true;
+        jsettings.enforce_admission_control = false;
+        jsettings.keep_pseudogenes = (keep_pseudogenes != 0);
+
+        hyphy::core::Alignment map_aln;
+        hyphy::core::Tree tree;
+        bool used_de_novo = false;
+        double initial_mg94_log_l = 0.0;
+        double stage1_mg94_log_l = 0.0;
+        double global_omega = 0.25;
+        std::vector<hyphy::core::Scalar> site_homology_posteriors;
+        std::vector<hyphy::analyses::WindowRealignmentSummary> windows;
+        std::vector<std::vector<hyphy::analyses::TransducerTaxonResult>> window_taxon_results;
+        size_t total_taxa_realigned = 0;
+        size_t total_codons_shifted = 0;
+
+        if (using_hnex && g_hnex_cache.valid) {
+            map_aln = g_hnex_cache.alignment;
+            if (map_aln.num_taxa < 3) {
+                throw std::runtime_error("Stage 1 requires at least 3 coding sequences.");
+            }
+            if (!map_aln.embedded_tree_newick.empty()) {
+                try {
+                    tree = hyphy::core::Tree::from_newick(map_aln.embedded_tree_newick);
+                } catch (...) {}
+            }
+            if (tree.nodes.empty()) {
+                hyphy::analyses::TreeEngineSettings tes;
+                tes.quiet = true;
+                hyphy::analyses::TreeEngine te(tes);
+                tree = te.run(map_aln).optimized_tree;
+            }
+            hyphy::core::LikelihoodEngine::reconcile_tree_leaf_names(tree, map_aln);
+            site_homology_posteriors =
+                (map_aln.site_homology_posteriors.size() == map_aln.num_codons)
+                    ? map_aln.site_homology_posteriors
+                    : std::vector<hyphy::core::Scalar>(map_aln.num_codons, 1.0);
+
+            hyphy::analyses::GTRFitter gtr_fitter(tree, map_aln);
+            auto gtr_fit = gtr_fitter.fit();
+            hyphy::core::MG94Parameters mg_params;
+            mg_params.theta_AC = gtr_fit.params.theta_AC;
+            mg_params.theta_AT = gtr_fit.params.theta_AT;
+            mg_params.theta_CG = gtr_fit.params.theta_CG;
+            mg_params.theta_CT = gtr_fit.params.theta_CT;
+            mg_params.theta_GT = gtr_fit.params.theta_GT;
+
+            hyphy::analyses::MG94Fitter mg_fitter(gtr_fit.tree, map_aln);
+            auto mg_fit = mg_fitter.fit_omega_and_scale(1.0, mg_params);
+            global_omega = mg_fit.x_opt(0);
+            tree = mg_fit.tree;
+            initial_mg94_log_l = mg_fit.log_likelihood;
+            stage1_mg94_log_l = initial_mg94_log_l;
+
+            auto raw_wins = hyphy::analyses::JointAlignEngine::detect_indel_windows(
+                map_aln, jsettings.window_flank_codons, jsettings.max_window_codons);
+            for (const auto& rw : raw_wins) {
+                hyphy::analyses::WindowRealignmentSummary ws;
+                ws.window = rw;
+                windows.push_back(ws);
+            }
+        } else {
         bool input_is_prealigned = false;
         auto raw_recs = parse_raw_sequences_preserving_gaps(raw_seq, input_is_prealigned);
         if (raw_recs.size() < 3) {
@@ -1186,22 +1434,6 @@ const char* walrus_stage1_run(
 
         // 1. Detect and repair any 1-bp / 2-bp mid-gene reading-frame shifts in sequences that have internal stops in Frame +0
         //    (e.g., sequences force-admitted by the user from Stage 0).
-        struct FrameshiftRepairRecord {
-            size_t taxon_index = 0;
-            std::string taxon_name;
-            size_t split_codon = 0; // 1-based
-            size_t split_nt = 0;    // 1-based
-            int shift_bp = 1;       // 1 or 2 bp excised
-            std::string excised_nt;
-            size_t stops_before = 0;
-            std::string before_aa;
-            std::string after_aa;
-            std::string headline;
-            std::string explanation;
-        };
-        std::vector<FrameshiftRepairRecord> fs_repairs;
-        std::unordered_map<size_t, size_t> taxon_to_fs_idx;
-
         std::vector<std::string> clean_ungapped(raw_recs.size());
         for (size_t t = 0; t < raw_recs.size(); ++t) {
             auto fa0 = analyze_single_reading_frame(raw_recs[t].ungapped_nt, 0, false, *gcode);
@@ -1287,14 +1519,7 @@ const char* walrus_stage1_run(
         }
 
         // 2. Build codon alignment & phylogenetic tree (either preserving pre-aligned input or running de novo Pair-HMM + POA)
-        hyphy::analyses::JointAlignSettings jsettings;
-        jsettings.quiet = true;
-        jsettings.enforce_admission_control = false;
-        jsettings.keep_pseudogenes = (keep_pseudogenes != 0);
-
-        hyphy::core::Alignment map_aln;
-        hyphy::core::Tree tree;
-        bool used_de_novo = (!input_is_prealigned || force_de_novo_realign != 0 || !fs_repairs.empty());
+        used_de_novo = (!input_is_prealigned || force_de_novo_realign != 0 || !fs_repairs.empty());
 
         if (!used_de_novo) {
             const std::string vpath = "/tmp/walrus_stage1_in.fa";
@@ -1334,14 +1559,7 @@ const char* walrus_stage1_run(
         hyphy::core::LikelihoodEngine::reconcile_tree_leaf_names(tree, map_aln);
 
         // 3. Fit initial MG94 model & optionally run Stage 1 Inside-Outside EM Window Realignment
-        double initial_mg94_log_l = 0.0;
-        double stage1_mg94_log_l = 0.0;
-        double global_omega = 0.25;
-        std::vector<hyphy::core::Scalar> site_homology_posteriors(map_aln.num_codons, 1.0);
-        std::vector<hyphy::analyses::WindowRealignmentSummary> windows;
-        std::vector<std::vector<hyphy::analyses::TransducerTaxonResult>> window_taxon_results;
-        size_t total_taxa_realigned = 0;
-        size_t total_codons_shifted = 0;
+        site_homology_posteriors.assign(map_aln.num_codons, 1.0);
 
         {
             hyphy::analyses::GTRFitter gtr_fitter(tree, map_aln);
@@ -1401,6 +1619,7 @@ const char* walrus_stage1_run(
                 }
             }
         }
+        } // end else (!using_hnex)
 
         // 4. Compute per-column consensus, gap fraction, AA conservation, and per-taxon alignment telemetry
         size_t N = map_aln.num_taxa;
@@ -1719,8 +1938,21 @@ const char* walrus_stage1_run(
                 {"aligned_aa_fasta", aligned_aa_fasta.str()}
             }},
             {"events", events_json},
-            {"taxa", taxa_json}
+            {"taxa", taxa_json},
+            {"is_hnex", using_hnex && g_hnex_cache.valid}
         };
+
+        if (using_hnex && g_hnex_cache.valid) {
+            out_j["alignment_mode"] = "squint_hierarchical";
+            out_j["exports"]["aligned_hnex"] = g_hnex_cache.raw_hnex;
+            out_j["squint_components"] = g_hnex_cache.components_summary;
+            out_j["frameshifts_repaired"] = g_hnex_cache.frameshifts_json;
+            out_j["horizon_bubbles"] = g_hnex_cache.bubbles_json;
+            if (map_aln.hierarchical_meta) {
+                out_j["hierarchical"] = hyphy::analyses::HorizonBubbleAnalyzer::build_hierarchical_json_block(
+                    *map_aln.hierarchical_meta, true, gcode.get(), &g_hnex_cache.bubbles_json, nullptr);
+            }
+        }
 
         g_last_stage1_json = out_j.dump();
         return g_last_stage1_json.c_str();
@@ -1752,6 +1984,15 @@ const char* walrus_stage2_run(
         std::string nwk_in = tree_newick_in ? tree_newick_in : "";
         std::string lbl = (dataset_label && dataset_label[0] != '\0') ? dataset_label : "STAGE2_COHORT";
         std::string cname = (code_name && code_name[0] != '\0') ? code_name : "Universal";
+        const bool raw_is_hnex = hyphy::core::HierarchicalArchive::is_hnex_text(raw_seq);
+        const bool using_hnex = raw_is_hnex || payload_matches_cached_hnex(raw_seq);
+        if (using_hnex) {
+            const std::string& hsrc = raw_is_hnex ? raw_seq : g_hnex_cache.raw_hnex;
+            const auto& hcache = ensure_hnex_wasm_cache(hsrc, cname);
+            cname = hcache.effective_code_name;
+        } else {
+            g_hnex_cache = HnexWasmCache{};
+        }
         auto gcode = safe_genetic_code(cname);
 
         // 1. Load codon alignment (or build de novo if unaligned input was passed directly)
@@ -1759,6 +2000,36 @@ const char* walrus_stage2_run(
         hyphy::core::Tree work_tree;
         std::string tree_source = "inferred_nj_spr";
 
+        bool loaded_aligned = false;
+        if (using_hnex && g_hnex_cache.valid) {
+            map_aln = g_hnex_cache.alignment;
+            loaded_aligned = true;
+            if (!nwk_in.empty()) {
+                try {
+                    work_tree = hyphy::core::Tree::from_newick(nwk_in);
+                    tree_source = "stage1_or_user_tree";
+                } catch (...) {
+                    nwk_in.clear();
+                }
+            }
+            if (nwk_in.empty()) {
+                std::string emb_nwk = map_aln.embedded_tree_newick;
+                if (!emb_nwk.empty()) {
+                    try {
+                        work_tree = hyphy::core::Tree::from_newick(emb_nwk);
+                        tree_source = "embedded_in_alignment";
+                    } catch (...) {
+                        work_tree = hyphy::core::Tree{};
+                    }
+                }
+                if (work_tree.nodes.empty()) {
+                    hyphy::analyses::TreeEngineSettings tes;
+                    tes.quiet = true;
+                    hyphy::analyses::TreeEngine te(tes);
+                    work_tree = te.run(map_aln).optimized_tree;
+                }
+            }
+        } else {
         size_t p0 = 0;
         while (p0 < raw_seq.size() && std::isspace(static_cast<unsigned char>(raw_seq[p0]))) ++p0;
         const bool is_nexus = (p0 < raw_seq.size() && raw_seq[p0] == '#');
@@ -1769,7 +2040,6 @@ const char* walrus_stage2_run(
             vf << raw_seq;
         }
 
-        bool loaded_aligned = false;
         if (!looks_unaligned_or_needs_stage0(raw_seq)) {
             try {
                 map_aln = hyphy::core::Alignment::load(vpath, gcode);
@@ -1818,6 +2088,7 @@ const char* walrus_stage2_run(
                 }
             }
         }
+        } // end else (!using_hnex)
 
         apply_nexus_translate_to_tree(work_tree, raw_seq);
         hyphy::core::LikelihoodEngine::reconcile_tree_leaf_names(work_tree, map_aln);
@@ -1881,6 +2152,7 @@ const char* walrus_stage2_run(
         hyphy::analyses::JointAlignSettings jsettings;
         jsettings.quiet = true;
         jsettings.enable_coupled_topology_search = (enable_coupled_spr != 0);
+        jsettings.skip_window_realignment = using_hnex;
 
         if (enable_coupled_spr != 0 && N >= 5) {
             auto raw_wins = hyphy::analyses::JointAlignEngine::detect_indel_windows(
@@ -2629,6 +2901,7 @@ const char* walrus_stage2_run(
             }},
             {"nodes", nodes_json},
             {"events", events_json},
+            {"is_hnex", using_hnex && g_hnex_cache.valid},
             {"exports", {
                 {"tree_newick", work_tree.to_newick()},
                 {"partitioned_nexus", part_nexus.str()}
@@ -2697,12 +2970,14 @@ const char* walrus_stage3_run(
             return g_last_stage3_json.c_str();
         }
 
-        const bool is_nexus = (p0 < raw_seq.size() && raw_seq[p0] == '#');
-        const std::string vpath = is_nexus ? "/tmp/walrus_stage3_in.nex" : "/tmp/walrus_stage3_in.fa";
-        ScopedTempFile tmp_guard(vpath);
-        {
-            std::ofstream vf(vpath, std::ios::binary | std::ios::trunc);
-            vf << raw_seq;
+        const bool raw_is_hnex = hyphy::core::HierarchicalArchive::is_hnex_text(raw_seq);
+        const bool using_hnex = raw_is_hnex || payload_matches_cached_hnex(raw_seq);
+        if (using_hnex) {
+            const std::string& hsrc = raw_is_hnex ? raw_seq : g_hnex_cache.raw_hnex;
+            const auto& hcache = ensure_hnex_wasm_cache(hsrc, cname);
+            cname = hcache.effective_code_name;
+        } else {
+            g_hnex_cache = HnexWasmCache{};
         }
 
         auto gcode = safe_genetic_code(cname);
@@ -2716,12 +2991,16 @@ const char* walrus_stage3_run(
         std::optional<hyphy::core::Tree> opt_tree = std::nullopt;
         std::string effective_nwk = nwk_in;
         if (effective_nwk.empty()) {
-            effective_nwk = extract_translated_embedded_newick(raw_seq);
+            if (using_hnex && g_hnex_cache.valid) {
+                effective_nwk = g_hnex_cache.alignment.embedded_tree_newick;
+            } else {
+                effective_nwk = extract_translated_embedded_newick(raw_seq);
+            }
         }
         if (!effective_nwk.empty()) {
             try {
                 hyphy::core::Tree ut = hyphy::core::Tree::from_newick(effective_nwk);
-                apply_nexus_translate_to_tree(ut, raw_seq);
+                if (!using_hnex) apply_nexus_translate_to_tree(ut, raw_seq);
                 for (const auto& nd : ut.nodes) {
                     if (!nd.model_tag.empty()) {
                         settings.foreground_tag = nd.model_tag;
@@ -2738,23 +3017,36 @@ const char* walrus_stage3_run(
         hyphy::analyses::CharacterizeEngine engine(settings);
         hyphy::analyses::CharacterizeResult res;
 
-        if (looks_unaligned_or_needs_stage0(raw_seq)) {
-            auto seqs = hyphy::analyses::JointAlignEngine::load_unaligned_fasta(vpath, gcode);
-            res = engine.run_from_unaligned(seqs, gcode, opt_tree);
+        if (using_hnex && g_hnex_cache.valid) {
+            hyphy::core::Alignment aln = g_hnex_cache.alignment;
+            if (!effective_nwk.empty()) aln.embedded_tree_newick = effective_nwk;
+            res = engine.run_from_alignment(aln, opt_tree);
         } else {
-            std::optional<hyphy::core::Alignment> loaded_aln = std::nullopt;
-            try {
-                hyphy::core::Alignment aln = hyphy::core::Alignment::load(vpath, gcode);
-                if (!effective_nwk.empty()) aln.embedded_tree_newick = effective_nwk;
-                loaded_aln = std::move(aln);
-            } catch (...) {
-                loaded_aln = std::nullopt;
+            const bool is_nexus = (p0 < raw_seq.size() && raw_seq[p0] == '#');
+            const std::string vpath = is_nexus ? "/tmp/walrus_stage3_in.nex" : "/tmp/walrus_stage3_in.fa";
+            ScopedTempFile tmp_guard(vpath);
+            {
+                std::ofstream vf(vpath, std::ios::binary | std::ios::trunc);
+                vf << raw_seq;
             }
-            if (loaded_aln.has_value()) {
-                res = engine.run_from_alignment(*loaded_aln, opt_tree);
-            } else {
+            if (looks_unaligned_or_needs_stage0(raw_seq)) {
                 auto seqs = hyphy::analyses::JointAlignEngine::load_unaligned_fasta(vpath, gcode);
                 res = engine.run_from_unaligned(seqs, gcode, opt_tree);
+            } else {
+                std::optional<hyphy::core::Alignment> loaded_aln = std::nullopt;
+                try {
+                    hyphy::core::Alignment aln = hyphy::core::Alignment::load(vpath, gcode);
+                    if (!effective_nwk.empty()) aln.embedded_tree_newick = effective_nwk;
+                    loaded_aln = std::move(aln);
+                } catch (...) {
+                    loaded_aln = std::nullopt;
+                }
+                if (loaded_aln.has_value()) {
+                    res = engine.run_from_alignment(*loaded_aln, opt_tree);
+                } else {
+                    auto seqs = hyphy::analyses::JointAlignEngine::load_unaligned_fasta(vpath, gcode);
+                    res = engine.run_from_unaligned(seqs, gcode, opt_tree);
+                }
             }
         }
 
@@ -2936,6 +3228,20 @@ const char* walrus_ping_run(const char* seq_content, const char* dataset_label, 
             g_last_html_report = hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(raw_seq, lbl);
             return g_last_html_report.c_str();
         }
+
+        if (hyphy::core::HierarchicalArchive::is_hnex_text(raw_seq)) {
+            const auto& hcache = ensure_hnex_wasm_cache(raw_seq, cname);
+            hyphy::analyses::CharacterizeSettings settings;
+            settings.quiet = false;
+            settings.genetic_code_name = hcache.effective_code_name;
+            settings.keep_pseudogenes = (keep_pseudogenes != 0);
+            hyphy::analyses::CharacterizeEngine engine(settings);
+            auto res = engine.run_from_alignment(hcache.alignment);
+            g_last_json_report = hyphy::analyses::CharacterizeEngine::to_json(res);
+            g_last_html_report = hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(g_last_json_report, lbl);
+            return g_last_html_report.c_str();
+        }
+        g_hnex_cache = HnexWasmCache{};
 
         // Write input payload to Emscripten MEMFS virtual file
         const bool is_nexus = (p0 < raw_seq.size() && raw_seq[p0] == '#');

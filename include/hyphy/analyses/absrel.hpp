@@ -186,7 +186,7 @@ public:
         size_t num_patterns = aln.patterns.size();
         pattern_weights_vec.resize(num_patterns);
         for (size_t p = 0; p < num_patterns; ++p) {
-            pattern_weights_vec(p) = aln.patterns[p].weight;
+            pattern_weights_vec(p) = LikelihoodEngine::pattern_weight(aln.patterns[p]);
         }
 
         auto sel = tree.select_branches(settings.test_branches, "", {}, false);
@@ -1175,7 +1175,7 @@ public:
                 for (size_t b = 0; b < B; ++b) {
                     size_t p = p_start + b;
                     if (ws.likelihood(b) > 0.0) {
-                        scale_offsets[p] = aln.patterns[p].weight * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
+                        scale_offsets[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
                     }
                 }
             }
@@ -2151,7 +2151,7 @@ public:
                     for (size_t b = 0; b < B; ++b) {
                         size_t p = p_start + b;
                         if (ws.likelihood(b) > 0.0) {
-                            scale_offsets[p] = aln.patterns[p].weight * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
+                            scale_offsets[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
                         }
                     }
                 }
@@ -2411,8 +2411,8 @@ public:
                                 size_t p = p_start + b;
                                 Scalar L = ws.likelihood(b);
                                 if (L > 0.0) {
-                                    pattern_ll[p] = abs.aln.patterns[p].weight * ws.log_likelihood(b);
-                                    inv_L_row(b) = abs.aln.patterns[p].weight / L;
+                                    pattern_ll[p] = LikelihoodEngine::pattern_weight(abs.aln.patterns[p]) * ws.log_likelihood(b);
+                                    inv_L_row(b) = LikelihoodEngine::pattern_weight(abs.aln.patterns[p]) / L;
                                 } else {
                                     inv_L_row(b) = 0.0;
                                 }
@@ -2676,10 +2676,10 @@ public:
                                     size_t p = p_start + static_cast<size_t>(b);
                                     Scalar L = ws.likelihood(b);
                                     if (L > 0.0) {
-                                        pattern_ll[p] = abs.aln.patterns[p].weight * ws.log_likelihood(b);
-                                        inv_L_vec(b) = abs.aln.patterns[p].weight / L;
+                                        pattern_ll[p] = LikelihoodEngine::pattern_weight(abs.aln.patterns[p]) * ws.log_likelihood(b);
+                                        inv_L_vec(b) = LikelihoodEngine::pattern_weight(abs.aln.patterns[p]) / L;
                                     } else {
-                                        pattern_ll[p] = abs.aln.patterns[p].weight * (-1e20);
+                                        pattern_ll[p] = LikelihoodEngine::pattern_weight(abs.aln.patterns[p]) * (-1e20);
                                         inv_L_vec(b) = 0.0;
                                     }
                                 }
@@ -3058,7 +3058,7 @@ public:
                     for (size_t b = 0; b < B; ++b) {
                         size_t p = p_start + b;
                         if (ws.likelihood(b) > 0.0) {
-                            scale_offsets[p] = aln.patterns[p].weight * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
+                            scale_offsets[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
                         }
                     }
                 }

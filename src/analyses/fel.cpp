@@ -5,6 +5,7 @@
 #include "hyphy/analyses/fel.hpp"
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/provenance.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
 
 namespace hyphy::analyses {
 
@@ -300,6 +301,7 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
         table.add_column("mean_substitution_surprise", {"number", "Mean Shannon self-information (-log2 P) of substitutions at this site", "bits"}, col_surprise);
         table.add_column("mean_substitution_branch_length", {"number", "Mean length of branches where substitutions occurred at this site", "substitutions/site"}, col_mut_bl);
         table.add_column("substitution_history", {"string", "Formatted substitution history summary (AA changes, hit counts, surprise)"}, col_history);
+        append_hierarchical_site_columns(table, aln);
         j["site_results"] = table.to_json();
 
         // Compressed substitutions mapping (HyPhy 2.5 datamonkey / hyphy-vision parity)

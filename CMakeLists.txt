@@ -185,8 +185,10 @@ if(HYPHY3_PCH)
     target_precompile_headers(hyphy3_pch_pic PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>")
 endif()
 
-# Out-of-line JSON emitters (src/analyses/*.cpp) + out-of-line embedded viewer assets.
+# Out-of-line JSON emitters (src/analyses/*.cpp), out-of-line hierarchical .hdb SQLite adapter,
+# and out-of-line embedded viewer assets.
 add_library(hyphy3_emitters STATIC
+    src/core/hierarchical_hdb.cpp
     src/analyses/absrel.cpp
     src/analyses/busted.cpp
     src/analyses/contrast_fel.cpp
@@ -212,6 +214,34 @@ set_target_properties(hyphy3_emitters PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(HYPHY3_PCH)
     target_link_libraries(hyphy3_emitters PRIVATE hyphy3_pch_pic)
     target_precompile_headers(hyphy3_emitters REUSE_FROM hyphy3_pch_pic)
+endif()
+
+# Native Tier-2 SQLite (.hdb) archive reader, strictly isolated inside hyphy3_emitters
+# so hyphy3_core and src/pch.hpp remain 100% SQLite-free.
+set(HYPHY3_ENABLE_SQLITE "AUTO" CACHE STRING "Enable native .hdb SQLite support (AUTO|ON|OFF)")
+set_property(CACHE HYPHY3_ENABLE_SQLITE PROPERTY STRINGS AUTO ON OFF)
+if(EMSCRIPTEN)
+    set(HYPHY3_ENABLE_SQLITE "OFF" CACHE STRING "Disabled under Emscripten" FORCE)
+endif()
+if(NOT EMSCRIPTEN AND NOT "${HYPHY3_ENABLE_SQLITE}" STREQUAL "OFF")
+    if("${HYPHY3_ENABLE_SQLITE}" STREQUAL "AUTO" AND DEFINED SKBUILD)
+        message(STATUS "Wheel build (SKBUILD): keeping .hdb SQLite disabled by default (.hnex active)")
+    else()
+        find_package(SQLite3 QUIET)
+        if(SQLite3_FOUND)
+            message(STATUS "SQLite3 found (${SQLite3_VERSION}): enabling native .hdb hierarchical archives")
+            if(TARGET SQLite3::SQLite3)
+                target_link_libraries(hyphy3_emitters PRIVATE SQLite3::SQLite3)
+            else()
+                target_link_libraries(hyphy3_emitters PRIVATE SQLite::SQLite3)
+            endif()
+            target_compile_definitions(hyphy3_emitters PUBLIC HYPHY3_HAS_SQLITE=1)
+        elseif("${HYPHY3_ENABLE_SQLITE}" STREQUAL "ON")
+            message(FATAL_ERROR "HYPHY3_ENABLE_SQLITE=ON requested, but SQLite3 development files were not found.")
+        else()
+            message(STATUS "SQLite3 not found: .hdb support disabled (.hnex remains active)")
+        endif()
+    endif()
 endif()
 
 # Shared ExpCM & per-site optimizer objects compiled once across CLI + tests.
@@ -334,6 +364,10 @@ if(HYPHY3_BUILD_TESTS)
     add_executable(hyphy_characterize_test tests/test_characterize.cpp)
     list(APPEND _hyphy3_test_targets hyphy_characterize_test)
     add_test(NAME CharacterizeTest COMMAND hyphy_characterize_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_hierarchical_test tests/test_hierarchical_alignment.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_hierarchical_test)
+    add_test(NAME HierarchicalAlignmentTest COMMAND hyphy_hierarchical_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(hyphy_expcm_test tests/test_expcm.cpp)
     list(APPEND _hyphy3_test_targets hyphy_expcm_test)

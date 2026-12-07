@@ -95,6 +95,7 @@ struct FELSettings {
     bool full_model = true;
     bool srv = true;
     bool compute_ancestral_subs = true;
+    bool weight_homology = false;
     std::string test_branches = "All"; // "All", "Internal", "Leaves", "Unlabeled", or tag/comma-separated names
     std::string test_branch_regex = ""; // Optional regex to match branch names
     std::vector<std::string> test_branch_names = {}; // Optional explicit branch names
@@ -903,6 +904,15 @@ public:
             site_results[s] = pattern_results[p_idx];
             site_results[s].site_index = s;
             site_results[s].subs.site_index = s;
+            if (settings.weight_homology && s < aln.site_homology_posteriors.size()) {
+                const Scalar ws = LikelihoodEngine::effective_site_weight(aln, s, true);
+                if (ws < 1.0) {
+                    site_results[s].lrt *= ws;
+                    site_results[s].p_value = (site_results[s].lrt > 0.0)
+                        ? hyphy::core::stats::chi2_p_value(site_results[s].lrt, 1.0)
+                        : 1.0;
+                }
+            }
         }
         return site_results;
     }

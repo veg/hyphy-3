@@ -75,6 +75,7 @@ public:
     std::vector<bool> is_test_branch;
     size_t num_tested = 0;
     size_t num_background = 0;
+    bool weight_homology = false;
 
     // Precomputed ω=0 and ω=1 eigensystems + linear syn/nonsyn scaling factors
     MG94Matrix mg_omega0;
@@ -837,6 +838,16 @@ public:
             size_t p_idx = aln.site_to_pattern[s];
             site_results[s] = pattern_results[p_idx];
             site_results[s].site_index = s;
+            if (weight_homology && s < aln.site_homology_posteriors.size()) {
+                const Scalar ws = LikelihoodEngine::effective_site_weight(aln, s, true);
+                if (ws < 1.0) {
+                    site_results[s].lrt *= ws;
+                    site_results[s].p_value = (site_results[s].lrt > 0.0)
+                        ? ((2.0 / 3.0) * (0.45 * std::erfc(std::sqrt(site_results[s].lrt / 2.0)) +
+                                          0.55 * std::exp(-site_results[s].lrt / 2.0)))
+                        : (2.0 / 3.0);
+                }
+            }
         }
 
         return site_results;

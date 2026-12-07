@@ -5,6 +5,7 @@
 #include "hyphy/analyses/meme.hpp"
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/provenance.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
 
 namespace hyphy::analyses {
 
@@ -277,6 +278,7 @@ nlohmann::json MEMEAnalyzer::to_modern_json(const Provenance& prov) const {
         table.add_column("synonymous_substitutions", {"integer", "Count of synonymous substitutions at this site"}, col_syn);
         table.add_column("nonsynonymous_substitutions", {"integer", "Count of non-synonymous substitutions at this site"}, col_nonsyn);
         table.add_column("branch_ebf", {"object", "Map of branch names to Empirical Bayes Factors (EBF >= 1.0) under positive selection"}, col_branch_ebf);
+        append_hierarchical_site_columns(table, aln);
         j["site_results"] = table.to_json();
 
         // Substitution events block (Root level)

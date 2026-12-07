@@ -59,7 +59,8 @@
         "sequences": { "type": "integer" },
         "codon_sites": { "type": "integer" },
         "nucleotide_sites": { "type": "integer" },
-        "taxa": { "type": "array", "items": { "type": "string" } }
+        "taxa": { "type": "array", "items": { "type": "string" } },
+        "partitions": { "type": "array" }
       }
     },
     "phylogeny": {
@@ -195,7 +196,11 @@
             "p_value": { "type": "array", "items": { "type": ["number", "null"] } },
             "q_value": { "type": "array", "items": { "type": ["number", "null"] } },
             "contrast_tag": { "type": "array", "items": { "type": "string" } },
-            "substitutions": { "type": "array", "items": { "type": "string" } }
+            "substitutions": { "type": "array", "items": { "type": "string" } },
+            "homology_posterior": { "type": "array", "items": { "type": ["number", "null"] } },
+            "component_column": { "type": "array", "items": { "type": "integer" } },
+            "column_scale": { "type": "array", "items": { "type": "string" } },
+            "owner_clade": { "type": "array", "items": { "type": "string" } }
           },
           "patternProperties": {
             "^beta_": { "type": "array", "items": { "type": ["number", "null"] } },
@@ -205,6 +210,8 @@
           }
         }
       }
-    }
+    },
+    "hierarchical": { "type": "object" },
+    "components": { "type": "array" }
   }
 }

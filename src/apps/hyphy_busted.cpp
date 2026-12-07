@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/busted.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -181,9 +182,49 @@ int run_busted(int argc, char* argv[]) {
     std::string cli_cmd = join_cli_command(argc, argv);
 
     LoadedCodonDataset ds;
-    if (!load_codon_dataset(cli, ds, true)) {
+    std::shared_ptr<const HierarchicalArchive> h_arch;
+    size_t h_comp_idx = 0;
+    if (!load_codon_dataset(cli, ds, true, false, &h_arch, &h_comp_idx)) {
         return 1;
     }
+
+    if (h_arch && h_arch->components.size() > 1 && cli.component_id < 0) {
+        std::shared_ptr<const GeneticCode> explicit_gc =
+            cli.code_explicitly_set ? GeneticCode::from_name(cli.code_name) : nullptr;
+        auto end_pre = std::chrono::high_resolution_clock::now();
+        double pre_sec = std::chrono::duration<double>(end_pre - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, pre_sec);
+        nlohmann::json out_j = run_multi_component_hierarchical(
+            *h_arch, cli, explicit_gc, [&](size_t ci, const LoadedCodonDataset& cds) {
+                if (should_run_stratified(h_arch.get(), ci, cli)) {
+                    return run_hierarchical_busted(*h_arch, ci, cds, cli, settings, prov);
+                }
+                auto ba = BUSTEDAnalyzer::create_and_fit(cds.tree, cds.aln);
+                ba.select_branch_partitions(settings.test_branches, settings.comparison_branches,
+                                            settings.phenotype_mode || settings.relax_mode);
+                auto br = ba.run(settings, false, false);
+                nlohmann::json cj = ba.to_json(br, cli.json_format, prov);
+                if (cli.json_format == JSONFormat::ModernV3 && cds.aln.hierarchical_meta) {
+                    attach_hierarchical_json_blocks(cj, *cds.aln.hierarchical_meta, cli.include_bubbles, cds.gcode.get());
+                }
+                return cj;
+            });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (should_run_stratified(h_arch.get(), h_comp_idx, cli)) {
+        Provenance prov0 = build_cli_provenance(cli, cli_cmd, start_iso, 0.0);
+        BUSTEDResult prim_res;
+        nlohmann::json out_j = run_hierarchical_busted(
+            *h_arch, h_comp_idx, ds, cli, settings, prov0, &prim_res);
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        if (cli.json_format == JSONFormat::ModernV3 && out_j.contains("provenance")) {
+            out_j["provenance"] = build_cli_provenance(cli, cli_cmd, start_iso, total_sec).to_json();
+        }
+        return write_cli_json_and_html(cli, out_j) ? (prim_res.is_failed ? 1 : 0) : 1;
+    }
+
     auto& code = ds.gcode;
     auto& aln = ds.aln;
     auto& tree = ds.tree;
@@ -504,19 +545,17 @@ int run_busted(int argc, char* argv[]) {
 
     // Save JSON output (and optional HTML)
     try {
-        analyzer.save_json(cli.output_file, res, cli.json_format, prov);
-        std::string fmt_desc = (cli.json_format == JSONFormat::Legacy) ? "Legacy Datamonkey JSON" : "Modern HyPhy v3.0 JSON";
-        std::cout << Console::success("✔") << " " << Console::bold("Saved " + fmt_desc + " report to: ")
-                  << Console::brand(cli.output_file) << "\n\n";
+        nlohmann::json out_j = analyzer.to_json(res, cli.json_format, prov);
+        if (cli.json_format == JSONFormat::ModernV3 && analyzer.aln.hierarchical_meta != nullptr) {
+            attach_hierarchical_json_blocks(out_j, *analyzer.aln.hierarchical_meta, cli.include_bubbles, code.get());
+        }
+        if (!write_cli_json_and_html(cli, out_j)) {
+            return 1;
+        }
         if (!res.settings.output_filtered_alignment.empty()) {
             std::cout << Console::success("✔") << " " << Console::bold("Saved BUSTED-E error-filtered alignment ("
                       + std::to_string(res.flagged_error_events.size()) + " masked branch-sites) to: ")
                       << Console::brand(res.settings.output_filtered_alignment) << "\n\n";
-        }
-        if (!cli.html_file.empty()) {
-            hyphy::report::write_html_report(cli.output_file, cli.html_file);
-            std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
-                      << Console::brand(cli.html_file) << "\n\n";
         }
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: Failed to write output: ") << e.what() << "\n";

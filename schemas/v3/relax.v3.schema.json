@@ -122,6 +122,8 @@
         "columns": { "type": "object" },
         "data": { "type": "object" }
       }
-    }
+    },
+    "hierarchical": { "type": "object" },
+    "components": { "type": "array" }
   }
 }

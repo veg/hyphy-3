@@ -1,6 +1,7 @@
 #include "hyphy/core/types.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/analyses/relax.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -205,9 +206,47 @@ int run_relax(int argc, char* argv[]) {
     std::string cli_cmd = join_cli_command(argc, argv);
 
     LoadedCodonDataset ds;
-    if (!load_codon_dataset(cli, ds, false)) {
+    std::shared_ptr<const HierarchicalArchive> h_arch;
+    size_t h_comp_idx = 0;
+    if (!load_codon_dataset(cli, ds, false, false, &h_arch, &h_comp_idx)) {
         return 1;
     }
+
+    if (h_arch && h_arch->components.size() > 1 && cli.component_id < 0) {
+        std::shared_ptr<const GeneticCode> explicit_gc =
+            cli.code_explicitly_set ? GeneticCode::from_name(cli.code_name) : nullptr;
+        auto end_pre = std::chrono::high_resolution_clock::now();
+        double pre_sec = std::chrono::duration<double>(end_pre - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, pre_sec);
+        nlohmann::json out_j = run_multi_component_hierarchical(
+            *h_arch, cli, explicit_gc, [&](size_t ci, const LoadedCodonDataset& cds) {
+                if (should_run_stratified(h_arch.get(), ci, cli)) {
+                    return run_hierarchical_relax(*h_arch, ci, cds, cli, settings, prov);
+                }
+                auto cr = RELAXAnalyzer::create(cds.tree, cds.aln, settings);
+                auto cres = cr.run(nullptr, false, false);
+                nlohmann::json cj = cres.to_json(cds.tree, cds.aln, cli.json_format, prov);
+                if (cli.json_format == JSONFormat::ModernV3 && cds.aln.hierarchical_meta) {
+                    attach_hierarchical_json_blocks(cj, *cds.aln.hierarchical_meta, cli.include_bubbles, cds.gcode.get());
+                }
+                return cj;
+            });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (should_run_stratified(h_arch.get(), h_comp_idx, cli)) {
+        Provenance prov0 = build_cli_provenance(cli, cli_cmd, start_iso, 0.0);
+        RELAXResult prim_res;
+        nlohmann::json out_j = run_hierarchical_relax(
+            *h_arch, h_comp_idx, ds, cli, settings, prov0, &prim_res);
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        if (cli.json_format == JSONFormat::ModernV3 && out_j.contains("provenance")) {
+            out_j["provenance"] = build_cli_provenance(cli, cli_cmd, start_iso, total_sec).to_json();
+        }
+        return write_cli_json_and_html(cli, out_j) ? (prim_res.is_failed ? 1 : 0) : 1;
+    }
+
     auto& code = ds.gcode;
     auto& aln = ds.aln;
     auto& tree = ds.tree;
@@ -329,14 +368,12 @@ int run_relax(int argc, char* argv[]) {
 
     // Save JSON (and optional HTML) before printing final tables/summary
     try {
-        res.save_json(cli.output_file, tree, aln, cli.json_format, prov);
-        std::string fmt_desc = (cli.json_format == JSONFormat::Legacy) ? "Legacy Datamonkey JSON" : "Modern HyPhy v3.0 JSON";
-        std::cout << Console::success("✔") << " " << Console::bold("Saved " + fmt_desc + " report to: ")
-                  << Console::brand(cli.output_file) << "\n\n";
-        if (!cli.html_file.empty()) {
-            hyphy::report::write_html_report(cli.output_file, cli.html_file);
-            std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
-                      << Console::brand(cli.html_file) << "\n\n";
+        nlohmann::json out_j = res.to_json(tree, aln, cli.json_format, prov);
+        if (cli.json_format == JSONFormat::ModernV3 && aln.hierarchical_meta != nullptr) {
+            attach_hierarchical_json_blocks(out_j, *aln.hierarchical_meta, cli.include_bubbles, code.get());
+        }
+        if (!write_cli_json_and_html(cli, out_j)) {
+            return 1;
         }
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: Failed to write output: ") << e.what() << "\n";

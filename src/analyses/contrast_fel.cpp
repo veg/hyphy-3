@@ -2,6 +2,7 @@
 #include "hyphy/analyses/contrast_fel.hpp"
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/provenance.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
 
 namespace hyphy::analyses {
 
@@ -187,6 +188,7 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
                                  col_pw_padj[pw_idx]);
             }
         }
+        append_hierarchical_site_columns(table, aln);
         j["site_results"] = table.to_json();
 
         return j;

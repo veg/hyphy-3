@@ -1,4 +1,5 @@
 #include "hyphy/analyses/characterize.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/core/console.hpp"
 #include <filesystem>
@@ -72,6 +73,7 @@ int run_characterize(int argc, char* argv[])
     std::string out_tree_path;
     std::string code_name = "Universal";
     CharacterizeSettings settings;
+    CommonCLIOptions h_opts;
     int num_threads = 0;
     bool no_html = false;
     bool html_explicit = false;
@@ -115,6 +117,8 @@ int run_characterize(int argc, char* argv[])
         } else if (arg == "--code" && i + 1 < argc) {
             code_name = argv[++i];
             settings.genetic_code_name = code_name;
+            h_opts.code_name = code_name;
+            h_opts.code_explicitly_set = true;
         } else if ((arg == "--pvalue" || arg == "-p") && i + 1 < argc) {
             std::string val_str = argv[++i];
             try {
@@ -167,7 +171,11 @@ int run_characterize(int argc, char* argv[])
             }
         } else if (arg == "--quiet" || arg == "-q") {
             settings.quiet = true;
+            h_opts.quiet = true;
         } else {
+            auto cstat = parse_common_cli_arg(i, argc, argv, h_opts);
+            if (cstat == CommonArgParseStatus::Handled) continue;
+            if (cstat == CommonArgParseStatus::Error) return 1;
             std::cerr << Console::danger("Error: ") << "Unknown or incomplete argument '" << arg << "'. Use --help for usage.\n";
             return 1;
         }
@@ -282,12 +290,85 @@ int run_characterize(int argc, char* argv[])
                 res = engine.run_from_unaligned_file(unaligned_path, gcode);
             }
         } else {
-            Alignment aln = Alignment::load(aln_path, gcode);
-            if (!tree_path.empty()) {
-                Tree tr = Tree::from_newick_file(tree_path);
-                res = engine.run_from_alignment(aln, tr);
+            h_opts.alignment_file = aln_path;
+            h_opts.tree_file = tree_path;
+            h_opts.quiet = settings.quiet;
+
+            bool is_hier = is_hierarchical_hdb_filepath(aln_path);
+            if (!is_hier) {
+                std::ifstream hifs(aln_path);
+                if (hifs.is_open()) {
+                    std::ostringstream hss;
+                    hss << hifs.rdbuf();
+                    is_hier = is_hierarchical_hnex_content(hss.str());
+                }
+            }
+
+            if (is_hier) {
+                LoadedCodonDataset cds;
+                std::shared_ptr<const HierarchicalArchive> h_arch;
+                size_t h_comp_idx = 0;
+                if (!load_codon_dataset(h_opts, cds, false, false, &h_arch, &h_comp_idx)) {
+                    return 1;
+                }
+                if (h_arch && h_arch->components.size() > 1 && h_opts.component_id < 0) {
+                    std::shared_ptr<const GeneticCode> explicit_gc =
+                        h_opts.code_explicitly_set ? GeneticCode::from_name(h_opts.code_name) : nullptr;
+                    nlohmann::json out_j = run_multi_component_hierarchical(
+                        *h_arch, h_opts, explicit_gc, [&](size_t ci, const LoadedCodonDataset& mcds) {
+                            Alignment caln = mcds.aln;
+                            if (caln.hierarchical_meta && caln.hierarchical_meta->partitions_summary.empty()) {
+                                auto nfit = fit_stratified_nuisance_models(*h_arch, ci, caln, mcds.tree, h_opts, false);
+                                auto updated_meta = std::make_shared<HierarchicalComponentMeta>(*caln.hierarchical_meta);
+                                updated_meta->partitions_summary = nfit.meta->partitions_summary;
+                                caln.hierarchical_meta = updated_meta;
+                            }
+                            auto cres = engine.run_from_alignment(caln, mcds.tree);
+                            if (!h_opts.include_bubbles) cres.horizon_bubbles_json = nlohmann::json::array();
+                            return nlohmann::json::parse(CharacterizeEngine::to_json(cres));
+                        });
+                    std::string out_str = out_j.dump(2);
+                    if (!out_json_path.empty()) {
+                        write_file_or_throw(out_json_path, out_str + "\n");
+                        if (!settings.quiet) {
+                            std::cout << Console::success("Saved multi-component hierarchical JSON characterization to: ")
+                                      << out_json_path << "\n";
+                        }
+                    }
+                    if (!out_html_path.empty()) {
+                        write_file_or_throw(
+                            out_html_path,
+                            CharacterizeEngine::render_standalone_html_from_json_string(out_str, short_label));
+                        if (!settings.quiet) {
+                            std::cout << Console::success("Saved standalone multi-tab SPA HTML report to: ")
+                                      << out_html_path << "\n";
+                        }
+                    }
+                    return 0;
+                }
+                if (h_arch && cds.aln.hierarchical_meta && cds.aln.hierarchical_meta->partitions_summary.empty()) {
+                    try {
+                        auto nfit = fit_stratified_nuisance_models(
+                            *h_arch, h_comp_idx, cds.aln, cds.tree, h_opts, false);
+                        auto updated_meta = std::make_shared<HierarchicalComponentMeta>(*cds.aln.hierarchical_meta);
+                        updated_meta->partitions_summary = nfit.meta->partitions_summary;
+                        cds.aln.hierarchical_meta = updated_meta;
+                    } catch (const std::exception&) {
+                        // Single-slice filters (e.g. --clade or < 3 clade taxa) still preserve raw component meta cleanly.
+                    }
+                }
+                res = engine.run_from_alignment(cds.aln, cds.tree);
+                if (!h_opts.include_bubbles) {
+                    res.horizon_bubbles_json = nlohmann::json::array();
+                }
             } else {
-                res = engine.run_from_alignment(aln);
+                Alignment aln = Alignment::load(aln_path, gcode);
+                if (!tree_path.empty()) {
+                    Tree tr = Tree::from_newick_file(tree_path);
+                    res = engine.run_from_alignment(aln, tr);
+                } else {
+                    res = engine.run_from_alignment(aln);
+                }
             }
         }
     } catch (const std::exception& e) {

@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/prime.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
 #include <string>
@@ -167,6 +168,7 @@ int run_prime(int argc, char* argv[]) {
     settings.p_value_threshold = pvalue_threshold;
     settings.stage2_p_value = stage2_pvalue;
     settings.test_branches = branch_spec;
+    settings.weight_homology = cli.weight_homology;
 
     std::cout << "\n" << Console::bold("Configuration:") << "\n"
               << "  " << Console::muted("Alignment file : ") << Console::bold(cli.alignment_file) << "\n";
@@ -184,9 +186,45 @@ int run_prime(int argc, char* argv[]) {
               << "  " << Console::muted("Branches       : ") << Console::bold(branch_spec) << "\n\n";
 
     LoadedCodonDataset ds;
-    if (!load_codon_dataset(cli, ds, false)) {
+    std::shared_ptr<const HierarchicalArchive> h_arch;
+    size_t h_comp_idx = 0;
+    if (!load_codon_dataset(cli, ds, false, false, &h_arch, &h_comp_idx)) {
         return 1;
     }
+
+    if (h_arch && h_arch->components.size() > 1 && cli.component_id < 0) {
+        std::shared_ptr<const GeneticCode> explicit_gc =
+            cli.code_explicitly_set ? GeneticCode::from_name(cli.code_name) : nullptr;
+        std::string cli_cmd = join_cli_command(argc, argv);
+        nlohmann::json out_j = run_multi_component_hierarchical(
+            *h_arch, cli, explicit_gc, [&](size_t ci, const LoadedCodonDataset& cds) {
+                if (should_run_stratified(h_arch.get(), ci, cli)) {
+                    return run_stratified_prime(*h_arch, ci, cds, cli, settings, cli_cmd, output_format);
+                }
+                auto pa = PRIMEAnalyzer::create_and_fit(cds.tree, cds.aln, settings);
+                auto pr = pa.run(nullptr, false, false);
+                if (output_format == "legacy") {
+                    return pr.to_legacy_json(cds.tree, cds.aln, cli.alignment_file);
+                }
+                nlohmann::json mj = pr.to_modern_json(cds.tree, cds.aln, cli_cmd, cli.alignment_file);
+                if (cds.aln.hierarchical_meta) {
+                    attach_hierarchical_json_blocks(mj, *cds.aln.hierarchical_meta, cli.include_bubbles, cds.gcode.get());
+                }
+                if (output_format == "both") {
+                    mj["legacy_mle"] = pr.to_legacy_json(cds.tree, cds.aln, cli.alignment_file)["MLE"];
+                }
+                return mj;
+            });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (should_run_stratified(h_arch.get(), h_comp_idx, cli)) {
+        std::string cli_cmd = join_cli_command(argc, argv);
+        nlohmann::json out_j = run_stratified_prime(
+            *h_arch, h_comp_idx, ds, cli, settings, cli_cmd, output_format);
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
     auto& aln = ds.aln;
     auto& tree = ds.tree;
     const auto& tree_source = ds.tree_source;
@@ -314,10 +352,17 @@ int run_prime(int argc, char* argv[]) {
         final_json_str = results.to_legacy_json(tree, aln, cli.alignment_file).dump(2);
     } else if (output_format == "both") {
         auto mj = results.to_modern_json(tree, aln, cli_cmd, cli.alignment_file);
+        if (aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(mj, *aln.hierarchical_meta, cli.include_bubbles, ds.gcode.get());
+        }
         mj["legacy_mle"] = results.to_legacy_json(tree, aln, cli.alignment_file)["MLE"];
         final_json_str = mj.dump(2);
     } else {
-        final_json_str = results.to_modern_json(tree, aln, cli_cmd, cli.alignment_file).dump(2);
+        auto mj = results.to_modern_json(tree, aln, cli_cmd, cli.alignment_file);
+        if (aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(mj, *aln.hierarchical_meta, cli.include_bubbles, ds.gcode.get());
+        }
+        final_json_str = mj.dump(2);
     }
 
     if (!write_cli_json_and_html(cli, final_json_str)) {

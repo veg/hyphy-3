@@ -729,6 +729,7 @@ struct PRIMESettings {
     bool impute_states = false;
     bool compute_property_lrts = true;  // Set false (e.g. Forecast) when only omnibus/lambdas are needed
     bool reconstruct_ancestors = true;  // Set false (e.g. Forecast) when FEL ASR is unused
+    bool weight_homology = false;       // Weight site LRTs by alignment homology posteriors
     std::string test_branches = "All";  // "All", "Internal", "Leaves", or specific tags
     std::string test_branch_regex = "";
     std::vector<std::string> test_branch_names = {};
@@ -1231,6 +1232,25 @@ public:
             site_results[site] = pattern_prime_results[p_idx];
             site_results[site].site_index = site;
             site_results[site].unique_aa = pattern_unique_aa[p_idx];
+
+            if (settings.weight_homology && site < aln.site_homology_posteriors.size()) {
+                const Scalar ws = LikelihoodEngine::effective_site_weight(aln, site, true);
+                if (ws < 1.0) {
+                    auto& sr = site_results[site];
+                    sr.omnibus_lrt *= ws;
+                    sr.omnibus_p_value = (sr.omnibus_lrt > 0.0)
+                        ? hyphy::core::stats::chi2_p_value(sr.omnibus_lrt, static_cast<Scalar>(K))
+                        : 1.0;
+                    if (settings.compute_property_lrts) {
+                        for (size_t k = 0; k < sr.properties.size(); ++k) {
+                            sr.properties[k].lrt *= ws;
+                            sr.properties[k].p_value = (sr.properties[k].lrt > 0.0)
+                                ? std::erfc(std::sqrt(sr.properties[k].lrt / 2.0))
+                                : 1.0;
+                        }
+                    }
+                }
+            }
 
             if (settings.reconstruct_ancestors) {
                 site_results[site].subs = pattern_subs[p_idx];

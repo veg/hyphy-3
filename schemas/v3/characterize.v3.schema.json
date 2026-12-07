@@ -85,6 +85,9 @@
         "admitted_sequences": { "type": "integer", "minimum": 0 },
         "rescued_frame_or_strand": { "type": "integer", "minimum": 0 },
         "quarantined_sequences": { "type": "integer", "minimum": 0 },
+        "keep_pseudogenes": { "type": "boolean" },
+        "max_msa_expansion_ratio": { "type": ["number", "null"] },
+        "msa_expansion_ratio": { "type": ["number", "null"] },
         "median_pairwise_z": { "type": "number" },
         "median_aa_identity": { "type": "number", "minimum": 0, "maximum": 1 },
         "taxa": {
@@ -541,6 +544,20 @@
           "exchangeability_bh_q": { "type": "number", "minimum": 0, "maximum": 1 },
           "exchangeability_mode": { "type": "string" },
           "key_property_driver": { "type": "string" },
+          "toggle_active_set": { "type": "string" },
+          "toggle_n_aa": { "type": "integer", "minimum": 0 },
+          "toggle_is_1step": { "type": "boolean" },
+          "toggle_omega_in": { "type": ["number", "null"] },
+          "toggle_omega_out": { "type": ["number", "null"] },
+          "toggle_lrt_super": { "type": ["number", "null"] },
+          "toggle_p_super": { "type": ["number", "null"] },
+          "toggle_lrt_closed": { "type": ["number", "null"] },
+          "toggle_p_closed": { "type": ["number", "null"] },
+          "toggle_p_joint": { "type": ["number", "null"] },
+          "toggle_bh_q": { "type": ["number", "null"] },
+          "toggle_parsimony_in": { "type": "integer", "minimum": 0 },
+          "toggle_frac_depth_shared": { "type": ["number", "null"] },
+          "toggle_regime": { "type": "string" },
           "cpg_hypermutable_context": { "type": "boolean" },
           "apobec_motif_context": { "type": "boolean" },
           "simes_omnibus_p": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -611,6 +628,7 @@
         "sites_episodic_diversifying": { "type": "integer", "minimum": 0 },
         "sites_regime_differential": { "type": "integer", "minimum": 0 },
         "sites_exchangeability_or_convergent": { "type": "integer", "minimum": 0 },
+        "sites_oligo_balancing": { "type": "integer", "minimum": 0 },
         "sites_simes_fdr_significant": { "type": "integer", "minimum": 0 },
         "sites_simes_diversifying": { "type": "integer", "minimum": 0 },
         "sites_simes_purifying": { "type": "integer", "minimum": 0 },
@@ -641,6 +659,193 @@
         "false_positive_sites_eliminated",
         "true_positive_sites_rescued"
       ]
+    },
+    "hierarchical": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "minimum": 1 },
+        "mode": { "type": "string", "enum": ["codon", "protein", "dna", "hybrid"] },
+        "mito_tga_trp": { "type": "boolean" },
+        "components_total": { "type": "integer", "minimum": 1 },
+        "active_component_id": { "type": "integer", "minimum": 0 },
+        "num_columns": { "type": "integer", "minimum": 0 },
+        "num_global_fine_cols": { "type": "integer", "minimum": 0 },
+        "num_clade_local_cols": { "type": "integer", "minimum": 0 },
+        "num_lineage_private_cols": { "type": "integer", "minimum": 0 },
+        "mean_core_posterior": { "type": ["number", "null"] },
+        "frameshifts_repaired": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["seq_name", "approx_codon_pos", "nt_pos", "phase_shift", "mdl_gain_nats"],
+            "properties": {
+              "seq_name": { "type": "string" },
+              "approx_codon_pos": { "type": "integer", "minimum": 0 },
+              "nt_pos": { "type": "integer", "minimum": 0 },
+              "phase_shift": { "type": "integer" },
+              "mdl_gain_nats": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "partitions_summary": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "scale", "owner_clade", "taxa_count", "sites_count", "patterns_count", "freq_source", "span"],
+            "properties": {
+              "id": { "type": "string" },
+              "scale": { "type": "string" },
+              "owner_clade": { "type": "string" },
+              "taxa_count": { "type": "integer", "minimum": 0 },
+              "sites_count": { "type": "integer", "minimum": 0 },
+              "patterns_count": { "type": "integer", "minimum": 0 },
+              "freq_source": { "type": "string" },
+              "span": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 1 },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              },
+              "branch_scale": { "type": ["number", "null"] },
+              "delta_aicc_f3x4": { "type": ["number", "null"] },
+              "skipped_reason": { "type": "string" }
+            }
+          }
+        },
+        "horizon_bubbles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bubble_index",
+              "tree_merge_step",
+              "split_node_id",
+              "split_node_label",
+              "left_node_id",
+              "left_clade_label",
+              "left_clade_size",
+              "left_col_span",
+              "right_node_id",
+              "right_clade_label",
+              "right_clade_size",
+              "right_col_span",
+              "dominant_biophys_class",
+              "macro_biophys_gain_nats",
+              "squint_delta_hydropathy",
+              "squint_delta_charge",
+              "feature_tests",
+              "left_taxa",
+              "right_taxa"
+            ],
+            "properties": {
+              "bubble_index": { "type": "integer", "minimum": 0 },
+              "tree_merge_step": { "type": "integer", "minimum": 0 },
+              "split_node_id": { "type": "integer", "minimum": 0 },
+              "split_node_label": { "type": "string" },
+              "left_node_id": { "type": "integer", "minimum": 0 },
+              "left_clade_label": { "type": "string" },
+              "left_clade_size": { "type": "integer", "minimum": 0 },
+              "left_col_span": { "type": "integer", "minimum": 0 },
+              "right_node_id": { "type": "integer", "minimum": 0 },
+              "right_clade_label": { "type": "string" },
+              "right_clade_size": { "type": "integer", "minimum": 0 },
+              "right_col_span": { "type": "integer", "minimum": 0 },
+              "dominant_biophys_class": { "type": "string" },
+              "macro_biophys_gain_nats": { "type": ["number", "null"] },
+              "squint_delta_hydropathy": { "type": ["number", "null"] },
+              "squint_delta_charge": { "type": ["number", "null"] },
+              "feature_tests": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["left_mean", "right_mean", "delta_mean", "hedges_g", "mann_whitney_p"],
+                  "properties": {
+                    "left_mean": { "type": ["number", "null"] },
+                    "right_mean": { "type": ["number", "null"] },
+                    "delta_mean": { "type": ["number", "null"] },
+                    "hedges_g": { "type": ["number", "null"] },
+                    "mann_whitney_p": { "type": ["number", "null"] }
+                  }
+                }
+              },
+              "left_taxa": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["local_seq_idx", "taxon", "sequence", "length_tokens"],
+                  "properties": {
+                    "local_seq_idx": { "type": "integer", "minimum": 0 },
+                    "taxon": { "type": "string" },
+                    "sequence": { "type": "string" },
+                    "length_tokens": { "type": "integer", "minimum": 0 },
+                    "net_charge_raw": { "type": ["number", "null"] },
+                    "net_charge_per_res": { "type": ["number", "null"] },
+                    "mean_hydropathy": { "type": ["number", "null"] },
+                    "aromatic_fraction": { "type": ["number", "null"] },
+                    "gpc_disorder_fraction": { "type": ["number", "null"] },
+                    "polar_fraction": { "type": ["number", "null"] },
+                    "n_glycan_sequons": { "type": "integer", "minimum": 0 },
+                    "gc_fraction": { "type": ["number", "null"] },
+                    "purine_ag_fraction": { "type": ["number", "null"] },
+                    "at_fraction": { "type": ["number", "null"] },
+                    "cpg_count": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              },
+              "right_taxa": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["local_seq_idx", "taxon", "sequence", "length_tokens"],
+                  "properties": {
+                    "local_seq_idx": { "type": "integer", "minimum": 0 },
+                    "taxon": { "type": "string" },
+                    "sequence": { "type": "string" },
+                    "length_tokens": { "type": "integer", "minimum": 0 },
+                    "net_charge_raw": { "type": ["number", "null"] },
+                    "net_charge_per_res": { "type": ["number", "null"] },
+                    "mean_hydropathy": { "type": ["number", "null"] },
+                    "aromatic_fraction": { "type": ["number", "null"] },
+                    "gpc_disorder_fraction": { "type": ["number", "null"] },
+                    "polar_fraction": { "type": ["number", "null"] },
+                    "n_glycan_sequons": { "type": "integer", "minimum": 0 },
+                    "gc_fraction": { "type": ["number", "null"] },
+                    "purine_ag_fraction": { "type": ["number", "null"] },
+                    "at_fraction": { "type": ["number", "null"] },
+                    "cpg_count": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "clade_partition_results": { "type": "array" }
+      }
+    },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["component_id", "taxa_count", "sites_count"],
+        "properties": {
+          "component_id": { "type": "integer", "minimum": 0 },
+          "taxa_count": { "type": "integer", "minimum": 0 },
+          "sites_count": { "type": "integer", "minimum": 0 },
+          "skipped_reason": { "type": "string" },
+          "result": { "$ref": "#" }
+        }
+      }
     }
   }
 }

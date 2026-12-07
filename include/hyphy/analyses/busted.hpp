@@ -735,7 +735,7 @@ public:
         }
         Scalar total_log_l = 0.0, c_ll = 0.0;
         for (size_t p = 0; p < num_patterns; ++p) {
-            LikelihoodEngine::neumaier_acc(total_log_l, c_ll, aln.patterns[p].weight * pat_ll_vec[p]);
+            LikelihoodEngine::neumaier_acc(total_log_l, c_ll, LikelihoodEngine::pattern_weight(aln.patterns[p]) * pat_ll_vec[p]);
         }
         return total_log_l + c_ll;
     }
@@ -1003,7 +1003,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        Scalar eff_wt = aln.patterns[p].weight;
+                                        Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                         pat_weight_accum(k, p) += eff_wt * prior_k * pm * (dots(b) / L_b);
                                     }
                                 }
@@ -1012,7 +1012,7 @@ public:
                         for (Eigen::Index b = 0; b < B; ++b) {
                             if (post_m.col(b).head(M).sum() <= 0.0) continue;
                             size_t p = p_start + b;
-                            Scalar eff_wt = aln.patterns[p].weight;
+                            Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                             if (out_new_eps_sink != nullptr) {
                                 Scalar sink_ratio = 0.0;
                                 for (size_t m = 0; m < M; ++m) {
@@ -1080,7 +1080,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        Scalar eff_wt = aln.patterns[p].weight;
+                                        Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                         pat_weight_accum(k, p) += eff_wt * prior_k * pm * (dots(b) / L_b);
                                     }
                                 }
@@ -1091,7 +1091,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        Scalar eff_wt = aln.patterns[p].weight;
+                                        Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                         pat_sink_accum[p] += eff_wt * eps_sink * pm * (eval_sink_bilinear(V_br_sub.col(b), D_br_sub.col(b)) / L_b);
                                     }
                                 }
@@ -1101,7 +1101,7 @@ public:
                     for (Eigen::Index b = 0; b < B; ++b) {
                         if (post_m.col(b).head(M).sum() <= 0.0) continue;
                         size_t p = p_start + b;
-                        pat_wt_accum[p] += aln.patterns[p].weight;
+                        pat_wt_accum[p] += LikelihoodEngine::pattern_weight(aln.patterns[p]);
                     }
                 }
             }
@@ -1309,7 +1309,7 @@ public:
                     }
                 }
                 if (sum_exp > 0.0) {
-                    Scalar eff_wt = aln.patterns[p].weight;
+                    Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                     for (size_t m = 0; m < M; ++m) {
                         if (syn_weights[m] > 1e-12 && std::isfinite(cat_ll(m, p))) {
                             Scalar t = log_sw[m] + cat_ll(m, p);
@@ -1372,7 +1372,7 @@ public:
                     pll = max_term + std::log(sum_exp);
                 }
             }
-            LikelihoodEngine::neumaier_acc(total_log_l, c_ll, aln.patterns[p].weight * pll);
+            LikelihoodEngine::neumaier_acc(total_log_l, c_ll, LikelihoodEngine::pattern_weight(aln.patterns[p]) * pll);
         }
         return total_log_l + c_ll;
     }
@@ -1600,7 +1600,7 @@ public:
                     );
                     for (Eigen::Index b = 0; b < B; ++b) {
                         size_t p = p_start + b;
-                        Scalar eff_wt = aln.patterns[p].weight;
+                        Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                         if (io_m[0].likelihood(b) > 0.0) {
                             pat_ll_vec[p] = eff_wt * io_m[0].log_likelihood(b);
                         }
@@ -1622,7 +1622,7 @@ public:
                                 Scalar L_b = io_m[0].likelihood(b);
                                 if (L_b > 0.0) {
                                     size_t p = p_start + b;
-                                    Scalar eff_wt = aln.patterns[p].weight;
+                                    Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                     pat_grad_mat(vid, p) = (eff_wt / L_b) * dots(b);
                                 }
                             }
@@ -1632,7 +1632,7 @@ public:
                         Eigen::RowVectorXd sc(B);
                         for (Eigen::Index b = 0; b < B; ++b) {
                             Scalar L_b = io_m[0].likelihood(b);
-                            sc(b) = (L_b > 0.0) ? (aln.patterns[p_start + b].weight / L_b) : 0.0;
+                            sc(b) = (L_b > 0.0) ? (LikelihoodEngine::pattern_weight(aln.patterns[p_start + b]) / L_b) : 0.0;
                         }
                         for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
                             const auto& wb = tree.bridges[b_idx];
@@ -1670,7 +1670,7 @@ public:
                             }
                             if (sum_exp > 0.0) {
                                 size_t p = p_start + b;
-                                Scalar eff_wt = aln.patterns[p].weight;
+                                Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                 pat_ll_vec[p] = eff_wt * (max_ll + std::log(sum_exp));
                                 post_w.col(b).head(M) /= sum_exp;
                             }
@@ -1697,7 +1697,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pw > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        Scalar eff_wt = aln.patterns[p].weight;
+                                        Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                                         pat_grad_mat(vid, p) += eff_wt * pw * (dots(b) / L_b);
                                     }
                                 }
@@ -1711,7 +1711,7 @@ public:
                             for (Eigen::Index b = 0; b < B; ++b) {
                                 Scalar pw = post_w(m, b);
                                 Scalar L_b = io_m[m].likelihood(b);
-                                sc(b) = (pw > 1e-12 && L_b > 0.0) ? (aln.patterns[p_start + b].weight * pw / L_b) : 0.0;
+                                sc(b) = (pw > 1e-12 && L_b > 0.0) ? (LikelihoodEngine::pattern_weight(aln.patterns[p_start + b]) * pw / L_b) : 0.0;
                             }
                             for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
                                 const auto& wb = tree.bridges[b_idx];
@@ -2137,7 +2137,7 @@ public:
                                 for (Eigen::Index b = 0; b < B; ++b) {
                                     Scalar L_b = io_m[0].likelihood(b);
                                     if (L_b > 0.0) {
-                                        V_sc_sub.col(b).noalias() = (self->aln.patterns[p_start + b].weight / L_b) * V_sub.col(b);
+                                        V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) / L_b) * V_sub.col(b);
                                     } else {
                                         V_sc_sub.col(b).setZero();
                                     }
@@ -2187,7 +2187,7 @@ public:
                                         Scalar pw = post_w(m, b);
                                         Scalar L_b = io_m[m].likelihood(b);
                                         if (pw > 1e-12 && L_b > 0.0) {
-                                            V_sc_sub.col(b).noalias() = (self->aln.patterns[p_start + b].weight * pw / L_b) * V_sub.col(b);
+                                            V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) * pw / L_b) * V_sub.col(b);
                                         } else {
                                             V_sc_sub.col(b).setZero();
                                         }
@@ -2201,7 +2201,7 @@ public:
 
                 Scalar total_ll = 0.0, c_ll = 0.0;
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    LikelihoodEngine::neumaier_acc(total_ll, c_ll, self->aln.patterns[p].weight * pat_ll_vec[p]);
+                    LikelihoodEngine::neumaier_acc(total_ll, c_ll, LikelihoodEngine::pattern_weight(self->aln.patterns[p]) * pat_ll_vec[p]);
                 }
                 total_ll += c_ll;
 
@@ -3739,7 +3739,7 @@ public:
         Scalar s_delta = 0.0;
         Scalar s_psi = 0.0;
         for (size_t p = 0; p < num_patterns; ++p) {
-            Scalar w_p = aln.patterns[p].weight;
+            Scalar w_p = LikelihoodEngine::pattern_weight(aln.patterns[p]);
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id && is_test_branch[node.id]) {
                     int nid = node.id;
@@ -3790,7 +3790,7 @@ public:
         Scalar num_disp = 0.0;
         Scalar den_disp = 0.0;
         for (size_t p = 0; p < num_patterns; ++p) {
-            Scalar w_p = aln.patterns[p].weight;
+            Scalar w_p = LikelihoodEngine::pattern_weight(aln.patterns[p]);
             Scalar u2 = pat_syn_score[p] * pat_syn_score[p];
             Scalar v = pat_syn_info[p];
             num_disp += w_p * (u2 - v);
@@ -4294,7 +4294,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        pat_accum_t(k, p) += aln.patterns[p].weight * prior_k * pm * (dots(b) / L_b);
+                                        pat_accum_t(k, p) += LikelihoodEngine::pattern_weight(aln.patterns[p]) * prior_k * pm * (dots(b) / L_b);
                                     }
                                 }
                             }
@@ -4302,7 +4302,7 @@ public:
                         for (Eigen::Index b = 0; b < B; ++b) {
                             if (post_m.col(b).head(M).sum() <= 0.0) continue;
                             size_t p = p_start + b;
-                            Scalar eff_wt = aln.patterns[p].weight;
+                            Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                             if (out_new_eps_test != nullptr) {
                                 Scalar sink_ratio = 0.0;
                                 for (size_t m = 0; m < M; ++m) {
@@ -4334,7 +4334,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        pat_accum_b(k, p) += aln.patterns[p].weight * prior_k * pm * (dots(b) / L_b);
+                                        pat_accum_b(k, p) += LikelihoodEngine::pattern_weight(aln.patterns[p]) * prior_k * pm * (dots(b) / L_b);
                                     }
                                 }
                             }
@@ -4342,7 +4342,7 @@ public:
                         for (Eigen::Index b = 0; b < B; ++b) {
                             if (post_m.col(b).head(M).sum() <= 0.0) continue;
                             size_t p = p_start + b;
-                            Scalar eff_wt = aln.patterns[p].weight;
+                            Scalar eff_wt = LikelihoodEngine::pattern_weight(aln.patterns[p]);
                             if (out_new_eps_bg != nullptr) {
                                 Scalar sink_ratio = 0.0;
                                 for (size_t m = 0; m < M; ++m) {
@@ -4374,7 +4374,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pm > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        pat_accum_u(k, p) += aln.patterns[p].weight * prior_k * pm * (dots(b) / L_b);
+                                        pat_accum_u(k, p) += LikelihoodEngine::pattern_weight(aln.patterns[p]) * prior_k * pm * (dots(b) / L_b);
                                     }
                                 }
                             }
@@ -4382,7 +4382,7 @@ public:
                         for (Eigen::Index b = 0; b < B; ++b) {
                             if (post_m.col(b).head(M).sum() <= 0.0) continue;
                             size_t p = p_start + b;
-                            pat_wt_u[p] += aln.patterns[p].weight;
+                            pat_wt_u[p] += LikelihoodEngine::pattern_weight(aln.patterns[p]);
                         }
                     }
                 }
@@ -4870,7 +4870,7 @@ public:
                     for (Eigen::Index b = 0; b < B; ++b) {
                         size_t p = p_start + b;
                         if (io_m[0].likelihood(b) > 0.0) {
-                            pat_ll_vec[p] = aln.patterns[p].weight * io_m[0].log_likelihood(b);
+                            pat_ll_vec[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * io_m[0].log_likelihood(b);
                         }
                     }
                     auto dP_D_sub = dP_D.leftCols(B);
@@ -4889,7 +4889,7 @@ public:
                                 Scalar L_b = io_m[0].likelihood(b);
                                 if (L_b > 0.0) {
                                     size_t p = p_start + b;
-                                    pat_grad_mat(vid, p) = (aln.patterns[p].weight / L_b) * dots(b);
+                                    pat_grad_mat(vid, p) = (LikelihoodEngine::pattern_weight(aln.patterns[p]) / L_b) * dots(b);
                                 }
                             }
                         }
@@ -4898,7 +4898,7 @@ public:
                         Eigen::RowVectorXd sc(B);
                         for (Eigen::Index b = 0; b < B; ++b) {
                             Scalar L_b = io_m[0].likelihood(b);
-                            sc(b) = (L_b > 0.0) ? (aln.patterns[p_start + b].weight / L_b) : 0.0;
+                            sc(b) = (L_b > 0.0) ? (LikelihoodEngine::pattern_weight(aln.patterns[p_start + b]) / L_b) : 0.0;
                         }
                         for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
                             const auto& wb = tree.bridges[b_idx];
@@ -4936,7 +4936,7 @@ public:
                             }
                             if (sum_exp > 0.0) {
                                 size_t p = p_start + b;
-                                pat_ll_vec[p] = aln.patterns[p].weight * (max_ll + std::log(sum_exp));
+                                pat_ll_vec[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * (max_ll + std::log(sum_exp));
                                 post_w.col(b).head(M) /= sum_exp;
                             }
                         }
@@ -4961,7 +4961,7 @@ public:
                                     Scalar L_b = io_m[m].likelihood(b);
                                     if (pw > 1e-12 && L_b > 0.0) {
                                         size_t p = p_start + b;
-                                        pat_grad_mat(vid, p) += aln.patterns[p].weight * pw * (dots(b) / L_b);
+                                        pat_grad_mat(vid, p) += LikelihoodEngine::pattern_weight(aln.patterns[p]) * pw * (dots(b) / L_b);
                                     }
                                 }
                             }
@@ -4974,7 +4974,7 @@ public:
                             for (Eigen::Index b = 0; b < B; ++b) {
                                 Scalar pw = post_w(m, b);
                                 Scalar L_b = io_m[m].likelihood(b);
-                                sc(b) = (pw > 1e-12 && L_b > 0.0) ? (aln.patterns[p_start + b].weight * pw / L_b) : 0.0;
+                                sc(b) = (pw > 1e-12 && L_b > 0.0) ? (LikelihoodEngine::pattern_weight(aln.patterns[p_start + b]) * pw / L_b) : 0.0;
                             }
                             for (size_t b_idx = 0; b_idx < tree.bridges.size(); ++b_idx) {
                                 const auto& wb = tree.bridges[b_idx];
@@ -5382,7 +5382,7 @@ public:
                                 for (Eigen::Index b = 0; b < B; ++b) {
                                     Scalar L_b = io_m[0].likelihood(b);
                                     if (L_b > 0.0) {
-                                        V_sc_sub.col(b).noalias() = (self->aln.patterns[p_start + b].weight / L_b) * V_sub.col(b);
+                                        V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) / L_b) * V_sub.col(b);
                                     } else {
                                         V_sc_sub.col(b).setZero();
                                     }
@@ -5432,7 +5432,7 @@ public:
                                         Scalar pw = post_w(m, b);
                                         Scalar L_b = io_m[m].likelihood(b);
                                         if (pw > 1e-12 && L_b > 0.0) {
-                                            V_sc_sub.col(b).noalias() = (self->aln.patterns[p_start + b].weight * pw / L_b) * V_sub.col(b);
+                                            V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) * pw / L_b) * V_sub.col(b);
                                         } else {
                                             V_sc_sub.col(b).setZero();
                                         }
@@ -5446,7 +5446,7 @@ public:
 
                 Scalar total_ll = 0.0, c_ll = 0.0;
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    LikelihoodEngine::neumaier_acc(total_ll, c_ll, self->aln.patterns[p].weight * pat_ll_vec[p]);
+                    LikelihoodEngine::neumaier_acc(total_ll, c_ll, LikelihoodEngine::pattern_weight(self->aln.patterns[p]) * pat_ll_vec[p]);
                 }
                 total_ll += c_ll;
 

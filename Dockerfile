@@ -27,6 +27,7 @@ RUN cmake -S /src -B /build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DHYPHY3_GIT_COMMIT=docker \
     -DHYPHY3_BUILD_TESTS=OFF \
+    -DHYPHY3_ENABLE_SQLITE=OFF \
     && cmake --build /build --target \
         hyphy3 \
         hyphy3-fel \

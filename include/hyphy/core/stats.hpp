@@ -3,7 +3,9 @@
 #include <hyphy/core/types.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace hyphy::core::stats {
@@ -178,6 +180,155 @@ inline std::vector<Scalar> holm_bonferroni(const std::vector<Scalar>& p_values) 
         adj_p[idx] = running_max;
     }
     return adj_p;
+}
+
+/**
+ * Small-sample bias-corrected Hedges' g effect size (group x minus group y).
+ * Returns quiet_NaN() if pooled variance <= 1e-30 or total finite count < 3.
+ */
+inline Scalar hedges_g(const std::vector<Scalar>& x_in, const std::vector<Scalar>& y_in) {
+    std::vector<Scalar> x, y;
+    x.reserve(x_in.size());
+    y.reserve(y_in.size());
+    for (Scalar v : x_in) {
+        if (std::isfinite(v)) x.push_back(v);
+    }
+    for (Scalar v : y_in) {
+        if (std::isfinite(v)) y.push_back(v);
+    }
+    const size_t n1 = x.size();
+    const size_t n2 = y.size();
+    if (n1 == 0 || n2 == 0 || (n1 + n2) < 3) {
+        return std::numeric_limits<Scalar>::quiet_NaN();
+    }
+
+    Scalar mean_x = 0.0, mean_y = 0.0;
+    for (Scalar v : x) mean_x += v;
+    for (Scalar v : y) mean_y += v;
+    mean_x /= static_cast<Scalar>(n1);
+    mean_y /= static_cast<Scalar>(n2);
+
+    Scalar ss1 = 0.0, ss2 = 0.0;
+    for (Scalar v : x) {
+        Scalar d = v - mean_x;
+        ss1 += d * d;
+    }
+    for (Scalar v : y) {
+        Scalar d = v - mean_y;
+        ss2 += d * d;
+    }
+
+    const Scalar denom_df = static_cast<Scalar>(n1 + n2 - 2);
+    const Scalar sp2 = (ss1 + ss2) / denom_df;
+    if (!std::isfinite(sp2) || sp2 <= 1e-30) {
+        return std::numeric_limits<Scalar>::quiet_NaN();
+    }
+    const Scalar df4_m9 = 4.0 * static_cast<Scalar>(n1 + n2) - 9.0;
+    const Scalar J = (df4_m9 > 0.0) ? (1.0 - 3.0 / df4_m9) : 1.0;
+    return J * (mean_x - mean_y) / std::sqrt(sp2);
+}
+
+/**
+ * Two-sided Mann-Whitney U test p-value with exact midrank enumeration for N <= 22
+ * and tie-variance-corrected normal approximation (with continuity correction) for N > 22.
+ */
+inline Scalar mann_whitney_u_two_sided_p(const std::vector<Scalar>& x_in, const std::vector<Scalar>& y_in) {
+    struct RankedItem {
+        Scalar val;
+        uint8_t grp;
+    };
+    std::vector<RankedItem> pooled;
+    pooled.reserve(x_in.size() + y_in.size());
+    size_t n1 = 0, n2 = 0;
+    for (Scalar v : x_in) {
+        if (std::isfinite(v)) {
+            pooled.push_back({v, 0});
+            ++n1;
+        }
+    }
+    for (Scalar v : y_in) {
+        if (std::isfinite(v)) {
+            pooled.push_back({v, 1});
+            ++n2;
+        }
+    }
+    if (n1 == 0 || n2 == 0) {
+        return 1.0;
+    }
+    const size_t N = n1 + n2;
+    std::sort(pooled.begin(), pooled.end(), [](const RankedItem& a, const RankedItem& b) {
+        if (a.val != b.val) return a.val < b.val;
+        return a.grp < b.grp;
+    });
+
+    std::vector<Scalar> ranks(N, 0.0);
+    Scalar tie_sum = 0.0;
+    Scalar r1_obs = 0.0;
+    for (size_t i = 0; i < N;) {
+        size_t j = i + 1;
+        while (j < N && std::abs(pooled[j].val - pooled[i].val) <= 1e-12) {
+            ++j;
+        }
+        const size_t t = j - i;
+        const Scalar midrank = 0.5 * (static_cast<Scalar>(i + 1) + static_cast<Scalar>(j));
+        for (size_t k = i; k < j; ++k) {
+            ranks[k] = midrank;
+            if (pooled[k].grp == 0) {
+                r1_obs += midrank;
+            }
+        }
+        if (t > 1) {
+            const Scalar td = static_cast<Scalar>(t);
+            tie_sum += td * td * td - td;
+        }
+        i = j;
+    }
+
+    const Scalar nd = static_cast<Scalar>(N);
+    if (tie_sum >= (nd * nd * nd - nd) - 1e-9) {
+        return 1.0;
+    }
+
+    const Scalar mu_r1 = static_cast<Scalar>(n1) * (nd + 1.0) * 0.5;
+    const Scalar diff_obs = std::abs(r1_obs - mu_r1);
+    if (diff_obs <= 1e-12) {
+        return 1.0;
+    }
+
+    if (N <= 22) {
+        const size_t k_choose = std::min(n1, n2);
+        const Scalar mu_k = static_cast<Scalar>(k_choose) * (nd + 1.0) * 0.5;
+        // Total rank sum is invariant, so deviation magnitude for group 0 (size n1) equals
+        // deviation magnitude for group 1 (size n2): |R1 - E[R1]| == |R2 - E[R2]|.
+        const Scalar thresh = diff_obs - 1e-11;
+        uint64_t total_cnt = 0;
+        uint64_t extreme_cnt = 0;
+        auto recurse = [&](auto& self, size_t idx, size_t left, Scalar cur_sum) -> void {
+            if (left == 0) {
+                ++total_cnt;
+                if (std::abs(cur_sum - mu_k) >= thresh) {
+                    ++extreme_cnt;
+                }
+                return;
+            }
+            const size_t max_start = N - left;
+            for (size_t pos = idx; pos <= max_start; ++pos) {
+                self(self, pos + 1, left - 1, cur_sum + ranks[pos]);
+            }
+        };
+        recurse(recurse, 0, k_choose, 0.0);
+        if (total_cnt == 0) return 1.0;
+        return std::clamp<Scalar>(static_cast<Scalar>(extreme_cnt) / static_cast<Scalar>(total_cnt), 0.0, 1.0);
+    }
+
+    const Scalar var_u = (static_cast<Scalar>(n1) * static_cast<Scalar>(n2) / 12.0) *
+                         ((nd + 1.0) - tie_sum / (nd * (nd - 1.0)));
+    if (!std::isfinite(var_u) || var_u <= 1e-24) {
+        return 1.0;
+    }
+    const Scalar sigma_u = std::sqrt(var_u);
+    const Scalar z = std::max<Scalar>(0.0, diff_obs - 0.5) / sigma_u;
+    return std::clamp<Scalar>(std::erfc(z / std::sqrt(2.0)), 0.0, 1.0);
 }
 
 } // namespace hyphy::core::stats

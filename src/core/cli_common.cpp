@@ -1,4 +1,5 @@
 #include "hyphy/core/cli_common.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
 #include "hyphy/analyses/tree_engine.hpp"
 #include "hyphy/analyses/joint_align.hpp"
 
@@ -13,8 +14,13 @@ bool load_codon_dataset(
     const CommonCLIOptions& opts,
     LoadedCodonDataset& out,
     bool capture_ohmic_net,
-    bool allow_fallback_code
+    bool allow_fallback_code,
+    std::shared_ptr<const HierarchicalArchive>* out_archive,
+    size_t* out_active_comp_idx
 ) {
+    if (out_archive) *out_archive = nullptr;
+    if (out_active_comp_idx) *out_active_comp_idx = 0;
+
     try {
         out.gcode = GeneticCode::from_name(opts.code_name);
     } catch (const std::exception& e) {
@@ -39,12 +45,81 @@ bool load_codon_dataset(
     }
 
     bool built_from_unaligned = false;
+    bool is_hierarchical = false;
     if (!opts.force_unaligned) {
         try {
-            out.aln = Alignment::load(opts.alignment_file, out.gcode);
+            bool is_hdb = is_hierarchical_hdb_filepath(opts.alignment_file);
+            bool is_hnex = false;
+            std::string preloaded_raw;
+            if (!is_hdb) {
+                std::ifstream ifs(opts.alignment_file);
+                if (ifs.is_open()) {
+                    std::ostringstream ss;
+                    ss << ifs.rdbuf();
+                    preloaded_raw = ss.str();
+                    is_hnex = is_hierarchical_hnex_content(preloaded_raw);
+                }
+            }
+            if (is_hdb || is_hnex) {
+                is_hierarchical = true;
+                auto arch = std::make_shared<HierarchicalArchive>(
+                    is_hdb
+                        ? HierarchicalArchive::from_hdb_file(opts.alignment_file, opts.component_id, opts.squint_region)
+                        : HierarchicalArchive::from_hnex_str(preloaded_raw)
+                );
+                if (arch->components.empty()) {
+                    throw std::runtime_error("Hierarchical archive contains no homologous components.");
+                }
+                size_t comp_idx = 0;
+                if (opts.component_id >= 0) {
+                    bool found = false;
+                    for (size_t i = 0; i < arch->components.size(); ++i) {
+                        if (arch->components[i].comp_id == static_cast<size_t>(opts.component_id)) {
+                            comp_idx = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        throw std::runtime_error("Requested --component " + std::to_string(opts.component_id) +
+                                                 " was not found in hierarchical archive.");
+                    }
+                } else {
+                    for (size_t i = 0; i < arch->components.size(); ++i) {
+                        if (arch->components[i].seq_ids.size() >= 3) {
+                            comp_idx = i;
+                            break;
+                        }
+                    }
+                }
+
+                MaterializeOptions mopts;
+                mopts.component_id = opts.component_id;
+                mopts.scale_filter = parse_squint_scale_filter(opts.squint_scale);
+                mopts.clade_label = opts.squint_clade;
+                mopts.region_spec = opts.squint_region;
+                mopts.min_posterior = opts.min_posterior;
+                mopts.coding_blocks_only = opts.coding_blocks_only;
+                mopts.weight_homology = opts.weight_homology;
+                mopts.allow_auto_mito_code = !opts.code_explicitly_set;
+
+                out.aln = arch->materialize_component(
+                    comp_idx, mopts, opts.code_explicitly_set ? out.gcode : nullptr
+                );
+                if (out.aln.code) {
+                    out.gcode = out.aln.code;
+                }
+                if (out_archive) *out_archive = arch;
+                if (out_active_comp_idx) *out_active_comp_idx = comp_idx;
+            } else {
+                out.aln = Alignment::load(opts.alignment_file, out.gcode);
+                if (opts.weight_homology) {
+                    out.aln.apply_homology_weights(true);
+                }
+            }
         } catch (const std::exception& e) {
             std::string err = e.what();
-            if (opts.auto_align &&
+            if (!is_hierarchical && opts.auto_align &&
                 (err.find("unequal lengths") != std::string::npos ||
                  err.find("length mismatch") != std::string::npos ||
                  err.find("multiple of 3") != std::string::npos)) {
@@ -139,6 +214,9 @@ bool load_codon_dataset(
             out.aln, opts.tree_file, opts.use_ohmic, opts.use_hyphaeon,
             opts.embeddings_file, capture_ohmic_net ? &out.ohmic_net : nullptr, &out.tree_source
         );
+        if (is_hierarchical && out.tree.num_leaves() > out.aln.num_taxa) {
+            out.tree = out.tree.prune_to_leaves(out.aln.taxon_names, true);
+        }
         LikelihoodEngine::reconcile_tree_leaf_names(out.tree, out.aln);
         finalize_loaded_tree(out.tree);
     } catch (const std::exception& e) {
@@ -171,6 +249,16 @@ Provenance build_cli_provenance(
     prov.invocation.arguments["pvalue_threshold"] = std::to_string(opts.pvalue_threshold);
     prov.invocation.arguments["full_model"] = opts.full_model ? "true" : "false";
     prov.invocation.arguments["json_format"] = (opts.json_format == JSONFormat::Legacy) ? "legacy" : "modern_v3";
+    if (opts.component_id >= 0) prov.invocation.arguments["component"] = std::to_string(opts.component_id);
+    if (opts.squint_scale != "all") prov.invocation.arguments["squint_scale"] = opts.squint_scale;
+    if (!opts.squint_clade.empty()) prov.invocation.arguments["clade"] = opts.squint_clade;
+    if (!opts.squint_region.empty()) prov.invocation.arguments["region"] = opts.squint_region;
+    if (opts.min_posterior > 0.0) prov.invocation.arguments["min_posterior"] = std::to_string(opts.min_posterior);
+    if (opts.coding_blocks_only) prov.invocation.arguments["coding_blocks"] = "true";
+    if (opts.weight_homology) prov.invocation.arguments["weight_homology"] = "true";
+    if (opts.nuisance_sharing != "shared") prov.invocation.arguments["nuisance_sharing"] = opts.nuisance_sharing;
+    if (opts.partition_branches != "proportional") prov.invocation.arguments["partition_branches"] = opts.partition_branches;
+    if (!opts.include_bubbles) prov.invocation.arguments["include_bubbles"] = "false";
     for (const auto& [k, v] : extra_args) {
         prov.invocation.arguments[k] = v;
     }

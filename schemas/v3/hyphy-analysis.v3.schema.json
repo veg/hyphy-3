@@ -155,6 +155,117 @@
         "columns": { "type": "object" },
         "data": { "type": "object" }
       }
+    },
+    "hierarchical": { "$ref": "#/$defs/hierarchical_block" },
+    "components": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/component_entry" }
+    }
+  },
+  "$defs": {
+    "frameshift_record": {
+      "type": "object",
+      "required": ["seq_name", "approx_codon_pos", "nt_pos", "phase_shift", "mdl_gain_nats"],
+      "properties": {
+        "seq_name": { "type": "string" },
+        "approx_codon_pos": { "type": "integer", "minimum": 0 },
+        "nt_pos": { "type": "integer", "minimum": 0 },
+        "phase_shift": { "type": "integer" },
+        "mdl_gain_nats": { "type": ["number", "null"] }
+      }
+    },
+    "partition_summary_record": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "scale": { "type": "string" },
+        "owner_clade": { "type": "string" },
+        "taxa_count": { "type": "integer", "minimum": 0 },
+        "sites_count": { "type": "integer", "minimum": 0 },
+        "patterns_count": { "type": "integer", "minimum": 0 },
+        "freq_source": { "type": "string" },
+        "span": { "type": "array" },
+        "branch_scale": { "type": ["number", "null"] },
+        "delta_aicc_f3x4": { "type": ["number", "null"] },
+        "skipped_reason": { "type": "string" }
+      }
+    },
+    "horizon_bubble_record": {
+      "type": "object",
+      "required": [
+        "bubble_index",
+        "tree_merge_step",
+        "split_node_id",
+        "left_node_id",
+        "left_clade_size",
+        "left_col_span",
+        "right_node_id",
+        "right_clade_size",
+        "right_col_span",
+        "feature_tests",
+        "left_taxa",
+        "right_taxa"
+      ],
+      "properties": {
+        "bubble_index": { "type": "integer", "minimum": 0 },
+        "tree_merge_step": { "type": "integer", "minimum": 0 },
+        "split_node_id": { "type": "integer", "minimum": 0 },
+        "split_node_label": { "type": "string" },
+        "left_node_id": { "type": "integer", "minimum": 0 },
+        "left_clade_label": { "type": "string" },
+        "left_clade_size": { "type": "integer", "minimum": 0 },
+        "left_col_span": { "type": "integer", "minimum": 0 },
+        "right_node_id": { "type": "integer", "minimum": 0 },
+        "right_clade_label": { "type": "string" },
+        "right_clade_size": { "type": "integer", "minimum": 0 },
+        "right_col_span": { "type": "integer", "minimum": 0 },
+        "dominant_biophys_class": { "type": "string" },
+        "macro_biophys_gain_nats": { "type": ["number", "null"] },
+        "squint_delta_hydropathy": { "type": ["number", "null"] },
+        "squint_delta_charge": { "type": ["number", "null"] },
+        "feature_tests": { "type": "object" },
+        "left_taxa": { "type": "array" },
+        "right_taxa": { "type": "array" }
+      }
+    },
+    "hierarchical_block": {
+      "type": "object",
+      "properties": {
+        "format_version": { "type": "integer" },
+        "mode": { "type": "string" },
+        "mito_tga_trp": { "type": "boolean" },
+        "components_total": { "type": "integer", "minimum": 1 },
+        "active_component_id": { "type": "integer", "minimum": 0 },
+        "num_columns": { "type": "integer", "minimum": 0 },
+        "num_global_fine_cols": { "type": "integer", "minimum": 0 },
+        "num_clade_local_cols": { "type": "integer", "minimum": 0 },
+        "num_lineage_private_cols": { "type": "integer", "minimum": 0 },
+        "mean_core_posterior": { "type": ["number", "null"] },
+        "frameshifts_repaired": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/frameshift_record" }
+        },
+        "partitions_summary": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/partition_summary_record" }
+        },
+        "horizon_bubbles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/horizon_bubble_record" }
+        },
+        "clade_partition_results": { "type": "array" }
+      }
+    },
+    "component_entry": {
+      "type": "object",
+      "required": ["component_id", "taxa_count", "sites_count"],
+      "properties": {
+        "component_id": { "type": "integer", "minimum": 0 },
+        "taxa_count": { "type": "integer", "minimum": 0 },
+        "sites_count": { "type": "integer", "minimum": 0 },
+        "skipped_reason": { "type": "string" },
+        "result": { "type": "object" }
+      }
     }
   }
 }

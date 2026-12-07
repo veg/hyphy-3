@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/contrast_fel.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
 #include <string>
@@ -117,9 +118,59 @@ int run_contrast_fel(int argc, char* argv[]) {
     std::string cli_cmd = join_cli_command(argc, argv);
 
     LoadedCodonDataset ds;
-    if (!load_codon_dataset(cli, ds, false, /*allow_fallback_code=*/false)) {
+    std::shared_ptr<const HierarchicalArchive> h_arch;
+    size_t h_comp_idx = 0;
+    if (!load_codon_dataset(cli, ds, false, /*allow_fallback_code=*/false, &h_arch, &h_comp_idx)) {
         return 1;
     }
+
+    if (h_arch && h_arch->components.size() > 1 && cli.component_id < 0) {
+        std::shared_ptr<const GeneticCode> explicit_gc =
+            cli.code_explicitly_set ? GeneticCode::from_name(cli.code_name) : nullptr;
+        ContrastFELSettings base_s;
+        base_s.p_value_threshold = pvalue_threshold;
+        base_s.q_value_threshold = qvalue_threshold;
+        base_s.shrinkage_lambda = shrinkage_lambda;
+        base_s.weight_homology = cli.weight_homology;
+        base_s.branch_specs = branch_specs;
+        auto end_pre = std::chrono::high_resolution_clock::now();
+        double pre_sec = std::chrono::duration<double>(end_pre - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, pre_sec);
+        nlohmann::json out_j = run_multi_component_hierarchical(
+            *h_arch, cli, explicit_gc, [&](size_t ci, const LoadedCodonDataset& cds) {
+                if (should_run_stratified(h_arch.get(), ci, cli)) {
+                    return run_stratified_contrast_fel(*h_arch, ci, cds, cli, base_s, prov);
+                }
+                auto cf = ContrastFELAnalyzer::create_and_fit(cds.tree, cds.aln, base_s);
+                cf.run(false, false);
+                nlohmann::json cj = (cli.json_format == JSONFormat::Legacy)
+                    ? cf.to_legacy_json(cli.alignment_file, "")
+                    : cf.to_modern_json(cli.alignment_file, "", prov);
+                if (cli.json_format == JSONFormat::ModernV3 && cds.aln.hierarchical_meta) {
+                    attach_hierarchical_json_blocks(cj, *cds.aln.hierarchical_meta, cli.include_bubbles, cds.gcode.get());
+                }
+                return cj;
+            });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (should_run_stratified(h_arch.get(), h_comp_idx, cli)) {
+        ContrastFELSettings base_s;
+        base_s.p_value_threshold = pvalue_threshold;
+        base_s.q_value_threshold = qvalue_threshold;
+        base_s.shrinkage_lambda = shrinkage_lambda;
+        base_s.weight_homology = cli.weight_homology;
+        base_s.branch_specs = branch_specs;
+        Provenance prov0 = build_cli_provenance(cli, cli_cmd, start_iso, 0.0);
+        nlohmann::json out_j = run_stratified_contrast_fel(*h_arch, h_comp_idx, ds, cli, base_s, prov0);
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        if (cli.json_format == JSONFormat::ModernV3 && out_j.contains("provenance")) {
+            out_j["provenance"] = build_cli_provenance(cli, cli_cmd, start_iso, total_sec).to_json();
+        }
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
     auto& gcode = ds.gcode;
     auto& aln = ds.aln;
     auto& tree = ds.tree;
@@ -143,6 +194,7 @@ int run_contrast_fel(int argc, char* argv[]) {
     settings.p_value_threshold = pvalue_threshold;
     settings.q_value_threshold = qvalue_threshold;
     settings.shrinkage_lambda = shrinkage_lambda;
+    settings.weight_homology = cli.weight_homology;
     settings.branch_specs = branch_specs;
 
     auto progress_cb = [&](const std::string& task, [[maybe_unused]] double p) {
@@ -402,13 +454,14 @@ int run_contrast_fel(int argc, char* argv[]) {
     });
 
     try {
-        contrast_fel.save_json(cli.output_file, cli.alignment_file, contrast_fel.tree.to_newick(), prov, cli.json_format);
-        std::cout << Console::bold("Output:\n")
-                  << "  " << Console::muted("Analysis results saved to: ") << Console::brand(cli.output_file) << "\n\n";
-        if (!cli.html_file.empty()) {
-            hyphy::report::write_html_report(cli.output_file, cli.html_file);
-            std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
-                      << Console::brand(cli.html_file) << "\n\n";
+        nlohmann::json out_j = (cli.json_format == JSONFormat::Legacy)
+            ? contrast_fel.to_legacy_json(cli.alignment_file, contrast_fel.tree.to_newick())
+            : contrast_fel.to_modern_json(cli.alignment_file, contrast_fel.tree.to_newick(), prov);
+        if (cli.json_format == JSONFormat::ModernV3 && contrast_fel.aln.hierarchical_meta != nullptr) {
+            attach_hierarchical_json_blocks(out_j, *contrast_fel.aln.hierarchical_meta, cli.include_bubbles, gcode.get());
+        }
+        if (!write_cli_json_and_html(cli, out_j)) {
+            return 1;
         }
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error writing output: ") << e.what() << "\n";

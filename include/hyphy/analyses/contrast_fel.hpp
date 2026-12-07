@@ -136,6 +136,7 @@ struct ContrastFELSettings {
     Scalar shrinkage_lambda = 1.0;      // Empirical Bayes Ridge shrinkage parameter
     bool srv = true;                    // Synonymous rate variation (alpha varies per site)
     bool full_model = true;             // Full MG94 branch length re-optimization
+    bool weight_homology = false;       // Weight site LRTs by alignment homology posteriors
     std::string branch_specs = "";      // Predefined branch sets or auto-detect
     std::string branch_regex = "";
     std::vector<std::string> explicit_groups = {};
@@ -1280,6 +1281,50 @@ public:
             site_results[c] = pattern_results[p_idx];
             site_results[c].site_index = c;
             site_results[c].subs.site_index = c;
+            if (settings.weight_homology && c < aln.site_homology_posteriors.size()) {
+                const Scalar ws = LikelihoodEngine::effective_site_weight(aln, c, true);
+                if (ws < 1.0) {
+                    auto& sr = site_results[c];
+                    sr.raw_lrt *= ws;
+                    sr.penalized_lrt *= ws;
+                    if (K > 1) {
+                        sr.p_value = (sr.penalized_lrt > 0.0)
+                            ? hyphy::core::stats::chi2_p_value(sr.penalized_lrt, static_cast<Scalar>(K - 1))
+                            : 1.0;
+                    }
+                    sr.classification = (sr.p_value <= p_value_threshold) ? "different" : "equal";
+                    if (sr.p_value > p_value_threshold) {
+                        sr.contrast_tag = (K == 2) ? "Equal" : "Homogeneous";
+                    }
+                    if (!sr.pairwise.empty()) {
+                        for (auto& pw : sr.pairwise) {
+                            pw.lrt *= ws;
+                            if (K == 2) {
+                                pw.p_value = sr.p_value;
+                                pw.p_value_adjusted = sr.p_value;
+                            } else {
+                                pw.p_value = (pw.lrt > 0.0) ? std::erfc(std::sqrt(pw.lrt / 2.0)) : 1.0;
+                            }
+                        }
+                        if (K > 2) {
+                            std::vector<size_t> sort_order(sr.pairwise.size());
+                            std::iota(sort_order.begin(), sort_order.end(), 0);
+                            std::sort(sort_order.begin(), sort_order.end(), [&](size_t a, size_t b) {
+                                return sr.pairwise[a].p_value < sr.pairwise[b].p_value;
+                            });
+                            size_t m_pw = sr.pairwise.size();
+                            Scalar running_max = 0.0;
+                            for (size_t rank = 0; rank < m_pw; ++rank) {
+                                size_t oid = sort_order[rank];
+                                Scalar adj_p = std::min<Scalar>(
+                                    1.0, std::max(running_max, sr.pairwise[oid].p_value * static_cast<Scalar>(m_pw - rank)));
+                                running_max = adj_p;
+                                sr.pairwise[oid].p_value_adjusted = adj_p;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Benjamini-Hochberg FDR correction on penalized p-values across all sites

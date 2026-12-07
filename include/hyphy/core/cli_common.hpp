@@ -36,6 +36,8 @@
 
 namespace hyphy::core {
 
+class HierarchicalArchive;
+
 /**
  * @brief Shared CLI options across HyPhy 3 analysis executables.
  */
@@ -71,6 +73,19 @@ struct CommonCLIOptions {
     int num_threads = 0;
     Scalar pvalue_threshold = 0.10;
     JSONFormat json_format = JSONFormat::ModernV3;
+
+    // Hierarchical homology archive (.hnex / .hdb) options
+    bool code_explicitly_set = false;
+    int component_id = -1;
+    std::string squint_scale = "all";
+    std::string squint_clade;
+    std::string squint_region;
+    Scalar min_posterior = 0.0;
+    bool coding_blocks_only = false;
+    bool weight_homology = false;
+    std::string nuisance_sharing = "shared";
+    std::string partition_branches = "proportional";
+    bool include_bubbles = true;
 
     // Populated by parse_common_cli_arg if an invalid --json-format was supplied
     bool has_error = false;
@@ -292,6 +307,7 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
     if (arg == "--code" || arg == "-c") {
         if (!require_value()) return CommonArgResult::Error;
         opts.code_name = argv[++i];
+        opts.code_explicitly_set = true;
         return CommonArgParseStatus::Handled;
     }
     if (arg == "--branches" || arg == "--test-branches") {
@@ -396,6 +412,109 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         opts.show_progress = false;
         return CommonArgParseStatus::Handled;
     }
+    if (arg == "--component") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        try {
+            opts.component_id = static_cast<int>(
+                parse_nonneg_ull("--component", val, std::numeric_limits<int>::max()));
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--squint-scale") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        std::string low = val;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low != "all" && low != "global-core" && low != "global_core" &&
+            low != "global" && low != "core" && low != "clade-local" &&
+            low != "clade_local" && low != "clade") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --squint-scale '" + val +
+                "'. Expected 'all', 'global-core', or 'clade-local'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.squint_scale = val;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--clade") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.squint_clade = argv[++i];
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--region") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.squint_region = argv[++i];
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--min-posterior") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        try {
+            opts.min_posterior = parse_probability("--min-posterior", val);
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--coding-blocks" || arg == "--coding-blocks-only") {
+        opts.coding_blocks_only = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--weight-homology") {
+        opts.weight_homology = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--nuisance-sharing") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        std::string low = val;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low != "shared" && low != "joint" && low != "independent") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --nuisance-sharing '" + val +
+                "'. Expected 'shared', 'joint', or 'independent'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.nuisance_sharing = low;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--partition-branches") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        std::string low = val;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low != "proportional" && low != "fixed" && low != "free") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --partition-branches '" + val +
+                "'. Expected 'proportional', 'fixed', or 'free'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.partition_branches = low;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--include-bubbles") {
+        opts.include_bubbles = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--no-bubbles") {
+        opts.include_bubbles = false;
+        return CommonArgParseStatus::Handled;
+    }
     return CommonArgParseStatus::Unhandled;
 }
 
@@ -450,7 +569,9 @@ bool load_codon_dataset(
     const CommonCLIOptions& opts,
     LoadedCodonDataset& out,
     bool capture_ohmic_net = true,
-    bool allow_fallback_code = false
+    bool allow_fallback_code = false,
+    std::shared_ptr<const HierarchicalArchive>* out_archive = nullptr,
+    size_t* out_active_comp_idx = nullptr
 );
 
 /**

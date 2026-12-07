@@ -31,6 +31,18 @@ public:
         return user_requested_threads_storage();
     }
 
+    static inline Scalar pattern_weight(const SitePattern& pattern) {
+        return pattern.has_custom_weight ? pattern.effective_weight : static_cast<Scalar>(pattern.weight);
+    }
+
+    static inline Scalar effective_site_weight(const Alignment& aln, size_t site_idx, bool weight_enabled) {
+        if (!weight_enabled || site_idx >= aln.site_homology_posteriors.size()) {
+            return 1.0;
+        }
+        Scalar pp = aln.site_homology_posteriors[site_idx];
+        return std::isfinite(pp) ? std::clamp<Scalar>(pp, 0.0, 1.0) : 1.0;
+    }
+
     // Neumaier compensated summation for deterministic, high-precision reduction across site patterns
     static inline void neumaier_acc(Scalar& sum, Scalar& c, Scalar x) {
         Scalar t = sum + x;
@@ -375,10 +387,11 @@ public:
             }
 
             Scalar pattern_likelihood = gtr_model.pi.dot(node_L[tree.root_id]);
+            const Scalar pw = pattern_weight(pattern);
             if (pattern_likelihood > 0.0) {
-                return pattern.weight * (std::log(pattern_likelihood) + node_log_scale[tree.root_id]);
+                return pw * (std::log(pattern_likelihood) + node_log_scale[tree.root_id]);
             }
-            return pattern.weight * (-1e20);
+            return pw * (-1e20);
         };
 
 #ifdef _OPENMP
@@ -1094,7 +1107,7 @@ public:
                 size_t p_end = std::min(num_patterns, p_start + tile_size);
                 compute_inside_batch_in_place(tree, aln, p_start, p_end, leaf_to_taxon, P_branches, pi, S, tl_ws, P_bridges);
                 for (size_t p = p_start; p < p_end; ++p) {
-                    pattern_ll[p] = aln.patterns[p].weight * tl_ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                    pattern_ll[p] = pattern_weight(aln.patterns[p]) * tl_ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
                 }
             }
             return neumaier_sum(pattern_ll);
@@ -1111,7 +1124,7 @@ public:
                 size_t p_end = std::min(num_patterns, p_start + tile_size);
                 compute_inside_batch_in_place(tree, aln, p_start, p_end, leaf_to_taxon, P_branches, pi, S, ws, P_bridges);
                 for (size_t p = p_start; p < p_end; ++p) {
-                    pattern_ll[p] = aln.patterns[p].weight * ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
+                    pattern_ll[p] = pattern_weight(aln.patterns[p]) * ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
                 }
             }
         }
@@ -1615,8 +1628,9 @@ public:
                 size_t p = p_start + b;
                 Scalar L = ws.likelihood(b);
                 if (L > 0.0) {
-                    pattern_ll[p] = aln.patterns[p].weight * ws.log_likelihood(b);
-                    inv_L_vec(b) = aln.patterns[p].weight / L;
+                    const Scalar pw = pattern_weight(aln.patterns[p]);
+                    pattern_ll[p] = pw * ws.log_likelihood(b);
+                    inv_L_vec(b) = pw / L;
                 } else {
                     inv_L_vec(b) = 0.0;
                 }
@@ -1859,8 +1873,9 @@ public:
                         size_t p = p_start + b;
                         Scalar L = ws.likelihood(b);
                         if (L > 0.0) {
-                            pattern_ll[p] = aln.patterns[p].weight * ws.log_likelihood(b);
-                            inv_L_vec(b) = aln.patterns[p].weight / L;
+                            const Scalar pw = pattern_weight(aln.patterns[p]);
+                            pattern_ll[p] = pw * ws.log_likelihood(b);
+                            inv_L_vec(b) = pw / L;
                         } else {
                             inv_L_vec(b) = 0.0;
                         }

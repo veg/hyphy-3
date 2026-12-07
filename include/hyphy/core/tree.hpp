@@ -749,6 +749,32 @@ public:
         return nodes.size();
     }
 
+    static std::string quote_newick_label(const std::string& s) {
+        if (s.empty()) return "";
+        bool needs_quote = false;
+        for (unsigned char uc : s) {
+            if (std::isspace(uc) || uc == '(' || uc == ')' || uc == '[' || uc == ']' ||
+                uc == '{' || uc == '}' || uc == ':' || uc == ';' || uc == ',' ||
+                uc == '\'' || uc == '"') {
+                needs_quote = true;
+                break;
+            }
+        }
+        if (!needs_quote) return s;
+        std::string out;
+        out.reserve(s.size() + 2);
+        out.push_back('\'');
+        for (char c : s) {
+            if (c == '\'') {
+                out += "''";
+            } else {
+                out.push_back(c);
+            }
+        }
+        out.push_back('\'');
+        return out;
+    }
+
     std::string to_newick(bool include_branch_lengths = true) const {
         if (root_id == INVALID_INDEX || nodes.empty()) return "";
         auto write_node = [&](auto& self, int32_t nid) -> std::string {
@@ -762,7 +788,7 @@ public:
                 }
                 res += ")";
             }
-            res += node.name;
+            res += quote_newick_label(node.name);
             if (!node.model_tag.empty()) {
                 res += "{" + node.model_tag + "}";
             }
@@ -798,7 +824,7 @@ public:
             const auto& nd = nodes[nid];
             if (nd.is_leaf) {
                 if (keep_lower.count(to_lower_str(nd.name)) > 0) {
-                    std::string token = nd.name;
+                    std::string token = quote_newick_label(nd.name);
                     if (!nd.model_tag.empty()) token += "{" + nd.model_tag + "}";
                     return {token, nd.branch_length};
                 }
@@ -816,6 +842,10 @@ public:
             }
             if (kept_children.size() == 1) {
                 Scalar merged_bl = kept_children[0].second + ((nid == root_id) ? 0.0 : nd.branch_length);
+                if (nid != root_id && !nd.model_tag.empty() && !kept_children[0].first.empty() &&
+                    kept_children[0].first.back() != '}') {
+                    kept_children[0].first += "{" + nd.model_tag + "}";
+                }
                 return {kept_children[0].first, merged_bl};
             }
             std::ostringstream oss;
@@ -824,7 +854,7 @@ public:
                 if (i > 0) oss << ",";
                 oss << kept_children[i].first << ":" << std::setprecision(10) << kept_children[i].second;
             }
-            oss << ")" << nd.name;
+            oss << ")" << quote_newick_label(nd.name);
             if (!nd.model_tag.empty()) oss << "{" + nd.model_tag + "}";
             return {oss.str(), (nid == root_id) ? 0.0 : nd.branch_length};
         };

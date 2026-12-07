@@ -31,6 +31,8 @@
 #include "hyphy/core/ohmic_network.hpp"
 #include "hyphy/core/wheatstone_likelihood.hpp"
 #include "hyphy/analyses/ohmic.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
+#include "hyphy/analyses/horizon_bubbles.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -103,7 +105,18 @@ NB_MODULE(_hyphy3, m) {
         .def_prop_ro("num_sites", [](const Alignment& a) { return a.num_codons; })
         .def_prop_ro("num_patterns", [](const Alignment& a) { return a.patterns.size(); })
         .def_ro("embedded_tree_newick", &Alignment::embedded_tree_newick)
-        .def_ro("taxon_names", &Alignment::taxon_names);
+        .def_ro("taxon_names", &Alignment::taxon_names)
+        .def_ro("site_homology_posteriors", &Alignment::site_homology_posteriors)
+        .def_static("from_hnex", [](const std::string& path_or_str, const std::string& code_name, int component_id) {
+            HierarchicalArchive arch = HierarchicalArchive::is_hnex_text(path_or_str)
+                ? HierarchicalArchive::from_hnex_str(path_or_str)
+                : HierarchicalArchive::load(path_or_str, component_id);
+            auto gcode = code_name.empty() ? std::shared_ptr<const GeneticCode>(nullptr) : GeneticCode::from_name(code_name);
+            MaterializeOptions opts;
+            opts.component_id = component_id;
+            opts.allow_auto_mito_code = code_name.empty();
+            return arch.materialize_component(0, opts, gcode);
+        }, "filepath_or_str"_a, "code_name"_a = "", "component_id"_a = -1, nb::call_guard<nb::gil_scoped_release>());
 
     // MG94Parameters
     nb::class_<MG94Parameters>(m, "MG94Parameters")
@@ -1065,4 +1078,134 @@ NB_MODULE(_hyphy3, m) {
         .def("run", [](OhmicAnalyzer& analyzer) {
             return analyzer.run(nullptr);
         }, nb::call_guard<nb::gil_scoped_release>());
+
+    // Hierarchical SQUINT Alignments (.hnex / .hdb) & Horizon Bubbles
+    nb::enum_<ColumnScale>(m, "ColumnScale")
+        .value("GlobalFine", ColumnScale::GlobalFine)
+        .value("CladeLocalFine", ColumnScale::CladeLocalFine)
+        .value("LineagePrivate", ColumnScale::LineagePrivate);
+
+    nb::enum_<SquintMode>(m, "SquintMode")
+        .value("Codon", SquintMode::Codon)
+        .value("Protein", SquintMode::Protein)
+        .value("Dna", SquintMode::Dna)
+        .value("Hybrid", SquintMode::Hybrid);
+
+    nb::enum_<SquintScaleFilter>(m, "SquintScaleFilter")
+        .value("All", SquintScaleFilter::All)
+        .value("GlobalCoreOnly", SquintScaleFilter::GlobalCoreOnly)
+        .value("CladeLocalOnly", SquintScaleFilter::CladeLocalOnly);
+
+    nb::class_<FrameshiftRecord>(m, "FrameshiftRecord")
+        .def(nb::init<>())
+        .def_ro("seq_name", &FrameshiftRecord::seq_name)
+        .def_ro("approx_codon_pos", &FrameshiftRecord::approx_codon_pos)
+        .def_ro("nt_pos", &FrameshiftRecord::nt_pos)
+        .def_ro("phase_shift", &FrameshiftRecord::phase_shift)
+        .def_ro("mdl_gain_nats", &FrameshiftRecord::mdl_gain_nats);
+
+    nb::class_<HorizonBubbleRecord>(m, "HorizonBubbleRecord")
+        .def(nb::init<>())
+        .def_ro("tree_merge_step", &HorizonBubbleRecord::tree_merge_step)
+        .def_ro("split_node_id", &HorizonBubbleRecord::split_node_id)
+        .def_ro("left_node_id", &HorizonBubbleRecord::left_node_id)
+        .def_ro("right_node_id", &HorizonBubbleRecord::right_node_id)
+        .def_ro("left_clade_size", &HorizonBubbleRecord::left_clade_size)
+        .def_ro("right_clade_size", &HorizonBubbleRecord::right_clade_size)
+        .def_ro("left_col_span", &HorizonBubbleRecord::left_col_span)
+        .def_ro("right_col_span", &HorizonBubbleRecord::right_col_span)
+        .def_ro("dominant_biophys_class", &HorizonBubbleRecord::dominant_biophys_class)
+        .def_ro("macro_biophys_gain_nats", &HorizonBubbleRecord::macro_biophys_gain_nats)
+        .def_ro("delta_hydropathy", &HorizonBubbleRecord::delta_hydropathy)
+        .def_ro("delta_charge", &HorizonBubbleRecord::delta_charge);
+
+    nb::class_<StratifiedPartition>(m, "StratifiedPartition")
+        .def(nb::init<>())
+        .def_ro("partition_id", &StratifiedPartition::partition_id)
+        .def_ro("scale", &StratifiedPartition::scale)
+        .def_ro("owner_node_id", &StratifiedPartition::owner_node_id)
+        .def_ro("owner_clade_label", &StratifiedPartition::owner_clade_label)
+        .def_ro("leaf_names", &StratifiedPartition::leaf_names)
+        .def_ro("component_col_indices", &StratifiedPartition::component_col_indices)
+        .def_ro("alignment", &StratifiedPartition::alignment)
+        .def_ro("tree", &StratifiedPartition::tree)
+        .def_ro("freq_source", &StratifiedPartition::freq_source)
+        .def_ro("branch_scale", &StratifiedPartition::branch_scale)
+        .def_ro("delta_aicc_f3x4", &StratifiedPartition::delta_aicc_f3x4);
+
+    nb::class_<MaterializeOptions>(m, "MaterializeOptions")
+        .def(nb::init<>())
+        .def_rw("component_id", &MaterializeOptions::component_id)
+        .def_rw("scale_filter", &MaterializeOptions::scale_filter)
+        .def_rw("clade_label", &MaterializeOptions::clade_label)
+        .def_rw("taxa_filter", &MaterializeOptions::taxa_filter)
+        .def_rw("region_spec", &MaterializeOptions::region_spec)
+        .def_rw("min_posterior", &MaterializeOptions::min_posterior)
+        .def_rw("coding_blocks_only", &MaterializeOptions::coding_blocks_only)
+        .def_rw("weight_homology", &MaterializeOptions::weight_homology)
+        .def_rw("as_nucleotide", &MaterializeOptions::as_nucleotide)
+        .def_rw("allow_non_codon", &MaterializeOptions::allow_non_codon)
+        .def_rw("allow_auto_mito_code", &MaterializeOptions::allow_auto_mito_code)
+        .def_rw("do_finalize", &MaterializeOptions::do_finalize);
+
+    nb::class_<StratifiedOptions>(m, "StratifiedOptions")
+        .def(nb::init<>())
+        .def_rw("min_posterior", &StratifiedOptions::min_posterior)
+        .def_rw("coding_blocks_only", &StratifiedOptions::coding_blocks_only)
+        .def_rw("weight_homology", &StratifiedOptions::weight_homology)
+        .def_rw("include_global_core", &StratifiedOptions::include_global_core)
+        .def_rw("include_clade_local", &StratifiedOptions::include_clade_local)
+        .def_rw("min_clade_taxa", &StratifiedOptions::min_clade_taxa)
+        .def_rw("aicc_min_codons", &StratifiedOptions::aicc_min_codons)
+        .def_rw("aicc_promo_threshold", &StratifiedOptions::aicc_promo_threshold);
+
+    nb::class_<HierarchicalArchive>(m, "HierarchicalArchive")
+        .def_static("from_hnex_str", &HierarchicalArchive::from_hnex_str, "content"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_hnex_file", &HierarchicalArchive::from_hnex_file, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_hdb_file", &HierarchicalArchive::from_hdb_file,
+                    "filepath"_a, "component_filter"_a = -1, "region_spec"_a = "", nb::call_guard<nb::gil_scoped_release>())
+        .def_static("load", &HierarchicalArchive::load,
+                    "filepath"_a, "component_filter"_a = -1, "region_spec"_a = "", nb::call_guard<nb::gil_scoped_release>())
+        .def_ro("format_version", &HierarchicalArchive::format_version)
+        .def_ro("mode", &HierarchicalArchive::mode)
+        .def_ro("mito_tga_trp", &HierarchicalArchive::mito_tga_trp)
+        .def("num_components", [](const HierarchicalArchive& a) { return a.components.size(); })
+        .def("component_summary", [](const HierarchicalArchive& a, size_t comp_idx) -> std::string {
+            if (comp_idx >= a.components.size()) {
+                throw std::out_of_range("HierarchicalArchive component index out of range");
+            }
+            const auto& c = a.components[comp_idx];
+            nlohmann::json j = {
+                {"comp_id", c.comp_id},
+                {"num_taxa", c.seq_ids.size()},
+                {"num_columns", c.num_columns},
+                {"num_global_fine_cols", c.num_global_fine_cols},
+                {"num_clade_local_cols", c.num_clade_local_cols},
+                {"num_lineage_private_cols", c.num_lineage_private_cols},
+                {"mean_core_posterior", c.mean_core_posterior},
+                {"newick_tree", c.newick_tree},
+                {"horizon_bubbles_count", c.horizon_bubbles.size()},
+                {"frameshifts_repaired_count", c.frameshifts_repaired.size()}
+            };
+            return j.dump();
+        }, "comp_idx"_a = 0)
+        .def("horizon_bubbles", [](const HierarchicalArchive& a, size_t comp_idx) {
+            return a.components.at(comp_idx).horizon_bubbles;
+        }, "comp_idx"_a = 0)
+        .def("frameshifts", [](const HierarchicalArchive& a, size_t comp_idx) {
+            return a.components.at(comp_idx).frameshifts_repaired;
+        }, "comp_idx"_a = 0)
+        .def("materialize_component", [](const HierarchicalArchive& a, size_t comp_idx, const MaterializeOptions& opts, const std::string& code_name) {
+            auto gc = code_name.empty() ? std::shared_ptr<const GeneticCode>(nullptr) : GeneticCode::from_name(code_name);
+            return a.materialize_component(comp_idx, opts, gc);
+        }, "comp_idx"_a = 0, "opts"_a = MaterializeOptions{}, "code_name"_a = "", nb::call_guard<nb::gil_scoped_release>())
+        .def("materialize_stratified_partitions", [](const HierarchicalArchive& a, size_t comp_idx, const Tree& fitted_backbone_tree, const Alignment& full_comp_aln, const StratifiedOptions& opts) {
+            return a.materialize_stratified_partitions(comp_idx, fitted_backbone_tree, full_comp_aln, opts).partitions;
+        }, "comp_idx"_a, "fitted_backbone_tree"_a, "full_comp_aln"_a, "opts"_a = StratifiedOptions{}, nb::call_guard<nb::gil_scoped_release>())
+        .def("analyze_bubbles_json", [](const HierarchicalArchive& a, size_t comp_idx, const std::string& code_name) -> std::string {
+            auto gc = code_name.empty() ? std::shared_ptr<const GeneticCode>(nullptr) : GeneticCode::from_name(code_name);
+            auto res = HorizonBubbleAnalyzer::analyze(a, comp_idx, gc.get());
+            return HorizonBubbleAnalyzer::to_json(res).dump();
+        }, "comp_idx"_a = 0, "code_name"_a = "", nb::call_guard<nb::gil_scoped_release>());
+
 }

@@ -5,6 +5,7 @@
 #include "hyphy/analyses/prime.hpp"
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/provenance.hpp"
+#include "hyphy/core/hierarchical_alignment.hpp"
 
 namespace hyphy::analyses {
 
@@ -188,6 +189,7 @@ nlohmann::json PRIMEResult::to_modern_json(
         table.add_column("adj_p_" + p.name, {"number", "Holm-Bonferroni adjusted p-value for " + p.name}, col_adj_pv[p.name]);
         table.add_column("class_" + p.name, {"string", "Classification for " + p.name + " (Conserved, Changing, Neutral)"}, col_cls[p.name]);
     }
+    append_hierarchical_site_columns(table, aln);
     j["site_results"] = table.to_json();
 
     return j;

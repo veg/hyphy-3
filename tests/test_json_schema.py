@@ -1,6 +1,8 @@
 import os
 import sys
 import json
+import subprocess
+import tempfile
 import pytest
 
 try:
@@ -635,6 +637,122 @@ def test_forecast_modern_json_schema_and_numpy():
     assert modern["site_results"]["row_count"] == 187
     print("FORECAST Modern JSON Schema & NumPy tensor tests passed successfully!")
 
+def test_hierarchical_squint_bindings_and_schemas():
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    squint_dir = os.path.join(repo_root, "tests", "data", "squint")
+    fel_schema_path = os.path.join(repo_root, "schemas", "v3", "fel.v3.schema.json")
+    char_schema_path = os.path.join(repo_root, "schemas", "v3", "characterize.v3.schema.json")
+    hyphy3_bin = os.environ.get("HYPHY3_BIN", os.path.join(repo_root, "build", "hyphy3"))
+
+    assert os.path.exists(fel_schema_path), f"Missing schema: {fel_schema_path}"
+    assert os.path.exists(char_schema_path), f"Missing schema: {char_schema_path}"
+    assert os.path.exists(hyphy3_bin), f"Missing CLI binary: {hyphy3_bin}"
+
+    with open(fel_schema_path) as sf:
+        fel_schema = json.load(sf)
+    with open(char_schema_path) as cf:
+        char_schema = json.load(cf)
+
+    # 1. Python nanobind checks on SQUINT fixtures
+    cd2_hnex = os.path.join(squint_dir, "cd2.hnex")
+    cd2_hdb = os.path.join(squint_dir, "cd2.hdb")
+    kringle_hnex = os.path.join(squint_dir, "kringle.hnex")
+    gjd2_hnex = os.path.join(squint_dir, "gjd2_bubble.hnex")
+    mixed_hnex = os.path.join(squint_dir, "mixed_k7.hnex")
+    lenti_hnex = os.path.join(squint_dir, "lentivirus_vpx_vpu.hnex")
+
+    arch_cd2 = hp.HierarchicalArchive.load(cd2_hnex)
+    assert arch_cd2.num_components() == 1
+    assert arch_cd2.mode == hp.SquintMode.Codon
+    comp0 = json.loads(arch_cd2.component_summary(0))
+    assert comp0["num_taxa"] == 10
+    assert comp0["num_global_fine_cols"] == 179
+    assert comp0["num_clade_local_cols"] == 20
+
+    arch_cd2_hdb = hp.HierarchicalArchive.load(cd2_hdb)
+    assert arch_cd2_hdb.num_components() == 1
+    comp0_hdb = json.loads(arch_cd2_hdb.component_summary(0))
+    assert comp0_hdb["num_columns"] == comp0["num_columns"]
+
+    aln_from_hnex = hp.Alignment.from_hnex(cd2_hnex)
+    assert aln_from_hnex.num_taxa == 10
+    assert len(aln_from_hnex.site_homology_posteriors) == aln_from_hnex.num_sites
+
+    arch_kringle = hp.HierarchicalArchive.load(kringle_hnex)
+    fs_list = arch_kringle.frameshifts(0)
+    assert any(fs.seq_name == "fa12_human" and fs.phase_shift == 2 and fs.nt_pos == 105 for fs in fs_list)
+
+    arch_gjd2 = hp.HierarchicalArchive.load(gjd2_hnex)
+    assert arch_gjd2.mode == hp.SquintMode.Protein
+    bubs = json.loads(arch_gjd2.analyze_bubbles_json(0))
+    assert isinstance(bubs, list) and len(bubs) >= 1
+    assert bubs[0]["left_clade_size"] == 10 and bubs[0]["right_clade_size"] == 8
+    feat_map = bubs[0]["feature_tests"]
+    assert feat_map["length_tokens"]["mann_whitney_p"] < 0.05
+    assert feat_map["gpc_disorder_fraction"]["mann_whitney_p"] < 0.05
+
+    arch_mixed = hp.HierarchicalArchive.load(mixed_hnex)
+    assert arch_mixed.num_components() == 7
+
+    # 2. CLI JSON Schema validation for FEL (.hnex: cd2, lentivirus --weight-homology, mixed_k7 K=7)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cd2_fel_out = os.path.join(tmpdir, "cd2.FEL.json")
+        r1 = subprocess.run(
+            [hyphy3_bin, "fel", "--alignment", cd2_hnex, "--quick", "--no-progress", "--output", cd2_fel_out],
+            capture_output=True, text=True, check=True
+        )
+        assert r1.returncode == 0
+        with open(cd2_fel_out) as f:
+            cd2_fel = json.load(f)
+        jsonschema.validate(instance=cd2_fel, schema=fel_schema)
+        assert "hierarchical" in cd2_fel
+        assert "partitions" in cd2_fel["dataset"]
+        assert "homology_posterior" in cd2_fel["site_results"]["data"]
+
+        lenti_fel_out = os.path.join(tmpdir, "lenti.FEL.json")
+        r2 = subprocess.run(
+            [hyphy3_bin, "fel", "--alignment", lenti_hnex, "--weight-homology", "--quick", "--no-progress", "--output", lenti_fel_out],
+            capture_output=True, text=True, check=True
+        )
+        assert r2.returncode == 0
+        with open(lenti_fel_out) as f:
+            lenti_fel = json.load(f)
+        jsonschema.validate(instance=lenti_fel, schema=fel_schema)
+        assert "hierarchical" in lenti_fel
+        assert "partitions" in lenti_fel["dataset"]
+        assert "homology_posterior" in lenti_fel["site_results"]["data"]
+
+        k7_fel_out = os.path.join(tmpdir, "mixed_k7.FEL.json")
+        r3 = subprocess.run(
+            [hyphy3_bin, "fel", "--alignment", mixed_hnex, "--quick", "--no-progress", "--output", k7_fel_out],
+            capture_output=True, text=True, check=True
+        )
+        assert r3.returncode == 0
+        with open(k7_fel_out) as f:
+            k7_fel = json.load(f)
+        jsonschema.validate(instance=k7_fel, schema=fel_schema)
+        assert "components" in k7_fel and len(k7_fel["components"]) == 7
+        assert sum(1 for c in k7_fel["components"] if "skipped_reason" in c) == 4
+        assert sum(1 for c in k7_fel["components"] if "result" in c) == 3
+
+        # 3. CLI JSON Schema validation for strict characterize.v3.schema.json (additionalProperties: false)
+        cd2_char_out = os.path.join(tmpdir, "cd2.CHARACTERIZE.json")
+        r4 = subprocess.run(
+            [hyphy3_bin, "characterize", "--alignment", cd2_hnex, "--no-spr", "--no-html", "--quiet", "--output", cd2_char_out],
+            capture_output=True, text=True, check=True
+        )
+        assert r4.returncode == 0
+        with open(cd2_char_out) as f:
+            cd2_char = json.load(f)
+        jsonschema.validate(instance=cd2_char, schema=char_schema)
+        assert "hierarchical" in cd2_char
+        assert "horizon_bubbles" in cd2_char["hierarchical"]
+        assert "frameshifts_repaired" in cd2_char["hierarchical"]
+        assert "partitions_summary" in cd2_char["hierarchical"]
+
+    print("Hierarchical SQUINT Python bindings & v3 JSON Schema tests passed successfully!")
+
+
 if __name__ == "__main__":
     test_fel_modern_and_legacy_json_schema()
     test_fel_branch_subset_json_schema()
@@ -649,6 +767,7 @@ if __name__ == "__main__":
     test_dfel_json_schema()
     test_ohmic_modern_and_legacy_json_schema()
     test_forecast_modern_json_schema_and_numpy()
+    test_hierarchical_squint_bindings_and_schemas()
 
 
 

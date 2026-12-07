@@ -263,7 +263,8 @@ private:
         // 4. Mold-Protozoan-mtDNA
         register_code("Mold-Protozoan-mtDNA", 3, {
             {56, 18}
-        }, {"mold_protozoan_mtdna", "mold-mtdna", "transl_table=4", "4"});
+        }, {"mold_protozoan_mtdna", "mold-mtdna", "transl_table=4", "4",
+            "squint-mito-tga-trp", "squint_mito_tga_trp", "mito-tga-trp", "mycoplasma"});
 
         // 5. Invertebrate-mtDNA
         register_code("Invertebrate-mtDNA", 4, {

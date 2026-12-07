@@ -4,6 +4,7 @@
 #include "hyphy/analyses/directional_fel.hpp"
 #include "hyphy/analyses/prime.hpp"
 #include "hyphy/analyses/toggle.hpp"
+#include "hyphy/analyses/horizon_bubbles.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/stats.hpp"
 #include "hyphy/core/json_output.hpp"
@@ -323,6 +324,9 @@ struct CharacterizeResult {
     size_t branches_relaxed = 0;
     size_t branches_loss_of_constraint = 0;
 
+    std::shared_ptr<const core::HierarchicalComponentMeta> hierarchical_meta;
+    nlohmann::json horizon_bubbles_json = nlohmann::json::array();
+
     double runtime_seconds = 0.0;
 };
 
@@ -429,16 +433,79 @@ public:
         jas.enable_coupled_topology_search = settings.enable_coupled_spr;
         jas.keep_pseudogenes = settings.keep_pseudogenes;
         jas.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
+        if (input_aln.hierarchical_meta != nullptr) {
+            jas.skip_window_realignment = true;
+            jas.enable_coupled_topology_search = false;
+        }
         if (input_tree.has_value() && !settings.enable_coupled_spr) {
             jas.em_iterations = 1;
         }
         jas.run_marginalized_fel = true;
         jas.quiet = settings.quiet;
 
+        const Alignment* jae_aln_ptr = &input_aln;
+        Alignment sliced_core_aln;
+        if (input_aln.hierarchical_meta != nullptr &&
+            input_aln.hierarchical_meta->site_scales.size() == input_aln.num_codons) {
+            const auto& hm = *input_aln.hierarchical_meta;
+            std::vector<size_t> core_sites;
+            core_sites.reserve(input_aln.num_codons);
+            for (size_t s = 0; s < input_aln.num_codons; ++s) {
+                if (hm.site_scales[s] == core::ColumnScale::GlobalFine) {
+                    core_sites.push_back(s);
+                }
+            }
+            if (core_sites.size() >= 20 && core_sites.size() < input_aln.num_codons) {
+                auto core_meta = std::make_shared<core::HierarchicalComponentMeta>(hm);
+                core_meta->orig_col_map.clear();
+                core_meta->site_scales.clear();
+                core_meta->site_owner_nodes.clear();
+                core_meta->site_owner_labels.clear();
+                core_meta->site_owner_leaves.clear();
+                std::vector<std::string> rows(input_aln.num_taxa);
+                for (auto& r : rows) r.reserve(core_sites.size() * 3);
+                std::vector<Scalar> core_pp;
+                core_pp.reserve(core_sites.size());
+
+                for (size_t s : core_sites) {
+                    for (size_t t = 0; t < input_aln.num_taxa; ++t) {
+                        const auto& rs = input_aln.sequences[t].raw_seq;
+                        if (3 * s + 3 <= rs.size()) {
+                            rows[t].append(rs, 3 * s, 3);
+                        } else {
+                            rows[t].append("---");
+                        }
+                    }
+                    core_pp.push_back(
+                        (s < input_aln.site_homology_posteriors.size())
+                            ? input_aln.site_homology_posteriors[s] : 1.0);
+                    if (s < hm.orig_col_map.size()) core_meta->orig_col_map.push_back(hm.orig_col_map[s]);
+                    core_meta->site_scales.push_back(hm.site_scales[s]);
+                    if (s < hm.site_owner_nodes.size()) core_meta->site_owner_nodes.push_back(hm.site_owner_nodes[s]);
+                    if (s < hm.site_owner_labels.size()) core_meta->site_owner_labels.push_back(hm.site_owner_labels[s]);
+                    if (s < hm.site_owner_leaves.size()) core_meta->site_owner_leaves.push_back(hm.site_owner_leaves[s]);
+                }
+                for (size_t t = 0; t < input_aln.num_taxa; ++t) {
+                    sliced_core_aln.add_sequence(input_aln.sequences[t].name, std::move(rows[t]));
+                }
+                sliced_core_aln.embedded_tree_newick = input_aln.embedded_tree_newick;
+                sliced_core_aln.site_homology_posteriors = std::move(core_pp);
+                sliced_core_aln.hierarchical_meta = std::move(core_meta);
+                sliced_core_aln.finalize(input_aln.code);
+                jae_aln_ptr = &sliced_core_aln;
+            }
+        }
+
         JointAlignEngine jae(jas);
-        auto ja_res = jae.run(input_aln, input_tree);
+        auto ja_res = jae.run(*jae_aln_ptr, input_tree);
 
         auto res = run_unified_tensor_characterization(std::move(ja_res));
+        if (input_aln.hierarchical_meta != nullptr) {
+            res.hierarchical_meta = input_aln.hierarchical_meta;
+            auto bres = HorizonBubbleAnalyzer::analyze(
+                *input_aln.hierarchical_meta, input_aln.code.get());
+            res.horizon_bubbles_json = HorizonBubbleAnalyzer::to_json(bres);
+        }
         res.input_mode = "aligned";
         if (input_tree.has_value()) {
             res.tree_source = "user_supplied";
@@ -781,6 +848,13 @@ public:
             {"false_positive_sites_eliminated", res.joint_align.false_positive_sites_eliminated},
             {"true_positive_sites_rescued", res.joint_align.true_positive_sites_rescued}
         };
+
+        if (res.hierarchical_meta != nullptr) {
+            j["hierarchical"] = HorizonBubbleAnalyzer::build_hierarchical_json_block(
+                *res.hierarchical_meta, true,
+                res.joint_align.map_alignment.code.get(),
+                &res.horizon_bubbles_json);
+        }
 
         return j.dump(2);
     }
@@ -1537,6 +1611,17 @@ public:
       </div>
     </div>
 
+    <div id="hierarchicalDossierCard" class="card" style="display:none;">
+      <div class="card-header">
+        <div>
+          <div class="card-title">Hierarchical Homology, Repaired Frameshifts &amp; Horizon Bubbles</div>
+          <div class="card-subtitle">Multi-scale SQUINT alignment provenance, programmed/sequencing frameshifts, and evolutionary clade-transition bubbles</div>
+        </div>
+        <span id="hierarchicalCountPill" class="pill pill-active"></span>
+      </div>
+      <div id="hierarchicalDossierContainer"></div>
+    </div>
+
     <div class="card">
       <div class="card-header">
         <div>
@@ -2149,7 +2234,83 @@ function renderIntegrityTab() {
         </tbody></table></div>`}
   `;
 
+  renderHierarchicalDossier();
   renderAdmissionTable();
+}
+
+function renderHierarchicalDossier() {
+  const h = DATA.hierarchical;
+  const card = document.getElementById('hierarchicalDossierCard');
+  if (!h || !card) return;
+  card.style.display = '';
+  const bubs = h.horizon_bubbles || [];
+  const fshifts = h.frameshifts_repaired || [];
+  document.getElementById('hierarchicalCountPill').textContent =
+    `Comp ${h.active_component_id ?? 0}/${h.components_total ?? 1} · ${bubs.length} Bubble(s) · ${fshifts.length} Frameshift(s)`;
+
+  let html = `
+    <div class="kv-grid" style="margin-bottom:12px;">
+      <div class="kv-box"><div class="k">Archive Mode / Columns</div><div class="v">${escHtml(h.mode || 'codon')} (${h.num_columns || 0} cols)</div></div>
+      <div class="kv-box"><div class="k">Global Core Columns</div><div class="v">${h.num_global_fine_cols || 0} (mean PP=${fmtNum(h.mean_core_posterior, 3)})</div></div>
+      <div class="kv-box"><div class="k">Clade-Local / Private</div><div class="v">${h.num_clade_local_cols || 0} / ${h.num_lineage_private_cols || 0}</div></div>
+      <div class="kv-box"><div class="k">Horizon Bubbles / Frameshifts</div><div class="v">${bubs.length} / ${fshifts.length}</div></div>
+    </div>
+  `;
+
+  if (fshifts.length > 0) {
+    html += `
+      <div style="font-weight:700;font-size:12px;margin:10px 0 6px;">Repaired Frameshifts (${fshifts.length}):</div>
+      <div class="table-wrap" style="margin-bottom:12px;">
+        <table>
+          <thead><tr><th>Taxon</th><th class="num">NT Pos</th><th class="num">Approx Codon</th><th class="num">Phase Shift</th><th class="num">MDL Gain (nats)</th></tr></thead>
+          <tbody>
+            ${fshifts.map(f => `
+              <tr>
+                <td><b>${escHtml(f.seq_name)}</b></td>
+                <td class="num">${f.nt_pos}</td>
+                <td class="num">${f.approx_codon_pos}</td>
+                <td class="num"><span class="pill pill-warn">+${f.phase_shift} nt</span></td>
+                <td class="num">${fmtNum(f.mdl_gain_nats, 2)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  if (bubs.length > 0) {
+    html += `
+      <div style="font-weight:700;font-size:12px;margin:10px 0 6px;">Horizon Bubbles &amp; Clade Transitions (${bubs.length}):</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Split (Left vs Right)</th><th class="num">Spans</th><th>Dominant Class</th><th class="num">Length Diff (MW p)</th><th class="num">Charge/Res g (MW p)</th><th class="num">Hydro g (MW p)</th></tr></thead>
+          <tbody>
+            ${bubs.map(b => {
+              const ft = b.feature_tests || {};
+              const fl = ft.length_tokens || ft.length_nt || {};
+              const fc = ft.net_charge_per_res || {};
+              const fh = ft.mean_hydropathy || {};
+              return `
+                <tr>
+                  <td><b>${escHtml(b.left_clade_label || ('Node ' + b.left_node_id))}</b> (n=${b.left_clade_size}) vs <b>${escHtml(b.right_clade_label || ('Node ' + b.right_node_id))}</b> (n=${b.right_clade_size})</td>
+                  <td class="num">${b.left_col_span} vs ${b.right_col_span}</td>
+                  <td><span class="pill pill-prop">${escHtml(b.dominant_biophys_class || '—')}</span></td>
+                  <td class="num">${fmtNum(fl.delta_mean, 1)} (p=${fmtP(fl.mann_whitney_p)})</td>
+                  <td class="num">${fmtNum(fc.hedges_g, 2)} (p=${fmtP(fc.mann_whitney_p)})</td>
+                  <td class="num">${fmtNum(fh.hedges_g, 2)} (p=${fmtP(fh.mann_whitney_p)})</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } else {
+    html += `<div style="color:var(--muted);font-size:12px;">No horizon bubbles recorded in active hierarchical component.</div>`;
+  }
+
+  document.getElementById('hierarchicalDossierContainer').innerHTML = html;
 }
 
 function renderAdmissionTable() {

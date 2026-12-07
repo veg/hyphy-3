@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/fel.hpp"
+#include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
 #include <string>
@@ -114,9 +115,68 @@ int run_fel(int argc, char* argv[]) {
     std::string cli_cmd = join_cli_command(argc, argv);
 
     LoadedCodonDataset data;
-    if (!load_codon_dataset(opts, data)) {
+    std::shared_ptr<const HierarchicalArchive> h_arch;
+    size_t h_comp_idx = 0;
+    if (!load_codon_dataset(opts, data, true, false, &h_arch, &h_comp_idx)) {
         return 1;
     }
+
+    if (h_arch && h_arch->components.size() > 1 && opts.component_id < 0) {
+        std::shared_ptr<const GeneticCode> explicit_gc =
+            opts.code_explicitly_set ? GeneticCode::from_name(opts.code_name) : nullptr;
+        FELSettings base_s;
+        base_s.p_value_threshold = opts.pvalue_threshold;
+        base_s.srv = srv_enabled;
+        base_s.full_model = opts.full_model;
+        base_s.weight_homology = opts.weight_homology;
+        base_s.test_branches = opts.branches;
+        base_s.test_branch_regex = opts.branch_regex;
+        auto end_pre = std::chrono::high_resolution_clock::now();
+        double pre_sec = std::chrono::duration<double>(end_pre - start_time).count();
+        Provenance prov = build_cli_provenance(opts, cli_cmd, start_iso, pre_sec);
+        nlohmann::json out_j = run_multi_component_hierarchical(
+            *h_arch, opts, explicit_gc, [&](size_t ci, const LoadedCodonDataset& cds) {
+                if (should_run_stratified(h_arch.get(), ci, opts)) {
+                    return run_stratified_fel(*h_arch, ci, cds, opts, base_s, prov);
+                }
+                auto fa = FELAnalyzer::create_and_fit(cds.tree, cds.aln, base_s);
+                fa.run(false, false);
+                nlohmann::json cj = fa.to_json(opts.alignment_file, "", opts.json_format, prov);
+                if (opts.json_format == JSONFormat::ModernV3 && cds.aln.hierarchical_meta) {
+                    attach_hierarchical_json_blocks(cj, *cds.aln.hierarchical_meta, opts.include_bubbles, cds.gcode.get());
+                }
+                return cj;
+            });
+        return write_cli_json_and_html(opts, out_j) ? 0 : 1;
+    }
+
+    if (should_run_stratified(h_arch.get(), h_comp_idx, opts)) {
+        FELSettings base_s;
+        base_s.p_value_threshold = opts.pvalue_threshold;
+        base_s.srv = srv_enabled;
+        base_s.full_model = opts.full_model;
+        base_s.weight_homology = opts.weight_homology;
+        base_s.test_branches = opts.branches;
+        base_s.test_branch_regex = opts.branch_regex;
+        FELAnalyzer summary_fel(data.tree, data.aln);
+        Provenance prov0 = build_cli_provenance(opts, cli_cmd, start_iso, 0.0);
+        nlohmann::json out_j = run_stratified_fel(*h_arch, h_comp_idx, data, opts, base_s, prov0, &summary_fel);
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        if (opts.json_format == JSONFormat::ModernV3 && out_j.contains("provenance")) {
+            out_j["provenance"] = build_cli_provenance(opts, cli_cmd, start_iso, total_sec).to_json();
+        }
+        auto sum = summary_fel.get_summary();
+        Panel::print_summary_card("FEL Stratified Hierarchical Selection Summary", {
+            {"Alignment File", opts.alignment_file},
+            {"Tested Codon Sites", std::to_string(sum.tested_sites)},
+            {"Diversifying Selection", std::to_string(sum.positively_selected)},
+            {"Purifying Selection", std::to_string(sum.negatively_selected)},
+            {"Nuisance Sharing / Branches", opts.nuisance_sharing + " / " + opts.partition_branches}
+        }, "Stratified FEL analysis complete.", true);
+        return write_cli_json_and_html(opts, out_j) ? 0 : 1;
+    }
+
     auto& [gcode, aln, tree, ohmic_net, tree_source] = data;
     const auto& alignment_file = opts.alignment_file;
     const auto& output_file = opts.output_file;
@@ -200,6 +260,7 @@ int run_fel(int argc, char* argv[]) {
     fel_settings.p_value_threshold = pvalue_threshold;
     fel_settings.srv = srv_enabled;
     fel_settings.full_model = full_model;
+    fel_settings.weight_homology = opts.weight_homology;
     fel_settings.test_branches = test_branches;
     fel_settings.test_branch_regex = test_branch_regex;
 
@@ -417,6 +478,9 @@ int run_fel(int argc, char* argv[]) {
     nlohmann::json out_j = (json_format == JSONFormat::Legacy)
         ? fel.to_legacy_json(alignment_file, "")
         : fel.to_modern_json(alignment_file, "", prov);
+    if (json_format == JSONFormat::ModernV3 && fel.aln.hierarchical_meta != nullptr) {
+        attach_hierarchical_json_blocks(out_j, *fel.aln.hierarchical_meta, opts.include_bubbles, gcode.get());
+    }
     if (!write_cli_json_and_html(opts, out_j)) {
         return 1;
     }
