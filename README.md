@@ -95,7 +95,8 @@ Every method below can be invoked via `hyphy3 <subcommand> [options]`, from Pyth
 | **`slac`** | Site (Counting) | *What are the site-by-site $dN$ and $dS$ counts reconstructed directly on the ancestral phylogeny?* | Joint fractional/stochastic ML ancestral codon state reconstruction (`--samples N`) with exact binomial tests for selection. |
 | **`gard`** | Alignment Partitions | *Where are recombination breakpoints causing topological incongruence across the alignment?* | CHC Genetic Algorithm + $\text{AIC}_c$ over candidate breakpoint models with per-partition NJ/ML tree refitting and Kishino-Hasegawa topological incongruence tests. |
 | **`mss`** | Synonymous Codon Fitness | *Do synonymous codons differ in translational efficiency or mRNA stability beyond nucleotide mutation bias?* | MG94×REV with codon-specific relative synonymous fitness parameters ($\theta_c$ or `SynREVM` exchangeabilities) and neutrality LRTs. |
-| **`expcm`** | Site × DMS Preferences | *How does natural evolutionary stringency ($\beta$) scale experimentally measured Deep Mutational Scanning (DMS) amino-acid preferences?* | Experimentally informed codon models (Bloom ExpCM) fitting stringency $\beta$, $\omega$, and site-specific differential preference shifts ($\Delta \pi_{s,a}$). |
+| **`expcm`** | Site × DMS / PLM Preferences | *How does natural evolutionary stringency ($\beta$) scale experimentally measured DMS or PLM amino-acid preferences?* | Experimentally informed codon models (Bloom ExpCM) fitting stringency $\beta$, $\omega$, and site-specific excess selection ($\omega_e$). |
+| **`esm-busted` / `esm-fel` / `esm-meme` / `esm-relax` / `esm-contrast-fel`** | PLM-Informed Selection (`--esm` / `--site-priors`) | *Where does evolution accelerate beyond or purify beyond zero-shot protein folding landscapes (`ESM-2`)?* | 4-class `ESM-BUSTED-E` (decoupling Neutral Escape $\omega_e=1, \beta=0$ from Adaptive Escape $\omega_e > 1$), `ESM-FEL`, Matched-Landscape `ESM-MEME`, `ESM-RELAX`, and `ESM-Contrast-FEL`. **[Tutorial](docs/ESM_SELECTION_TUTORIAL.md)** |
 | **`ohmic`** | Reticulate Network | *Can non-tree-like evolutionary signals (recombination, hybridization, viral reassortment) be captured without a fixed tree?* | Graphical Lasso conductances + Foster's Theorem effective resistance ($R_{\text{eff}}$) + 4-way **Wheatstone bridge** cyclic pruning with exact $2 \times 2$ Schur-complement elimination (optional `--hyphaeon` 384D transformer embeddings). |
 | **`joint-align`** | Codon MSA + Tree | *How can we jointly infer a frame-aware multiple codon alignment and phylogenetic tree from unaligned sequences?* | Iterative Codon Pair-HMM + POA alignment coupled to MG94×REV tree optimization and frameshift indel repair. |
 | **`tree`** / **`report`** | Utilities | *Fast ML codon/nucleotide tree inference (`hyphy3 tree`) and standalone interactive HTML generation (`hyphy3 report`).* | Converts any HyPhy 3 or legacy HyPhy 2.5 JSON into a zero-dependency interactive HTML5 canvas viewer (`--html`). |
@@ -156,6 +157,13 @@ python3 -m http.server 8787 --directory web
 
 ---
 
+## 📘 Tutorials & Documentation
+
+- **[Zero-Shot ESM-2 Selection Tutorial](docs/ESM_SELECTION_TUTORIAL.md)** ([`examples/esm_showcase/`](examples/esm_showcase/)): Step-by-step walkthrough with bundled alignments, trees, wet-lab Bloom (2014) DMS preferences, PDB contact annotations, and precomputed `ESM2-650M` priors—benchmarking Influenza A `NP` (`274 × 498`) and mammalian `ISG15` vs. `ANP32A`.
+- **[ESM-MutSel Technical Specification](docs/ESM_MUTSEL_AGENT_SPEC.md)**: Mathematical formulation, analytical inside–outside derivatives, and `hyphy3_site_priors_v1` schema.
+
+---
+
 ## 📂 Repository Layout
 
 ```text
@@ -169,6 +177,8 @@ hyphy-3/
 ├── src/
 │   ├── apps/                   # Unified `hyphy3` CLI driver (`hyphy3.cpp`), `hyphy_characterize.cpp`, `hyphy_wasm.cpp`, etc.
 │   └── python/                 # Nanobind C++/Python bindings (`_hyphy3`)
+├── docs/                       # 📘 Tutorials, showcase figures, and technical specifications
+├── examples/                   # 🧪 Reproducible CLI, Python, and ESM-2 showcase datasets (`esm_showcase/`)
 ├── viz/fel-viewer/             # Embedded interactive HTML5 Canvas viewer for `hyphy3 --html` reports
 ├── scripts/build_wasm.sh       # Emscripten SIMD128 WebAssembly build script
 ├── benchmarks/ & tests/        # Doctest suite & gold-standard NEXUS/FASTA benchmark datasets

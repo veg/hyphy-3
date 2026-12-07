@@ -159,18 +159,31 @@ def build_reference_aa(
         raise ValueError(f"Unsupported standalone genetic code '{code_name}'")
     table.update(CODE_OVERRIDES[code_name])
 
-    consensus: List[str] = []
+    raw_consensus: List[str] = []
+    sense_counts: List[int] = []
     for c in range(n_sites):
         counts: Dict[str, int] = {}
+        n_sense = 0
         for s in seqs:
             aa = translate_codon(s[3 * c : 3 * c + 3], table)
             if aa is not None:
                 counts[aa] = counts.get(aa, 0) + 1
+                n_sense += 1
+        sense_counts.append(n_sense)
         if counts:
             best = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-            consensus.append(best)
+            raw_consensus.append(best)
         else:
-            consensus.append("-")
+            raw_consensus.append("-")
+
+    n_taxa = len(seqs)
+    has_majority = any(cnt * 2 >= n_taxa for cnt in sense_counts)
+    majority_consensus = [
+        raw_consensus[c]
+        if (sense_counts[c] * 2 >= n_taxa if has_majority else sense_counts[c] > 0)
+        else "-"
+        for c in range(n_sites)
+    ]
 
     if ref_mode.startswith("taxon:"):
         target = ref_mode.split(":", 1)[1].strip()
@@ -182,13 +195,19 @@ def build_reference_aa(
         if idx is None:
             raise ValueError(f"Reference taxon '{target}' not found in alignment")
         s = seqs[idx]
-        out = []
+        out: List[str] = []
         for c in range(n_sites):
-            aa = translate_codon(s[3 * c : 3 * c + 3], table)
-            out.append(aa if aa is not None else consensus[c])
+            trip = s[3 * c : 3 * c + 3]
+            aa = translate_codon(trip, table)
+            if aa is not None:
+                out.append(aa)
+            elif len(trip) == 3 and all(ch not in "-.?" for ch in trip) and table.get(trip) != "*":
+                out.append(raw_consensus[c])
+            else:
+                out.append("-")
         return "".join(out)
 
-    return "".join(consensus)
+    return "".join(majority_consensus)
 
 
 def find_local_pt_checkpoint(model_name: str, cache_dir: Optional[str]) -> Optional[Path]:

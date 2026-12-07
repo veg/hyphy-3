@@ -39,6 +39,7 @@ generated/
 *.json
 !benchmarks/data/*.json
 !benchmarks/ground_truth/*.json
+!examples/**/*.json
 !tests/data/*.json
 tests/data/*.GARD.json
 tests/data/rbp3.nex

@@ -233,8 +233,9 @@ inline std::string reconstruct_esm_reference_aa(
     const int S = gcode.num_sense_codons;
     if (C == 0 || N_taxa == 0) return {};
 
-    std::string consensus(C, '-');
-    std::vector<bool> col_has_sense(C, false);
+    std::string raw_consensus(C, '-');
+    std::vector<size_t> col_sense_count(C, 0);
+    bool has_majority_cols = false;
     for (size_t c = 0; c < C; ++c) {
         std::array<int, 20> counts{};
         for (size_t t = 0; t < N_taxa; ++t) {
@@ -244,9 +245,12 @@ inline std::string reconstruct_esm_reference_aa(
                 int8_t aa_idx = Preferences::aa_to_index(gcode.sense_codon_aa[static_cast<size_t>(st)]);
                 if (aa_idx >= 0 && aa_idx < 20) {
                     counts[static_cast<size_t>(aa_idx)]++;
-                    col_has_sense[c] = true;
+                    col_sense_count[c]++;
                 }
             }
+        }
+        if (col_sense_count[c] * 2 >= N_taxa) {
+            has_majority_cols = true;
         }
         int best_aa = -1;
         int best_cnt = 0;
@@ -257,12 +261,23 @@ inline std::string reconstruct_esm_reference_aa(
             }
         }
         if (best_aa >= 0) {
-            consensus[c] = Preferences::INDEX_TO_AA[static_cast<size_t>(best_aa)];
+            raw_consensus[c] = Preferences::INDEX_TO_AA[static_cast<size_t>(best_aa)];
+        }
+    }
+
+    auto col_occupied = [&](size_t c) -> bool {
+        return has_majority_cols ? (col_sense_count[c] * 2 >= N_taxa) : (col_sense_count[c] > 0);
+    };
+
+    std::string majority_consensus(C, '-');
+    for (size_t c = 0; c < C; ++c) {
+        if (col_occupied(c)) {
+            majority_consensus[c] = raw_consensus[c];
         }
     }
 
     if (ref_mode == "consensus") {
-        return consensus;
+        return majority_consensus;
     }
 
     if (ref_mode.rfind("taxon:", 0) == 0) {
@@ -284,15 +299,27 @@ inline std::string reconstruct_esm_reference_aa(
         if (hit >= N_taxa) {
             throw std::runtime_error("ESMBridge: reference taxon '" + target + "' not found in alignment");
         }
-        std::string out = consensus;
+        std::string out(C, '-');
+        const auto& seq = aln.sequences[hit];
         for (size_t c = 0; c < C; ++c) {
-            if (c < aln.sequences[hit].codons.size()) {
-                int8_t st = aln.sequences[hit].codons[c];
+            if (c < seq.codons.size()) {
+                int8_t st = seq.codons[c];
                 if (st >= 0 && st < S) {
                     char aa = gcode.sense_codon_aa[static_cast<size_t>(st)];
                     if (Preferences::aa_to_index(aa) >= 0) {
                         out[c] = aa;
+                        continue;
                     }
+                }
+            }
+            if (3 * c + 3 <= seq.raw_seq.size()) {
+                char c0 = seq.raw_seq[3 * c];
+                char c1 = seq.raw_seq[3 * c + 1];
+                char c2 = seq.raw_seq[3 * c + 2];
+                auto is_gap_char = [](char ch) { return ch == '-' || ch == '.' || ch == '?'; };
+                if (!is_gap_char(c0) && !is_gap_char(c1) && !is_gap_char(c2) &&
+                    !gcode.is_stop_triplet(c0, c1, c2)) {
+                    out[c] = raw_consensus[c];
                 }
             }
         }
@@ -332,9 +359,9 @@ inline std::string reconstruct_esm_reference_aa(
             pat_root_codon[p] = vr.root_state;
         }
 
-        std::string out = consensus;
+        std::string out = majority_consensus;
         for (size_t c = 0; c < C; ++c) {
-            if (!col_has_sense[c]) continue;
+            if (!col_occupied(c)) continue;
             size_t pid = aln.site_to_pattern[c];
             int8_t rc = (pid < P) ? pat_root_codon[pid] : -1;
             if (rc >= 0 && rc < S) {
@@ -347,7 +374,7 @@ inline std::string reconstruct_esm_reference_aa(
         return out;
     }
 
-    return consensus;
+    return majority_consensus;
 }
 
 class ESMBridge {

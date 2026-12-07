@@ -793,3 +793,37 @@ TEST_CASE("Test 6: ESM-RELAX landscape flattening (K=0.25) & ESM-Contrast-FEL") 
         CHECK(j["site_results"]["columns"].contains("omega_Test"));
     }
 }
+
+TEST_CASE("Test 7: ESM reference sequence reconstruction preserves taxon gaps and filters rare insertions") {
+    auto gcode = GeneticCode::universal();
+    const std::string nwk = "((Human:0.05,Chimp:0.05)Hominini:0.04,(Mouse:0.12,Dog:0.10)Laurasia:0.05)Root;";
+    Tree tree = Tree::from_newick(nwk);
+
+    // 5 codon sites:
+    //   Col 1: 4/4 M (ATG)
+    //   Col 2: 1/4 rare insertion in Dog (AAG=K), 3/4 gap '---'
+    //   Col 3: 4/4 G (GGC), except Human has in-frame ambiguity NNN (backfilled to G)
+    //   Col 4: 3/4 E (GAA), Human has deletion '---' (must remain '-')
+    //   Col 5: 4/4 Y (TAT)
+    Alignment aln;
+    aln.add_sequence("Human", "ATG" "---" "NNN" "---" "TAT");
+    aln.add_sequence("Chimp", "ATG" "---" "GGC" "GAA" "TAT");
+    aln.add_sequence("Mouse", "ATG" "---" "GGC" "GAA" "TAT");
+    aln.add_sequence("Dog",   "ATG" "AAG" "GGC" "GAA" "TAT");
+    aln.finalize(gcode);
+
+    const std::string ref_human = reconstruct_esm_reference_aa(
+        aln, &tree, *gcode, "taxon:Human"
+    );
+    CHECK(ref_human == "M-G-Y");
+
+    const std::string ref_cons = reconstruct_esm_reference_aa(
+        aln, &tree, *gcode, "consensus"
+    );
+    CHECK(ref_cons == "M-GEY");
+
+    const std::string ref_root = reconstruct_esm_reference_aa(
+        aln, &tree, *gcode, "map_root"
+    );
+    CHECK(ref_root == "M-GEY");
+}
