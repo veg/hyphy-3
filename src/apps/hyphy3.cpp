@@ -68,7 +68,13 @@ void print_hyphy3_usage(const char* prog) {
               << "  " << Console::brand("ohmic        ") << "  Ohmic Phylogenetic Networks & Wheatstone Pruning\n"
               << "  " << Console::brand("tree         ") << "  ML/Ohmic Tree Engine (spectral scaffold & native polytomies)\n"
               << "  " << Console::brand("joint-align  ") << "  Ohmic Co-Inference of Codon Alignment, Phylogeny & Selection\n"
-              << "  " << Console::brand("expcm        ") << "  Experimentally-informed Codon Model (site-specific dN/dS analysis)\n\n";
+              << "  " << Console::brand("expcm        ") << "  Experimentally-informed Codon Model (site-specific dN/dS analysis)\n\n"
+              << Console::bold("ESM-2 Informed Selection Suite:") << "\n"
+              << "  " << Console::brand("esm-busted   ") << "  ESM-BUSTED-E / ESM-BUSTED (gene-wide adaptive escape vs. landscape constraints)\n"
+              << "  " << Console::brand("esm-fel      ") << "  ESM-FEL (site-by-site excess diversifying & hyper-purifying selection)\n"
+              << "  " << Console::brand("esm-meme     ") << "  Matched-Landscape ESM-MEME (episodic selection preserving ESM stationary pi)\n"
+              << "  " << Console::brand("esm-relax    ") << "  ESM-RELAX (landscape-stringency & rate relaxation/intensification)\n"
+              << "  " << Console::brand("esm-contrast-fel") << "  ESM-Contrast-FEL (differential excess omega across branch sets)\n\n";
 
     std::cout << Console::bold("Reports:") << "\n"
               << "  " << Console::brand("report       ") << "  Write a self-contained HTML report for an existing result JSON\n\n";
@@ -108,17 +114,27 @@ static std::optional<int> try_dispatch_subcommand(const std::string& cmd, int ar
             return run_characterize(argc, argv);
         } else if (cmd == "fel") {
             return run_fel(argc, argv);
+        } else if (cmd == "esm-fel" || cmd == "esm_fel" || cmd == "ESM-FEL") {
+            return run_fel(argc, argv);
         } else if (cmd == "contrast-fel" || cmd == "contrast_fel" || cmd == "cfel") {
+            return run_contrast_fel(argc, argv);
+        } else if (cmd == "esm-contrast-fel" || cmd == "esm_contrast_fel" || cmd == "esm-cfel" || cmd == "ESM-Contrast-FEL") {
             return run_contrast_fel(argc, argv);
         } else if (cmd == "meme") {
             return run_meme(argc, argv);
+        } else if (cmd == "esm-meme" || cmd == "esm_meme" || cmd == "ESM-MEME") {
+            return run_meme(argc, argv);
         } else if (cmd == "busted") {
+            return run_busted(argc, argv);
+        } else if (cmd == "esm-busted" || cmd == "esm_busted" || cmd == "ESM-BUSTED" || cmd == "ESM-BUSTED-E") {
             return run_busted(argc, argv);
         } else if (cmd == "busted-ph" || cmd == "busted_ph" || cmd == "BUSTED-PH") {
             return run_busted_ph(argc, argv);
         } else if (cmd == "absrel") {
             return run_absrel(argc, argv);
         } else if (cmd == "relax") {
+            return run_relax(argc, argv);
+        } else if (cmd == "esm-relax" || cmd == "esm_relax" || cmd == "ESM-RELAX") {
             return run_relax(argc, argv);
         } else if (cmd == "fubar" || cmd == "FUBAR" || cmd == "fub") {
             return run_fubar(argc, argv);

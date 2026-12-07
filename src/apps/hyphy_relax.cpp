@@ -1,6 +1,7 @@
 #include "hyphy/core/types.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/analyses/relax.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
 #include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
@@ -67,6 +68,8 @@ static void print_relax_usage(const char* prog) {
 
 int run_relax(int argc, char* argv[]) {
     CommonCLIOptions cli;
+    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    if (invoked_as_esm) cli.use_esm = true;
     RELAXSettings settings;
 
     for (int i = 1; i < argc; ++i) {
@@ -198,7 +201,7 @@ int run_relax(int argc, char* argv[]) {
         return 1;
     }
 
-    finalize_common_cli_options(cli, ".RELAX.json");
+    finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_RELAX.json" : ".RELAX.json");
     print_relax_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
@@ -231,6 +234,55 @@ int run_relax(int argc, char* argv[]) {
                 }
                 return cj;
             });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (cli.esm_requested()) {
+        auto relax_part = RELAXAnalyzer::create(ds.tree, ds.aln, settings);
+        if (relax_part.test_branch_names.empty() || relax_part.ref_branch_names.empty()) {
+            std::cerr << Console::danger("Error: ESM-RELAX requires non-empty Test and Reference branch partitions.\n");
+            return 1;
+        }
+        std::vector<bool> is_test = relax_part.is_test_branch;
+        std::vector<bool> is_ref(ds.tree.num_nodes(), false);
+        for (size_t nid = 0; nid < relax_part.branch_partition.size() && nid < is_ref.size(); ++nid) {
+            if (relax_part.branch_partition[nid] == 0) is_ref[nid] = true;
+        }
+
+        Preferences priors = ESMBridge::resolve_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
+        );
+        ESMSelectionSettings es;
+        es.p_value_threshold = settings.p_value_threshold;
+        es.refine_branch_lengths = settings.refine_branch_lengths && cli.full_model;
+        es.weight_homology = cli.weight_homology;
+        es.test_branches = settings.test_branch_regex;
+        es.quiet = cli.quiet;
+
+        ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
+        auto base = an.fit_baseline();
+        auto rres = an.run_relax(is_test, is_ref);
+
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, total_sec);
+
+        if (!cli.quiet) {
+            Panel::print_summary_card("ESM-RELAX Results Summary", {
+                {"ESM Model", base.model_name},
+                {"Stringency beta_0", std::to_string(base.beta_0)},
+                {"Relaxation K", std::to_string(rres.k_relax)},
+                {"LRT / p-value", std::to_string(rres.lrt) + " / " + std::to_string(rres.p_value)},
+                {"Call", rres.call}
+            }, "ESM-RELAX analysis complete.", rres.p_value <= es.p_value_threshold);
+        }
+
+        nlohmann::json out_j = ESMSelectionAnalyzer::to_modern_json(
+            "esm_relax", base.fitted_tree, ds.aln, base, es, prov, cli.alignment_file, nullptr, nullptr, nullptr, &rres
+        );
+        if (ds.aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(out_j, *ds.aln.hierarchical_meta, cli.include_bubbles, ds.gcode.get());
+        }
         return write_cli_json_and_html(cli, out_j) ? 0 : 1;
     }
 

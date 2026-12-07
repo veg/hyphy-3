@@ -36,16 +36,19 @@ Eigen::Vector3d ExpCMOptimizer::params_to_log(const ExpCMParameters& params) {
         phi_ = params.phi;
     }
     Eigen::Vector3d log_params;
-    log_params(0) = std::log(params.beta);
-    log_params(1) = std::log(params.omega);
-    log_params(2) = std::log(params.kappa);
+    log_params(0) = std::log(std::max<Scalar>(params.beta, Scalar(1e-12)));
+    log_params(1) = std::log(std::max<Scalar>(params.omega, Scalar(1e-12)));
+    log_params(2) = std::log(std::max<Scalar>(params.kappa, Scalar(1e-12)));
     return log_params;
 }
 
 void ExpCMOptimizer::enforce_bounds(Eigen::Vector3d& log_params) {
-    log_params(0) = std::clamp(log_params(0), std::log(bounds_.beta_min), std::log(bounds_.beta_max));
-    log_params(1) = std::clamp(log_params(1), std::log(bounds_.omega_min), std::log(bounds_.omega_max));
-    log_params(2) = std::clamp(log_params(2), std::log(bounds_.kappa_min), std::log(bounds_.kappa_max));
+    const double lo_b = (bounds_.beta_min <= 0.0) ? std::log(1e-12) : std::log(bounds_.beta_min);
+    const double lo_w = (bounds_.omega_min <= 0.0) ? std::log(1e-12) : std::log(bounds_.omega_min);
+    const double lo_k = (bounds_.kappa_min <= 0.0) ? std::log(1e-12) : std::log(bounds_.kappa_min);
+    log_params(0) = std::clamp(log_params(0), lo_b, std::log(bounds_.beta_max));
+    log_params(1) = std::clamp(log_params(1), lo_w, std::log(bounds_.omega_max));
+    log_params(2) = std::clamp(log_params(2), lo_k, std::log(bounds_.kappa_max));
 }
 
 Scalar ExpCMOptimizer::evaluate_objective(const Eigen::Vector3d& log_params) {

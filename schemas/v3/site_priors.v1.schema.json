@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/veg/hyphy-3/main/schemas/v3/site_priors.v1.schema.json",
+  "title": "HyPhy 3 Masked-Marginal Site Priors Schema v1",
+  "description": "Zero-sum gauge centered amino-acid log-potentials emitted by scripts/generate_site_priors.py and consumed by HyPhy 3 --site-priors.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "model",
+    "alphabet",
+    "n_sites",
+    "log_potentials"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "hyphy3_site_priors_v1"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "alphabet": {
+      "type": "string",
+      "const": "ACDEFGHIKLMNPQRSTVWY"
+    },
+    "n_sites": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reference_mode": {
+      "type": "string"
+    },
+    "reference_sequence_aa": {
+      "type": "string"
+    },
+    "alignment_sha256": {
+      "type": "string",
+      "pattern": "^(|[a-f0-9]{64})$"
+    },
+    "windowed_inference": {
+      "type": "boolean"
+    },
+    "log_potentials": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": ["array", "null"],
+        "minItems": 20,
+        "maxItems": 20,
+        "items": {
+          "type": "number"
+        }
+      }
+    }
+  }
+}

@@ -402,6 +402,10 @@ if(HYPHY3_BUILD_TESTS)
     list(APPEND _hyphy3_test_targets hyphy_phase4_validation_test)
     add_test(NAME Phase4ValidationTest COMMAND hyphy_phase4_validation_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+    add_executable(hyphy_esm_selection_test tests/test_esm_selection.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_esm_selection_test)
+    add_test(NAME ESMSelectionTest COMMAND hyphy_esm_selection_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
     foreach(_test_tgt IN LISTS _hyphy3_test_targets)
         target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
         if(HYPHY3_PCH)

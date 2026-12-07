@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/busted.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
 #include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
@@ -66,6 +67,9 @@ static void print_usage(const char* prog, bool ph_mode = false) {
               << "  " << Console::brand("--error-sink-bf") << " <BF>  Empirical Bayes Factor threshold to flag artifact branch-sites (default: 100)\n"
               << "  " << Console::brand("--output-filtered-alignment") << " <file> Write FASTA with BUSTED-E artifact branch-sites masked as ---\n"
               << "  " << Console::brand("--no-branch-opt") << "      Disable individual branch length refinement (use proportional scaling)\n"
+              << "  " << Console::brand("--esm [MODEL]") << "        Run ESM-2 informed ESM-BUSTED-E / ESM-BUSTED\n"
+              << "  " << Console::brand("--site-priors") << " <json> Precomputed hyphy3_site_priors_v1 JSON file\n"
+              << "  " << Console::brand("--no-escape") << "          Use 2-class ESM-BUSTED instead of 4-class ESM-BUSTED-E\n"
               << "  " << Console::brand("--threads") << " <N>        Number of OpenMP worker threads (0 = auto)\n"
               << "  " << Console::brand("--output") << " <file>      Path to output JSON file (default: <alignment>.BUSTED[-PH].json)\n"
               << "  " << Console::brand("--html") << " <file>        Also write a self-contained interactive HTML report\n"
@@ -81,6 +85,9 @@ static void print_usage(const char* prog, bool ph_mode = false) {
 int run_busted(int argc, char* argv[]) {
     CommonCLIOptions cli;
     BUSTEDSettings settings;
+    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    if (invoked_as_esm) cli.use_esm = true;
+    bool esm_escape_mode = true;
 
     std::string prog_str = (argc > 0 && argv[0]) ? argv[0] : "hyphy3 busted";
     std::string prog_lower = prog_str;
@@ -152,6 +159,10 @@ int run_busted(int argc, char* argv[]) {
             settings.output_filtered_alignment = argv[++i];
         } else if (arg == "--no-branch-opt") {
             settings.refine_branch_lengths = false;
+        } else if (arg == "--no-escape") {
+            esm_escape_mode = false;
+        } else if (arg == "--escape") {
+            esm_escape_mode = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0], settings.phenotype_mode);
             return 0;
@@ -174,7 +185,9 @@ int run_busted(int argc, char* argv[]) {
         return 1;
     }
 
-    finalize_common_cli_options(cli, settings.phenotype_mode ? ".BUSTED-PH.json" : ".BUSTED.json");
+    finalize_common_cli_options(
+        cli, invoked_as_esm ? ".ESM_BUSTED.json" : (settings.phenotype_mode ? ".BUSTED-PH.json" : ".BUSTED.json")
+    );
     print_banner(settings.phenotype_mode);
 
     auto start_time = std::chrono::high_resolution_clock::now();
@@ -209,6 +222,54 @@ int run_busted(int argc, char* argv[]) {
                 }
                 return cj;
             });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (cli.esm_requested()) {
+        Preferences priors = ESMBridge::resolve_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
+        );
+        ESMSelectionSettings es;
+        es.p_value_threshold = settings.p_value_threshold;
+        es.srv = settings.srv;
+        es.refine_branch_lengths = settings.refine_branch_lengths && cli.full_model;
+        es.error_sink = settings.error_sink;
+        es.error_sink_max_weight = settings.error_sink_max_weight;
+        es.weight_homology = cli.weight_homology;
+        es.test_branches = settings.test_branches;
+        es.test_branch_regex = cli.branch_regex;
+        es.quiet = cli.quiet;
+
+        ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
+        auto base = an.fit_baseline();
+        auto bres = an.run_busted(esm_escape_mode);
+
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, total_sec);
+
+        if (!cli.quiet) {
+            Panel::print_summary_card(
+                esm_escape_mode ? "ESM-BUSTED-E Results Summary" : "ESM-BUSTED Results Summary",
+                {
+                    {"ESM Model", base.model_name},
+                    {"Stringency beta_0", std::to_string(base.beta_0)},
+                    {"Excess omega_0", std::to_string(base.omega_0)},
+                    {"Delta logL vs MG94", std::to_string(base.delta_log_l)},
+                    {"LRT / p-value", std::to_string(bres.lrt) + " / " + std::to_string(bres.p_value)}
+                },
+                bres.has_positive_selection ? "Evidence of adaptive escape / excess selection detected."
+                                            : "No gene-wide adaptive escape / excess selection detected.",
+                bres.has_positive_selection
+            );
+        }
+
+        nlohmann::json out_j = ESMSelectionAnalyzer::to_modern_json(
+            "esm_busted", base.fitted_tree, ds.aln, base, es, prov, cli.alignment_file, &bres
+        );
+        if (ds.aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(out_j, *ds.aln.hierarchical_meta, cli.include_bubbles, ds.gcode.get());
+        }
         return write_cli_json_and_html(cli, out_j) ? 0 : 1;
     }
 

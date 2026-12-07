@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/contrast_fel.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
 #include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
@@ -65,6 +66,8 @@ static void print_usage(const char* prog) {
 
 int run_contrast_fel(int argc, char* argv[]) {
     CommonCLIOptions cli;
+    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    if (invoked_as_esm) cli.use_esm = true;
     std::string branch_specs = "auto";
     Scalar pvalue_threshold = 0.05;
     Scalar qvalue_threshold = 0.20;
@@ -110,7 +113,7 @@ int run_contrast_fel(int argc, char* argv[]) {
         return 1;
     }
 
-    finalize_common_cli_options(cli, ".CONTRAST-FEL.json");
+    finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_CONTRAST_FEL.json" : ".CONTRAST-FEL.json");
     print_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
@@ -151,6 +154,57 @@ int run_contrast_fel(int argc, char* argv[]) {
                 }
                 return cj;
             });
+        return write_cli_json_and_html(cli, out_j) ? 0 : 1;
+    }
+
+    if (cli.esm_requested()) {
+        ContrastFELSettings cs_part;
+        cs_part.branch_specs = branch_specs;
+        ContrastFELAnalyzer cf_part(ds.tree, ds.aln, MG94Parameters{}, cs_part, {}, -1.0, false);
+        std::map<std::string, std::vector<bool>> branch_sets;
+        const size_t n_br = ds.tree.num_nodes();
+        for (size_t g = 0; g < cf_part.testable_groups.size(); ++g) {
+            std::vector<bool> mask(n_br, false);
+            for (size_t nid = 0; nid < n_br && nid < cf_part.node_group_id.size(); ++nid) {
+                if (cf_part.node_group_id[nid] == static_cast<int>(g)) mask[nid] = true;
+            }
+            branch_sets[cf_part.testable_groups[g].name] = std::move(mask);
+        }
+
+        Preferences priors = ESMBridge::resolve_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
+        );
+        ESMSelectionSettings es;
+        es.p_value_threshold = pvalue_threshold;
+        es.fdr_threshold = qvalue_threshold;
+        es.refine_branch_lengths = cli.full_model;
+        es.weight_homology = cli.weight_homology;
+        es.quiet = cli.quiet;
+
+        ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
+        auto base = an.fit_baseline();
+        auto cres = an.run_contrast_fel(branch_sets);
+
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        Provenance prov = build_cli_provenance(cli, cli_cmd, start_iso, total_sec);
+
+        if (!cli.quiet) {
+            Panel::print_summary_card("ESM-Contrast-FEL Results Summary", {
+                {"ESM Model", base.model_name},
+                {"Stringency beta_0", std::to_string(base.beta_0)},
+                {"Delta logL vs MG94", std::to_string(base.delta_log_l)},
+                {"Differential Sites (p<=thr)", std::to_string(cres.sites_differential)},
+                {"Differential Sites (FDR)", std::to_string(cres.sites_differential_fdr)}
+            }, "ESM-Contrast-FEL analysis complete.", cres.sites_differential > 0);
+        }
+
+        nlohmann::json out_j = ESMSelectionAnalyzer::to_modern_json(
+            "esm_contrast_fel", base.fitted_tree, ds.aln, base, es, prov, cli.alignment_file, nullptr, nullptr, nullptr, nullptr, &cres
+        );
+        if (ds.aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(out_j, *ds.aln.hierarchical_meta, cli.include_bubbles, ds.gcode.get());
+        }
         return write_cli_json_and_html(cli, out_j) ? 0 : 1;
     }
 

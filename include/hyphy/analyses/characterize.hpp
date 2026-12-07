@@ -5,6 +5,8 @@
 #include "hyphy/analyses/prime.hpp"
 #include "hyphy/analyses/toggle.hpp"
 #include "hyphy/analyses/horizon_bubbles.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
+#include "hyphy/core/esm_bridge.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/stats.hpp"
 #include "hyphy/core/json_output.hpp"
@@ -60,6 +62,11 @@ struct CharacterizeSettings {
     std::string foreground_tag = "";   // Decision 5: Optional user foreground tag or tip list (auto-discovered if empty)
     std::string label_map_file = "";   // Optional 2-column CSV/TSV branch label map (--labels)
     std::string internal_nodes_mode = "All"; // Internal branch propagation: All, Parsimony, MRCA, Paraphyletic, Only, None
+
+    // Optional ESM-2 Informed Selection Layer (--esm / --site-priors)
+    bool enable_esm = false;
+    core::ESMBridgeOptions esm_options;
+    std::optional<core::Preferences> preloaded_site_priors;
 };
 
 struct SpatialDomainSegment {
@@ -263,6 +270,48 @@ struct UnifiedSiteAtlasEntry {
     Scalar simes_omnibus_q = 1.0;
     std::string classification = "Neutral";
     bool rigid_alignment_artifact_eliminated = false;
+
+    // Optional ESM-2 Informed Selection Metrics (populated only when ESM is enabled)
+    Scalar expected_omega_esm = 1.0;
+    Scalar esm_alpha = 1.0;
+    Scalar esm_omega_e = 1.0;
+    Scalar esm_fel_lrt = 0.0;
+    Scalar esm_fel_p_value = 1.0;
+    Scalar esm_fel_p_diversifying = 1.0;
+    Scalar esm_fel_bh_q = 1.0;
+    Scalar esm_omega_minus = 1.0;
+    Scalar esm_omega_plus = 1.0;
+    Scalar esm_weight_plus = 0.0;
+    Scalar esm_meme_lrt = 0.0;
+    Scalar esm_meme_p_value = 1.0;
+    Scalar esm_meme_bh_q = 1.0;
+    Scalar esm_max_branch_ebf = 0.0;
+    Scalar esm_busted_ebf_adaptive = 0.0;
+    Scalar esm_busted_ebf_neutral_escape = 0.0;
+    Scalar esm_simes_omnibus_p = 1.0;
+    Scalar esm_simes_omnibus_q = 1.0;
+    std::string esm_classification = "Landscape-Consistent";
+};
+
+struct CharacterizeESMBaseline {
+    std::string model_name;
+    std::string reference_mode;
+    std::string alignment_sha256;
+    bool windowed_inference = false;
+    Scalar beta_0 = 0.0;
+    Scalar omega_0 = 1.0;
+    Scalar expected_omega_esm = 1.0;
+    Scalar mg94_log_l = 0.0;
+    Scalar esm_log_l = 0.0;
+    Scalar delta_log_l = 0.0;
+    Scalar delta_aic = 0.0;
+    Scalar esm_omega_lrt = 0.0;
+    Scalar esm_omega_p_value = 1.0;
+    Scalar busted_escape_lrt = 0.0;
+    Scalar busted_escape_p_value = 1.0;
+    bool busted_has_positive_selection = false;
+    std::array<Scalar, 4> busted_class_omegas = {0.1, 0.8, 1.0, 1.0};
+    std::array<Scalar, 4> busted_class_weights = {0.5, 0.4, 0.1, 0.0};
 };
 
 struct GeneWideSelectionSummary {
@@ -326,6 +375,15 @@ struct CharacterizeResult {
 
     std::shared_ptr<const core::HierarchicalComponentMeta> hierarchical_meta;
     nlohmann::json horizon_bubbles_json = nlohmann::json::array();
+
+    bool esm_enabled = false;
+    CharacterizeESMBaseline esm_baseline;
+    size_t sites_esm_pervasive_diversifying = 0;
+    size_t sites_esm_hyper_purifying = 0;
+    size_t sites_esm_episodic_diversifying = 0;
+    size_t sites_esm_simes_fdr_significant = 0;
+    size_t sites_mg94_purified_by_esm = 0;
+    size_t sites_esm_cryptic_unmasked = 0;
 
     double runtime_seconds = 0.0;
 };
@@ -760,7 +818,7 @@ public:
             for (const auto& [r_name, r_beta] : s.regime_betas) {
                 rb_obj[r_name] = finite_or_null(r_beta);
             }
-            site_arr.push_back({
+            json site_obj = {
                 {"site", s.site_index + 1},
                 {"column_homology_posterior", finite_or_null(s.column_homology_posterior)},
                 {"gap_fraction", finite_or_null(s.gap_fraction)},
@@ -825,7 +883,29 @@ public:
                 {"simes_omnibus_q", finite_or_null(s.simes_omnibus_q)},
                 {"classification", s.classification},
                 {"artifact_eliminated", s.rigid_alignment_artifact_eliminated}
-            });
+            };
+            if (res.esm_enabled) {
+                site_obj["expected_omega_esm"] = finite_or_null(s.expected_omega_esm);
+                site_obj["esm_alpha"] = finite_or_null(s.esm_alpha);
+                site_obj["esm_omega_e"] = finite_or_null(s.esm_omega_e);
+                site_obj["esm_fel_lrt"] = finite_or_null(s.esm_fel_lrt);
+                site_obj["esm_fel_p_value"] = finite_or_null(s.esm_fel_p_value);
+                site_obj["esm_fel_p_diversifying"] = finite_or_null(s.esm_fel_p_diversifying);
+                site_obj["esm_fel_bh_q"] = finite_or_null(s.esm_fel_bh_q);
+                site_obj["esm_omega_minus"] = finite_or_null(s.esm_omega_minus);
+                site_obj["esm_omega_plus"] = finite_or_null(s.esm_omega_plus);
+                site_obj["esm_weight_plus"] = finite_or_null(s.esm_weight_plus);
+                site_obj["esm_meme_lrt"] = finite_or_null(s.esm_meme_lrt);
+                site_obj["esm_meme_p_value"] = finite_or_null(s.esm_meme_p_value);
+                site_obj["esm_meme_bh_q"] = finite_or_null(s.esm_meme_bh_q);
+                site_obj["esm_max_branch_ebf"] = finite_or_null(s.esm_max_branch_ebf);
+                site_obj["esm_busted_ebf_adaptive"] = finite_or_null(s.esm_busted_ebf_adaptive);
+                site_obj["esm_busted_ebf_neutral_escape"] = finite_or_null(s.esm_busted_ebf_neutral_escape);
+                site_obj["esm_simes_omnibus_p"] = finite_or_null(s.esm_simes_omnibus_p);
+                site_obj["esm_simes_omnibus_q"] = finite_or_null(s.esm_simes_omnibus_q);
+                site_obj["esm_classification"] = s.esm_classification;
+            }
+            site_arr.push_back(std::move(site_obj));
         }
         j["site_atlas"] = site_arr;
 
@@ -848,6 +928,35 @@ public:
             {"false_positive_sites_eliminated", res.joint_align.false_positive_sites_eliminated},
             {"true_positive_sites_rescued", res.joint_align.true_positive_sites_rescued}
         };
+
+        if (res.esm_enabled) {
+            j["esm_baseline"] = {
+                {"model_name", res.esm_baseline.model_name},
+                {"reference_mode", res.esm_baseline.reference_mode},
+                {"alignment_sha256", res.esm_baseline.alignment_sha256},
+                {"windowed_inference", res.esm_baseline.windowed_inference},
+                {"beta_0", finite_or_null(res.esm_baseline.beta_0)},
+                {"omega_0", finite_or_null(res.esm_baseline.omega_0)},
+                {"expected_omega_esm", finite_or_null(res.esm_baseline.expected_omega_esm)},
+                {"mg94_log_likelihood", finite_or_null(res.esm_baseline.mg94_log_l)},
+                {"esm_log_likelihood", finite_or_null(res.esm_baseline.esm_log_l)},
+                {"delta_log_likelihood", finite_or_null(res.esm_baseline.delta_log_l)},
+                {"delta_aic", finite_or_null(res.esm_baseline.delta_aic)},
+                {"esm_omega_lrt", finite_or_null(res.esm_baseline.esm_omega_lrt)},
+                {"esm_omega_p_value", finite_or_null(res.esm_baseline.esm_omega_p_value)},
+                {"busted_escape_lrt", finite_or_null(res.esm_baseline.busted_escape_lrt)},
+                {"busted_escape_p_value", finite_or_null(res.esm_baseline.busted_escape_p_value)},
+                {"busted_has_positive_selection", res.esm_baseline.busted_has_positive_selection},
+                {"busted_class_omegas", sanitized_doubles(std::vector<double>(res.esm_baseline.busted_class_omegas.begin(), res.esm_baseline.busted_class_omegas.end()))},
+                {"busted_class_weights", sanitized_doubles(std::vector<double>(res.esm_baseline.busted_class_weights.begin(), res.esm_baseline.busted_class_weights.end()))}
+            };
+            j["summary_counts"]["sites_esm_pervasive_diversifying"] = res.sites_esm_pervasive_diversifying;
+            j["summary_counts"]["sites_esm_hyper_purifying"] = res.sites_esm_hyper_purifying;
+            j["summary_counts"]["sites_esm_episodic_diversifying"] = res.sites_esm_episodic_diversifying;
+            j["summary_counts"]["sites_esm_simes_fdr_significant"] = res.sites_esm_simes_fdr_significant;
+            j["summary_counts"]["sites_mg94_purified_by_esm"] = res.sites_mg94_purified_by_esm;
+            j["summary_counts"]["sites_esm_cryptic_unmasked"] = res.sites_esm_cryptic_unmasked;
+        }
 
         if (res.hierarchical_meta != nullptr) {
             j["hierarchical"] = HorizonBubbleAnalyzer::build_hierarchical_json_block(
@@ -8006,6 +8115,134 @@ private:
             if (bp.absrel_p_value <= 0.05) res.branches_episodic_diversifying++;
             if (bp.relax_call == "Intensified") res.branches_intensified++;
             if (bp.relax_call == "Relaxed") res.branches_relaxed++;
+        }
+
+        // Optional Stage 5: ESM-2 Informed Mutation-Selection Layer (--esm / --site-priors)
+        if ((settings.enable_esm || settings.preloaded_site_priors.has_value()) && C > 0) {
+            if (!settings.quiet) {
+                std::cout << Console::bold("  [6/6] Running ESM-2 Landscape Baseline, ESM-BUSTED-E, ESM-FEL & Matched-Landscape ESM-MEME...\n")
+                          << std::flush;
+            }
+            core::Preferences priors;
+            if (settings.preloaded_site_priors.has_value()) {
+                priors = core::slice_priors_for_alignment(*settings.preloaded_site_priors, aln);
+            } else {
+                core::ESMBridgeOptions bopts = settings.esm_options;
+                bopts.quiet = settings.quiet;
+                if (aln.hierarchical_meta == nullptr && bopts.site_priors_path.empty() &&
+                    !bopts.alignment_filepath.empty() &&
+                    (res.joint_align.total_codons_shifted > 0 ||
+                     aln.num_codons != res.joint_align.initial_alignment.num_codons)) {
+                    bopts.alignment_filepath.clear();
+                }
+                priors = core::ESMBridge::resolve_site_priors(aln, &tree, gcode, bopts);
+            }
+
+            ESMSelectionSettings esm_cfg;
+            esm_cfg.p_value_threshold = settings.p_value_threshold;
+            esm_cfg.fdr_threshold = settings.fdr_threshold;
+            esm_cfg.weight_homology = !aln.site_homology_posteriors.empty();
+            esm_cfg.test_branches = settings.foreground_tag.empty() ? "All" : settings.foreground_tag;
+            esm_cfg.quiet = settings.quiet;
+
+            ESMSelectionAnalyzer esm_an(tree, aln, std::move(priors), esm_cfg);
+            auto base = esm_an.fit_baseline();
+            auto bust = esm_an.run_busted(true);
+            auto efel = esm_an.run_fel();
+            auto ememe = esm_an.run_meme(&efel);
+
+            res.esm_enabled = true;
+            res.esm_baseline.model_name = base.model_name;
+            res.esm_baseline.reference_mode = base.reference_mode;
+            res.esm_baseline.alignment_sha256 = base.alignment_sha256;
+            res.esm_baseline.windowed_inference = base.windowed_inference;
+            res.esm_baseline.beta_0 = base.beta_0;
+            res.esm_baseline.omega_0 = base.omega_0;
+            res.esm_baseline.expected_omega_esm = base.expected_omega_esm;
+            res.esm_baseline.mg94_log_l = base.mg94_log_l;
+            res.esm_baseline.esm_log_l = base.esm_log_l;
+            res.esm_baseline.delta_log_l = base.delta_log_l;
+            res.esm_baseline.delta_aic = base.delta_aic;
+            res.esm_baseline.esm_omega_lrt = base.omega_test_lrt;
+            res.esm_baseline.esm_omega_p_value = base.omega_test_p_value;
+            res.esm_baseline.busted_escape_lrt = bust.lrt;
+            res.esm_baseline.busted_escape_p_value = bust.p_value;
+            res.esm_baseline.busted_has_positive_selection = bust.has_positive_selection;
+            res.esm_baseline.busted_class_omegas = bust.class_omegas;
+            res.esm_baseline.busted_class_weights = bust.class_weights;
+
+            std::vector<Scalar> esm_p_simes(C, 1.0);
+            for (size_t c = 0; c < C; ++c) {
+                Scalar pf = (c < efel.sites.size()) ? efel.sites[c].p_value : 1.0;
+                Scalar pm = (c < ememe.sites.size()) ? ememe.sites[c].p_value : 1.0;
+                Scalar pmin = std::min(pf, pm);
+                Scalar pmax = std::max(pf, pm);
+                esm_p_simes[c] = std::clamp<Scalar>(std::min(2.0 * pmin, pmax), 0.0, 1.0);
+            }
+            auto esm_q_simes = stats::benjamini_hochberg_fdr(esm_p_simes);
+
+            const Scalar p_thr = settings.p_value_threshold;
+            const Scalar q_thr = settings.fdr_threshold;
+            for (size_t c = 0; c < C; ++c) {
+                auto& entry = res.site_atlas[c];
+                entry.expected_omega_esm = (c < base.site_expected_omega_esm.size()) ? base.site_expected_omega_esm[c] : 1.0;
+                if (c < efel.sites.size()) {
+                    const auto& f = efel.sites[c];
+                    entry.esm_alpha = f.alpha;
+                    entry.esm_omega_e = f.omega_e;
+                    entry.esm_fel_lrt = f.lrt;
+                    entry.esm_fel_p_value = f.p_value;
+                    entry.esm_fel_p_diversifying = f.p_diversifying;
+                    entry.esm_fel_bh_q = f.bh_q_value;
+                }
+                if (c < ememe.sites.size()) {
+                    const auto& m = ememe.sites[c];
+                    entry.esm_omega_minus = m.omega_minus;
+                    entry.esm_omega_plus = m.omega_plus;
+                    entry.esm_weight_plus = m.weight_plus;
+                    entry.esm_meme_lrt = m.lrt;
+                    entry.esm_meme_p_value = m.p_value;
+                    entry.esm_meme_bh_q = m.bh_q_value;
+                    entry.esm_max_branch_ebf = m.max_branch_ebf;
+                }
+                if (c < bust.site_ebf_adaptive.size()) {
+                    entry.esm_busted_ebf_adaptive = bust.site_ebf_adaptive[c];
+                }
+                if (c < bust.site_ebf_neutral_escape.size()) {
+                    entry.esm_busted_ebf_neutral_escape = bust.site_ebf_neutral_escape[c];
+                }
+                entry.esm_simes_omnibus_p = esm_p_simes[c];
+                entry.esm_simes_omnibus_q = esm_q_simes[c];
+
+                const bool is_esm_epi = (entry.esm_meme_p_value <= p_thr && entry.esm_omega_plus > 1.0);
+                const bool is_esm_perv_div = (entry.esm_fel_p_diversifying <= p_thr);
+                const bool is_esm_hyper_pur = (!is_esm_perv_div && entry.esm_fel_p_value <= p_thr && entry.esm_omega_e < 1.0);
+                const bool is_neut_esc = (entry.esm_busted_ebf_neutral_escape >= 5.0);
+
+                if (is_esm_epi) {
+                    entry.esm_classification = "Episodic Diversifying";
+                } else if (is_esm_perv_div) {
+                    entry.esm_classification = "Pervasive Diversifying";
+                } else if (is_esm_hyper_pur) {
+                    entry.esm_classification = "Hyper-Purifying";
+                } else if (is_neut_esc) {
+                    entry.esm_classification = "Neutral Escape";
+                } else {
+                    entry.esm_classification = "Landscape-Consistent";
+                }
+
+                if (is_esm_perv_div) res.sites_esm_pervasive_diversifying++;
+                if (is_esm_hyper_pur) res.sites_esm_hyper_purifying++;
+                if (is_esm_epi) res.sites_esm_episodic_diversifying++;
+                if (entry.esm_simes_omnibus_q <= q_thr) res.sites_esm_simes_fdr_significant++;
+
+                const bool mg94_div =
+                    (entry.fel_p_value <= p_thr && entry.beta_pervasive > entry.alpha) ||
+                    (entry.meme_p_value <= p_thr && entry.beta_plus > entry.alpha);
+                const bool esm_div = is_esm_perv_div || is_esm_epi;
+                if (mg94_div && !esm_div) res.sites_mg94_purified_by_esm++;
+                if (!mg94_div && esm_div) res.sites_esm_cryptic_unmasked++;
+            }
         }
 
         if (!settings.quiet) {

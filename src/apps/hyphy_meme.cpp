@@ -4,6 +4,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/meme.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
 #include "hyphy/analyses/hierarchical_selection.hpp"
 
 #include <iostream>
@@ -53,6 +54,8 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--resample") << " <N>       Parametric bootstrap replicates (supported: 0)\n"
               << "  " << Console::brand("--impute-states") << " <b > Ancestral state imputation mode (supported: No)\n"
               << "  " << Console::brand("--precision") << " <mode>   Optimization precision ('standard' or 'fast'/'reduced' [= --quick])\n"
+              << "  " << Console::brand("--esm [MODEL]") << "        Run Matched-Landscape ESM-MEME\n"
+              << "  " << Console::brand("--site-priors") << " <json> Precomputed hyphy3_site_priors_v1 JSON file\n"
               << "  " << Console::brand("--all-sites") << "          Display all codon sites in console table (default: significant only)\n"
               << "  " << Console::brand("--progress") << "           Force interactive progress bar\n"
               << "  " << Console::brand("--no-progress") << "        Disable progress bar\n"
@@ -66,6 +69,8 @@ static void print_usage(const char* prog) {
 
 int run_meme(int argc, char* argv[]) {
     CommonCLIOptions opts;
+    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    if (invoked_as_esm) opts.use_esm = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -131,7 +136,7 @@ int run_meme(int argc, char* argv[]) {
         return 1;
     }
 
-    finalize_common_cli_options(opts, ".MEME.json");
+    finalize_common_cli_options(opts, invoked_as_esm ? ".ESM_MEME.json" : ".MEME.json");
     print_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
@@ -167,6 +172,45 @@ int run_meme(int argc, char* argv[]) {
                 }
                 return cj;
             });
+        return write_cli_json_and_html(opts, out_j) ? 0 : 1;
+    }
+
+    if (opts.esm_requested()) {
+        Preferences priors = ESMBridge::resolve_site_priors(
+            data.aln, &data.tree, *data.gcode, make_esm_bridge_options(opts)
+        );
+        ESMSelectionSettings es;
+        es.p_value_threshold = opts.pvalue_threshold;
+        es.refine_branch_lengths = opts.full_model;
+        es.weight_homology = opts.weight_homology;
+        es.test_branches = opts.branches;
+        es.test_branch_regex = opts.branch_regex;
+        es.quiet = opts.quiet;
+
+        ESMSelectionAnalyzer an(data.tree, data.aln, std::move(priors), es);
+        auto base = an.fit_baseline();
+        auto mres = an.run_meme();
+
+        auto end_time = std::chrono::high_resolution_clock::now();
+        double total_sec = std::chrono::duration<double>(end_time - start_time).count();
+        Provenance prov = build_cli_provenance(opts, cli_cmd, start_iso, total_sec);
+
+        if (!opts.quiet) {
+            Panel::print_summary_card("Matched-Landscape ESM-MEME Results Summary", {
+                {"ESM Model", base.model_name},
+                {"Stringency beta_0", std::to_string(base.beta_0)},
+                {"Delta logL vs MG94", std::to_string(base.delta_log_l)},
+                {"Episodic Sites (p<=thr)", std::to_string(mres.sites_episodic)},
+                {"Episodic Sites (FDR)", std::to_string(mres.sites_episodic_fdr)}
+            }, "Matched-Landscape ESM-MEME analysis complete.", mres.sites_episodic > 0);
+        }
+
+        nlohmann::json out_j = ESMSelectionAnalyzer::to_modern_json(
+            "esm_meme", base.fitted_tree, data.aln, base, es, prov, opts.alignment_file, nullptr, nullptr, &mres
+        );
+        if (data.aln.hierarchical_meta) {
+            attach_hierarchical_json_blocks(out_j, *data.aln.hierarchical_meta, opts.include_bubbles, data.gcode.get());
+        }
         return write_cli_json_and_html(opts, out_j) ? 0 : 1;
     }
 

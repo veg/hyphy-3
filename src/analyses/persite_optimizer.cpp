@@ -69,35 +69,50 @@ struct SiteOmegaEvaluator {
                                    " exceeds num_sites " + std::to_string(prefs.num_sites()));
         }
 
-        // Precompute stationary distribution p_r(beta, phi) and F_unit(beta, omega = 1) once per site
-        Scalar pi_beta_aa[20];
-        Scalar F_unit_aa[20][20];
-        for (int a_i = 0; a_i < 20; ++a_i) {
-            pi_beta_aa[a_i] = std::pow(prefs.at(site, static_cast<size_t>(a_i)), beta);
-        }
+        // Precompute stationary distribution p_r(beta, phi) and log-space Kimura F_unit/Psi_unit once per site
+        Scalar b_rel[20], dh_eff[20];
+        hyphy::core::compute_clamped_site_potentials(prefs, site, beta, b_rel, dh_eff);
+        const bool beta_zero = (std::abs(beta) < Scalar(1e-15));
+        Scalar F_unit_aa[20][20], Psi_unit_aa[20][20];
         for (int ax = 0; ax < 20; ++ax) {
             F_unit_aa[ax][ax] = 1.0;
+            Psi_unit_aa[ax][ax] = 1.0;
             for (int ay = 0; ay < 20; ++ay) {
                 if (ax == ay) continue;
-                Scalar ratio_beta = pi_beta_aa[ax] / pi_beta_aa[ay];
-                if (std::fabs(1.0 - ratio_beta) < hyphy::core::EXPCM_ALMOST_ZERO) {
+                if (beta_zero) {
                     F_unit_aa[ax][ay] = 1.0;
+                    Psi_unit_aa[ax][ay] = 1.0;
                 } else {
-                    Scalar ln_ratio_beta = std::log(ratio_beta);
-                    F_unit_aa[ax][ay] = -ln_ratio_beta / (1.0 - ratio_beta);
+                    const Scalar x = b_rel[ay] - b_rel[ax];
+                    F_unit_aa[ax][ay] = std::exp(hyphy::core::kimura_log_phi(x));
+                    Psi_unit_aa[ax][ay] = std::exp(hyphy::core::kimura_log_psi(x));
                 }
             }
         }
 
         pi_site = Vector61Codon::Zero(N);
-        Scalar Z = 0.0;
+        Scalar max_log_pi = -std::numeric_limits<Scalar>::infinity();
+        Scalar log_u_arr[64];
+        Vector61Codon pi0(N);
+        Scalar z0 = 0.0;
         for (int x = 0; x < N; ++x) {
-            int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
-            Scalar pb = (ax >= 0) ? pi_beta_aa[ax] : std::pow(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(x)]), beta);
             const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
             Scalar nuc_freq = phi(nucs[0]) * phi(nucs[1]) * phi(nucs[2]);
-            pi_site(x) = pb * nuc_freq;
-            Z += pi_site(x);
+            pi0(x) = std::max<Scalar>(nuc_freq, Scalar(1e-300));
+            z0 += pi0(x);
+            int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
+            Scalar bx = (ax >= 0) ? b_rel[ax] : Scalar(0.0);
+            Scalar lu = std::log(pi0(x)) + bx;
+            log_u_arr[x] = lu;
+            if (lu > max_log_pi) max_log_pi = lu;
+        }
+        if (z0 > 0.0) pi0 /= z0;
+
+        Scalar Z = 0.0;
+        for (int x = 0; x < N; ++x) {
+            Scalar val = std::exp(log_u_arr[x] - max_log_pi);
+            pi_site(x) = val;
+            Z += val;
         }
         if (Z > 0.0) {
             pi_site /= Z;
@@ -106,10 +121,19 @@ struct SiteOmegaEvaluator {
         sqrt_pi.resize(N);
         inv_sqrt_pi.resize(N);
         for (int i = 0; i < N; ++i) {
-            Scalar p = std::max(pi_site(i), Scalar(1e-30));
+            Scalar p = std::max(pi_site(i), Scalar(1e-160));
             sqrt_pi(i) = std::sqrt(p);
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
+
+        Scalar q0_asym = 0.0, q0_max = 1e-12;
+        for (const auto& e : topo.edges) {
+            Scalar f1 = pi0(e.x) * Q(e.x, e.y);
+            Scalar f2 = pi0(e.y) * Q(e.y, e.x);
+            q0_asym = std::max(q0_asym, std::abs(f1 - f2));
+            q0_max = std::max(q0_max, std::max(f1, f2));
+        }
+        const bool q0_rev = (q0_asym <= Scalar(1e-7) * q0_max);
 
         // Exact linear splitting P_r(omega) = P_syn + omega * P_nonsyn
         // and reversible similarity transform S_r(omega) = S_syn + omega * S_nonsyn
@@ -121,19 +145,26 @@ struct SiteOmegaEvaluator {
         for (const auto& e : topo.edges) {
             const Scalar q_xy = Q(e.x, e.y);
             if (e.is_syn) {
-                S_syn(e.x, e.y) = sqrt_pi(e.x) * q_xy * inv_sqrt_pi(e.y);
+                S_syn(e.x, e.y) = q0_rev
+                    ? std::sqrt(std::max<Scalar>(0.0, q_xy * Q(e.y, e.x)))
+                    : (sqrt_pi(e.x) * q_xy * inv_sqrt_pi(e.y));
                 diag_syn(e.x) -= q_xy;
             } else {
                 Scalar f_u = 1.0;
+                Scalar psi_u = 1.0;
                 if (e.aa_x >= 0 && e.aa_y >= 0) {
                     f_u = F_unit_aa[e.aa_x][e.aa_y];
+                    psi_u = Psi_unit_aa[e.aa_x][e.aa_y];
                 } else {
-                    Scalar rb = std::pow(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(e.x)]) /
-                                         prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(e.y)]), beta);
-                    f_u = (std::fabs(1.0 - rb) < hyphy::core::EXPCM_ALMOST_ZERO) ? 1.0 : (-std::log(rb) / (1.0 - rb));
+                    Scalar xd = beta * (prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.y)]) -
+                                        prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.x)]));
+                    f_u = std::exp(hyphy::core::kimura_log_phi(xd));
+                    psi_u = std::exp(hyphy::core::kimura_log_psi(xd));
                 }
                 const Scalar rate_u = f_u * q_xy;
-                S_nonsyn(e.x, e.y) = sqrt_pi(e.x) * rate_u * inv_sqrt_pi(e.y);
+                S_nonsyn(e.x, e.y) = q0_rev
+                    ? (psi_u * std::sqrt(std::max<Scalar>(0.0, q_xy * Q(e.y, e.x))))
+                    : (sqrt_pi(e.x) * rate_u * inv_sqrt_pi(e.y));
                 diag_nonsyn(e.x) -= rate_u;
             }
         }

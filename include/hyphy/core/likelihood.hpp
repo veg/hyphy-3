@@ -2195,86 +2195,176 @@ public:
         Scalar omega,
         const Vector4& phi,
         const Scalar* phi_codons_opt,
-        ExpCMSiteEigen& out_eigen
+        ExpCMSiteEigen& out_eigen,
+        Scalar alpha_scale = 1.0,
+        Scalar delta_2h = 0.0
     ) {
         const int N = topo.N;
-        Scalar pi_beta_aa[20];
-        Scalar F_aa[20][20];
-        for (int a = 0; a < 20; ++a) {
-            pi_beta_aa[a] = std::pow(prefs.at(site, static_cast<size_t>(a)), beta);
+        if (site >= prefs.num_sites()) {
+            throw std::out_of_range("build_expcm_site_eigen_from_Q: site index out of range");
         }
+
+        Scalar b_rel[20], dh_eff[20];
+        compute_clamped_site_potentials(prefs, site, beta, b_rel, dh_eff);
+
+        const bool beta_zero = (std::abs(beta) < Scalar(1e-15));
+        Scalar F_aa[20][20], Psi_aa[20][20];
         for (int ax = 0; ax < 20; ++ax) {
             F_aa[ax][ax] = 1.0;
+            Psi_aa[ax][ax] = 1.0;
             for (int ay = 0; ay < 20; ++ay) {
                 if (ax == ay) continue;
-                Scalar ratio_beta = pi_beta_aa[ax] / pi_beta_aa[ay];
-                if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
+                if (beta_zero) {
                     F_aa[ax][ay] = omega;
+                    Psi_aa[ax][ay] = omega;
                 } else {
-                    Scalar ln_ratio_beta = std::log(ratio_beta);
-                    F_aa[ax][ay] = omega * (-ln_ratio_beta / (1.0 - ratio_beta));
+                    const Scalar x = b_rel[ay] - b_rel[ax];
+                    F_aa[ax][ay] = omega * std::exp(kimura_log_phi(x));
+                    Psi_aa[ax][ay] = omega * std::exp(kimura_log_psi(x));
                 }
             }
         }
 
-        Vector61Codon pi_site = Vector61Codon::Zero(N);
+        Vector61Codon pi0(N), pi_site(N);
+        Scalar z0 = 0.0;
+        Scalar max_log_pi = -std::numeric_limits<Scalar>::infinity();
+        Scalar log_u_arr[64];
+        for (int x = 0; x < N; ++x) {
+            Scalar p0 = phi_codons_opt ? phi_codons_opt[x]
+                                       : (phi(topo.codon_nucs[static_cast<size_t>(x)][0]) *
+                                          phi(topo.codon_nucs[static_cast<size_t>(x)][1]) *
+                                          phi(topo.codon_nucs[static_cast<size_t>(x)][2]));
+            pi0(x) = std::max<Scalar>(p0, Scalar(1e-300));
+            z0 += pi0(x);
+            int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
+            Scalar bx = (ax >= 0) ? b_rel[ax] : Scalar(0.0);
+            Scalar lu = std::log(pi0(x)) + bx;
+            log_u_arr[x] = lu;
+            if (lu > max_log_pi) max_log_pi = lu;
+        }
+        if (z0 > 0.0) pi0 /= z0;
+
         Scalar Z = 0.0;
         for (int x = 0; x < N; ++x) {
-            int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
-            Scalar pref_beta = (ax >= 0) ? pi_beta_aa[ax] : std::pow(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(x)]), beta);
-            Scalar nuc_freq = phi_codons_opt ? phi_codons_opt[x]
-                                             : (phi(topo.codon_nucs[static_cast<size_t>(x)][0]) *
-                                                phi(topo.codon_nucs[static_cast<size_t>(x)][1]) *
-                                                phi(topo.codon_nucs[static_cast<size_t>(x)][2]));
-            pi_site(x) = pref_beta * nuc_freq;
-            Z += pi_site(x);
+            // b_rel is already clamped >= -36; do NOT re-clamp after adding log(pi0)
+            // so pi_site(x)/pi_site(y) preserves exact detailed balance ratios.
+            Scalar val = std::exp(log_u_arr[x] - max_log_pi);
+            pi_site(x) = val;
+            Z += val;
         }
-        if (Z > 0.0) {
-            pi_site /= Z;
-        }
+        if (Z > 0.0) pi_site /= Z;
 
         Vector61Codon sqrt_pi(N), inv_sqrt_pi(N);
         for (int i = 0; i < N; ++i) {
-            Scalar p = std::max(pi_site(i), Scalar(1e-30));
+            Scalar p = std::max(pi_site(i), Scalar(1e-160));
             sqrt_pi(i) = std::sqrt(p);
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
 
+        // Verify detailed balance of neutral Q w.r.t. pi0 along edges (reversible => S_r exact symmetric)
+        Scalar q0_asym = 0.0;
+        Scalar q0_max = 1e-12;
+        for (const auto& e : topo.edges) {
+            Scalar f1 = pi0(e.x) * Q(e.x, e.y);
+            Scalar f2 = pi0(e.y) * Q(e.y, e.x);
+            q0_asym = std::max(q0_asym, std::abs(f1 - f2));
+            q0_max = std::max(q0_max, std::max(f1, f2));
+        }
+        const bool q0_reversible = (q0_asym <= Scalar(1e-7) * q0_max);
+
         Matrix61Codon::Base S_mat = Matrix61Codon::Base::Zero(N, N);
         Vector61Codon diag = Vector61Codon::Zero(N);
+
+        if (q0_reversible && delta_2h <= 0.0) {
+            for (const auto& e : topo.edges) {
+                Scalar f_xy = Scalar(1.0);
+                Scalar psi_xy = Scalar(1.0);
+                if (!e.is_syn) {
+                    if (e.aa_x >= 0 && e.aa_y >= 0) {
+                        f_xy = F_aa[e.aa_x][e.aa_y];
+                        psi_xy = Psi_aa[e.aa_x][e.aa_y];
+                    } else {
+                        Scalar x_diff = beta * (prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.y)]) -
+                                                prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.x)]));
+                        f_xy = omega * std::exp(kimura_log_phi(x_diff));
+                        psi_xy = omega * std::exp(kimura_log_psi(x_diff));
+                    }
+                }
+                const Scalar q_xy = Q(e.x, e.y);
+                const Scalar q_yx = Q(e.y, e.x);
+                const Scalar p_xy = alpha_scale * f_xy * q_xy;
+                const Scalar s_xy = alpha_scale * psi_xy * std::sqrt(std::max<Scalar>(0.0, q_xy * q_yx));
+                S_mat(e.x, e.y) = s_xy;
+                diag(e.x) -= p_xy;
+            }
+            S_mat.diagonal() = diag;
+            S_mat = 0.5 * (S_mat + S_mat.transpose());
+            out_eigen.decompose_symmetric(S_mat, pi_site, sqrt_pi, inv_sqrt_pi);
+            return;
+        }
+
+        // General / 2-hit / non-reversible path
+        Matrix61Codon P = Matrix61Codon::Zero(N, N);
         for (const auto& e : topo.edges) {
-            Scalar f_xy = 1.0;
+            Scalar f_xy = Scalar(1.0);
+            Scalar psi_xy = Scalar(1.0);
             if (!e.is_syn) {
                 if (e.aa_x >= 0 && e.aa_y >= 0) {
                     f_xy = F_aa[e.aa_x][e.aa_y];
+                    psi_xy = Psi_aa[e.aa_x][e.aa_y];
                 } else {
-                    Scalar ratio_beta = std::pow(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(e.x)]) /
-                                                 prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(e.y)]), beta);
-                    f_xy = (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO)
-                        ? omega
-                        : (omega * (-std::log(ratio_beta) / (1.0 - ratio_beta)));
+                    Scalar x_diff = beta * (prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.y)]) -
+                                            prefs.log_potential(site, topo.sense_codon_aa[static_cast<size_t>(e.x)]));
+                    f_xy = omega * std::exp(kimura_log_phi(x_diff));
+                    psi_xy = omega * std::exp(kimura_log_psi(x_diff));
                 }
             }
-            Scalar p_xy = f_xy * Q(e.x, e.y);
-            S_mat(e.x, e.y) = sqrt_pi(e.x) * p_xy * inv_sqrt_pi(e.y);
+            Scalar p_xy = alpha_scale * f_xy * Q(e.x, e.y);
+            P(e.x, e.y) = p_xy;
+            if (q0_reversible) {
+                S_mat(e.x, e.y) = alpha_scale * psi_xy * std::sqrt(std::max<Scalar>(0.0, Q(e.x, e.y) * Q(e.y, e.x)));
+            } else {
+                S_mat(e.x, e.y) = sqrt_pi(e.x) * p_xy * inv_sqrt_pi(e.y);
+            }
             diag(e.x) -= p_xy;
         }
-        S_mat.diagonal() = diag;
 
-        const Scalar asym = (S_mat - S_mat.transpose()).cwiseAbs().maxCoeff();
-        const Scalar scale = std::max<Scalar>(1.0, S_mat.cwiseAbs().maxCoeff());
-        if (asym > Scalar(1e-7) * scale) {
-            Matrix61Codon P = Matrix61Codon::Zero(N, N);
-            for (const auto& e : topo.edges) {
-                Scalar f_xy = e.is_syn ? Scalar(1.0)
-                                       : ((e.aa_x >= 0 && e.aa_y >= 0) ? F_aa[e.aa_x][e.aa_y] : omega);
-                P(e.x, e.y) = f_xy * Q(e.x, e.y);
+        if (delta_2h > 0.0) {
+            for (const auto& e2 : topo.edges_2nt) {
+                const Scalar q2_xy = Q(e2.x, e2.y);
+                const Scalar q2_yx = Q(e2.y, e2.x);
+                if (q2_xy <= 0.0 && q2_yx <= 0.0) continue;
+                Scalar f_xy = Scalar(1.0);
+                Scalar psi_xy = Scalar(1.0);
+                if (!e2.is_syn && e2.aa_x >= 0 && e2.aa_y >= 0) {
+                    f_xy = F_aa[e2.aa_x][e2.aa_y];
+                    psi_xy = Psi_aa[e2.aa_x][e2.aa_y];
+                }
+                Scalar p2_xy = alpha_scale * f_xy * q2_xy;
+                P(e2.x, e2.y) = p2_xy;
+                if (q0_reversible) {
+                    S_mat(e2.x, e2.y) = alpha_scale * psi_xy * std::sqrt(std::max<Scalar>(0.0, q2_xy * q2_yx));
+                } else {
+                    S_mat(e2.x, e2.y) = sqrt_pi(e2.x) * p2_xy * inv_sqrt_pi(e2.y);
+                }
+                diag(e2.x) -= p2_xy;
             }
-            P.diagonal() = diag;
-            out_eigen.decompose(P, pi_site);
-        } else {
+        }
+
+        S_mat.diagonal() = diag;
+        P.diagonal() = diag;
+        if (q0_reversible) {
             S_mat = 0.5 * (S_mat + S_mat.transpose());
             out_eigen.decompose_symmetric(S_mat, pi_site, sqrt_pi, inv_sqrt_pi);
+        } else {
+            const Scalar asym = (S_mat - S_mat.transpose()).cwiseAbs().maxCoeff();
+            const Scalar scale = std::max<Scalar>(1.0, S_mat.cwiseAbs().maxCoeff());
+            if (asym > Scalar(1e-7) * scale) {
+                out_eigen.decompose(P, pi_site);
+            } else {
+                S_mat = 0.5 * (S_mat + S_mat.transpose());
+                out_eigen.decompose_symmetric(S_mat, pi_site, sqrt_pi, inv_sqrt_pi);
+            }
         }
     }
 
@@ -2378,7 +2468,8 @@ public:
         const Alignment& aln,
         const std::vector<ExpCMSiteEigen>& site_eigens,
         const std::vector<size_t>& leaf_to_taxon,
-        Scalar branch_scale = 1.0
+        Scalar branch_scale = 1.0,
+        bool weight_homology = false
     ) {
         const size_t num_sites = site_eigens.size();
         if (num_sites == 0) return 0.0;
@@ -2398,8 +2489,10 @@ public:
             thread_local ExpCMSiteEvalWorkspace tl_ws;
             tl_ws.init(num_nodes, tree.bridges.size(), N);
             for (size_t site = 0; site < num_sites; ++site) {
+                Scalar w = effective_site_weight(aln, site, weight_homology);
+                if (w <= 0.0) continue;
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
-                site_lls[site] = eval_expcm_pattern_from_eigen(
+                site_lls[site] = w * eval_expcm_pattern_from_eigen(
                     tree, pattern, leaf_to_taxon, site_eigens[site], N, branch_scale, tl_ws
                 );
             }
@@ -2412,8 +2505,10 @@ public:
             ws.init(num_nodes, tree.bridges.size(), N);
             #pragma omp for schedule(dynamic, 4)
             for (size_t site = 0; site < num_sites; ++site) {
+                Scalar w = effective_site_weight(aln, site, weight_homology);
+                if (w <= 0.0) continue;
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
-                site_lls[site] = eval_expcm_pattern_from_eigen(
+                site_lls[site] = w * eval_expcm_pattern_from_eigen(
                     tree, pattern, leaf_to_taxon, site_eigens[site], N, branch_scale, ws
                 );
             }
@@ -2422,7 +2517,7 @@ public:
     }
 
     /**
-     * Compute ExpCM log-likelihood at fixed parameters using per-site reversible
+     * Compute ExpCM / ESM log-likelihood at fixed parameters using per-site reversible
      * spectral decomposition.
      */
     static Scalar compute_expcm_log_likelihood(
@@ -2431,7 +2526,8 @@ public:
         const GeneticCode& gcode,
         const Preferences& prefs,
         const ExpCMParameters& params,
-        Scalar branch_scale = 1.0
+        Scalar branch_scale = 1.0,
+        bool weight_homology = false
     ) {
         params.validate();
 
@@ -2444,12 +2540,7 @@ public:
         ExpCMQMatrix Q_matrix;
         Q_matrix.build(gcode, params);
         const Matrix61Codon& Q = Q_matrix.Q;
-
-        Vector61Codon phi_codons(N);
-        for (int x = 0; x < N; ++x) {
-            const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
-            phi_codons(x) = params.phi(nucs[0]) * params.phi(nucs[1]) * params.phi(nucs[2]);
-        }
+        const Scalar* pi0_ptr = Q_matrix.pi_0.data();
 
         std::vector<Scalar> site_lls(num_sites, 0.0);
         int n_threads = optimal_omp_threads(num_sites, 8);
@@ -2465,11 +2556,14 @@ public:
             thread_local ExpCMSiteEvalWorkspace tl_ws;
             tl_ws.init(num_nodes, tree.bridges.size(), N);
             for (size_t site = 0; site < num_sites; ++site) {
+                Scalar w = effective_site_weight(aln, site, weight_homology);
+                if (w <= 0.0) continue;
                 build_expcm_site_eigen_from_Q(
-                    topo, Q, prefs, site, params.beta, params.omega, params.phi, phi_codons.data(), tl_ws.site_eigen
+                    topo, Q, prefs, site, params.beta, params.omega, params.phi, pi0_ptr, tl_ws.site_eigen,
+                    1.0, params.delta_2h
                 );
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
-                site_lls[site] = eval_expcm_pattern_from_eigen(
+                site_lls[site] = w * eval_expcm_pattern_from_eigen(
                     tree, pattern, leaf_to_taxon, tl_ws.site_eigen, N, branch_scale, tl_ws
                 );
             }
@@ -2483,11 +2577,14 @@ public:
 
             #pragma omp for schedule(dynamic, 4)
             for (size_t site = 0; site < num_sites; ++site) {
+                Scalar w = effective_site_weight(aln, site, weight_homology);
+                if (w <= 0.0) continue;
                 build_expcm_site_eigen_from_Q(
-                    topo, Q, prefs, site, params.beta, params.omega, params.phi, phi_codons.data(), ws.site_eigen
+                    topo, Q, prefs, site, params.beta, params.omega, params.phi, pi0_ptr, ws.site_eigen,
+                    1.0, params.delta_2h
                 );
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
-                site_lls[site] = eval_expcm_pattern_from_eigen(
+                site_lls[site] = w * eval_expcm_pattern_from_eigen(
                     tree, pattern, leaf_to_taxon, ws.site_eigen, N, branch_scale, ws
                 );
             }
@@ -2506,14 +2603,16 @@ public:
         size_t site,
         const ExpCMParameters& params,
         Scalar branch_scale,
-        const std::vector<size_t>& leaf_to_taxon
+        const std::vector<size_t>& leaf_to_taxon,
+        const Scalar* pi0_ptr = nullptr
     ) {
         (void)gcode;
         const int N = topo.N;
         thread_local ExpCMSiteEvalWorkspace ws;
         ws.init(tree.num_nodes(), tree.bridges.size(), N);
         build_expcm_site_eigen_from_Q(
-            topo, Q, prefs, site, params.beta, params.omega, params.phi, nullptr, ws.site_eigen
+            topo, Q, prefs, site, params.beta, params.omega, params.phi, pi0_ptr, ws.site_eigen,
+            1.0, params.delta_2h
         );
         const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
         return eval_expcm_pattern_from_eigen(
@@ -2549,7 +2648,8 @@ public:
         ExpCMQMatrix Q_matrix;
         Q_matrix.build(gcode, params);
         return compute_expcm_site_log_likelihood_with_Q(
-            tree, aln, gcode, topo, Q_matrix.Q, prefs, site, params, branch_scale, leaf_to_taxon
+            tree, aln, gcode, topo, Q_matrix.Q, prefs, site, params, branch_scale, leaf_to_taxon,
+            Q_matrix.pi_0.data()
         );
     }
 
@@ -2574,12 +2674,7 @@ public:
         ExpCMQMatrix Q_matrix;
         Q_matrix.build(gcode, params);
         const Matrix61Codon& Q = Q_matrix.Q;
-
-        Vector61Codon phi_codons(N);
-        for (int x = 0; x < N; ++x) {
-            const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
-            phi_codons(x) = params.phi(nucs[0]) * params.phi(nucs[1]) * params.phi(nucs[2]);
-        }
+        const Scalar* pi0_ptr = Q_matrix.pi_0.data();
 
         int n_threads = optimal_omp_threads(num_sites, 8);
         (void)n_threads;
@@ -2595,7 +2690,8 @@ public:
             tl_ws.init(tree.num_nodes(), tree.bridges.size(), N);
             for (size_t site = 0; site < num_sites; ++site) {
                 build_expcm_site_eigen_from_Q(
-                    topo, Q, prefs, site, params.beta, params.omega, params.phi, phi_codons.data(), tl_ws.site_eigen
+                    topo, Q, prefs, site, params.beta, params.omega, params.phi, pi0_ptr, tl_ws.site_eigen,
+                    1.0, params.delta_2h
                 );
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
                 site_likelihoods[site] = eval_expcm_pattern_from_eigen(
@@ -2613,7 +2709,8 @@ public:
             #pragma omp for schedule(dynamic, 4)
             for (size_t site = 0; site < num_sites; ++site) {
                 build_expcm_site_eigen_from_Q(
-                    topo, Q, prefs, site, params.beta, params.omega, params.phi, phi_codons.data(), ws.site_eigen
+                    topo, Q, prefs, site, params.beta, params.omega, params.phi, pi0_ptr, ws.site_eigen,
+                    1.0, params.delta_2h
                 );
                 const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
                 site_likelihoods[site] = eval_expcm_pattern_from_eigen(
@@ -2661,30 +2758,17 @@ public:
         const auto& topo = ExpCMCodeStructure::get(gcode);
         const int N = topo.N;
         Matrix61Codon dF_dbeta = Matrix61Codon::Zero(N, N);
-        const double EXPCM_ALMOST_ZERO_VAL = 1e-10;
 
-        Scalar pi_beta_aa[20], ln_pi_aa[20];
-        for (int a = 0; a < 20; ++a) {
-            Scalar p = prefs.at(site, static_cast<size_t>(a));
-            pi_beta_aa[a] = std::pow(p, beta);
-            ln_pi_aa[a] = std::log(p);
-        }
+        Scalar b_rel[20], dh_eff[20];
+        compute_clamped_site_potentials(prefs, site, beta, b_rel, dh_eff);
 
         Scalar dF_aa[20][20];
         for (int ax = 0; ax < 20; ++ax) {
             dF_aa[ax][ax] = 0.0;
             for (int ay = 0; ay < 20; ++ay) {
                 if (ax == ay) continue;
-                Scalar ratio_beta = pi_beta_aa[ax] / pi_beta_aa[ay];
-                Scalar ln_ratio = ln_pi_aa[ax] - ln_pi_aa[ay];
-                if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO_VAL) {
-                    dF_aa[ax][ay] = omega * (-ln_ratio / 2.0);
-                } else {
-                    Scalar denominator = 1.0 - ratio_beta;
-                    Scalar denom_squared = denominator * denominator;
-                    Scalar numerator = -ln_ratio * (1.0 - ratio_beta + beta * ratio_beta * ln_ratio);
-                    dF_aa[ax][ay] = omega * (numerator / denom_squared);
-                }
+                const Scalar x = b_rel[ay] - b_rel[ax];
+                dF_aa[ax][ay] = omega * (dh_eff[ay] - dh_eff[ax]) * kimura_dphi_dx(x);
             }
         }
 
@@ -2699,15 +2783,8 @@ public:
                     char aa_x = topo.sense_codon_aa[static_cast<size_t>(x)];
                     char aa_y = topo.sense_codon_aa[static_cast<size_t>(y)];
                     if (aa_x != aa_y) {
-                        Scalar ratio = prefs.at(site, aa_x) / prefs.at(site, aa_y);
-                        Scalar ratio_beta = std::pow(ratio, beta);
-                        Scalar ln_ratio = std::log(ratio);
-                        if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO_VAL) {
-                            dF_dbeta(x, y) = omega * (-ln_ratio / 2.0);
-                        } else {
-                            Scalar denominator = 1.0 - ratio_beta;
-                            dF_dbeta(x, y) = omega * (-ln_ratio * (1.0 - ratio_beta + beta * ratio_beta * ln_ratio) / (denominator * denominator));
-                        }
+                        const Scalar dh = prefs.log_potential(site, aa_y) - prefs.log_potential(site, aa_x);
+                        dF_dbeta(x, y) = omega * dh * kimura_dphi_dx(beta * dh);
                     }
                 }
             }
@@ -2729,27 +2806,17 @@ public:
         const auto& topo = ExpCMCodeStructure::get(gcode);
         const int N = topo.N;
         Matrix61Codon dF_domega = Matrix61Codon::Zero(N, N);
-        const double EXPCM_ALMOST_ZERO_VAL = 1e-10;
 
-        Scalar pi_beta_aa[20], ln_pi_aa[20];
-        for (int a = 0; a < 20; ++a) {
-            Scalar p = prefs.at(site, static_cast<size_t>(a));
-            pi_beta_aa[a] = std::pow(p, beta);
-            ln_pi_aa[a] = std::log(p);
-        }
+        Scalar b_rel[20], dh_eff[20];
+        compute_clamped_site_potentials(prefs, site, beta, b_rel, dh_eff);
+        const bool beta_zero = (std::abs(beta) < Scalar(1e-15));
 
         Scalar dF_aa[20][20];
         for (int ax = 0; ax < 20; ++ax) {
             dF_aa[ax][ax] = 0.0;
             for (int ay = 0; ay < 20; ++ay) {
                 if (ax == ay) continue;
-                Scalar ratio_beta = pi_beta_aa[ax] / pi_beta_aa[ay];
-                if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO_VAL) {
-                    dF_aa[ax][ay] = 1.0;
-                } else {
-                    Scalar ln_ratio_beta = beta * (ln_pi_aa[ax] - ln_pi_aa[ay]);
-                    dF_aa[ax][ay] = -ln_ratio_beta / (1.0 - ratio_beta);
-                }
+                dF_aa[ax][ay] = beta_zero ? Scalar(1.0) : std::exp(kimura_log_phi(b_rel[ay] - b_rel[ax]));
             }
         }
 
@@ -2764,10 +2831,8 @@ public:
                     char aa_x = topo.sense_codon_aa[static_cast<size_t>(x)];
                     char aa_y = topo.sense_codon_aa[static_cast<size_t>(y)];
                     if (aa_x != aa_y) {
-                        Scalar ratio_beta = std::pow(prefs.at(site, aa_x) / prefs.at(site, aa_y), beta);
-                        dF_domega(x, y) = (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO_VAL)
-                            ? 1.0
-                            : (-std::log(ratio_beta) / (1.0 - ratio_beta));
+                        const Scalar x_diff = beta * (prefs.log_potential(site, aa_y) - prefs.log_potential(site, aa_x));
+                        dF_domega(x, y) = beta_zero ? Scalar(1.0) : std::exp(kimura_log_phi(x_diff));
                     }
                 }
             }
@@ -2794,10 +2859,11 @@ public:
         const auto& topo = ExpCMCodeStructure::get(gcode);
         const int N = topo.N;
         Matrix61Codon dQ_dkappa = Matrix61Codon::Zero(N, N);
+        const Scalar inv_ns = 1.0 / std::max<Scalar>(params.neutral_scale, Scalar(1e-12));
 
         for (const auto& e : topo.edges) {
             if (e.is_ts) {
-                dQ_dkappa(e.x, e.y) = params.phi(e.nuc_to);
+                dQ_dkappa(e.x, e.y) = params.phi(e.nuc_to) * inv_ns;
             }
         }
 
@@ -2813,12 +2879,267 @@ public:
         Scalar grad_beta = 0.0;
         Scalar grad_omega = 0.0;
         Scalar grad_kappa = 0.0;
+        Scalar grad_theta_AC = 0.0;
+        Scalar grad_theta_AT = 0.0;
+        Scalar grad_theta_CG = 0.0;
+        Scalar grad_theta_CT = 0.0;
+        Scalar grad_theta_GT = 0.0;
+        std::vector<Scalar> grad_branch_lengths;
+        std::vector<std::array<Scalar, 3>> grad_bridge_lengths;
     };
 
+    static inline int gtr_theta_index(int8_t a, int8_t b) noexcept {
+        if (a > b) std::swap(a, b);
+        if (a == 0 && b == 1) return 0; // AC
+        if (a == 0 && b == 3) return 1; // AT
+        if (a == 1 && b == 2) return 2; // CG
+        if (a == 1 && b == 3) return 3; // CT
+        if (a == 2 && b == 3) return 4; // GT
+        return -1;                      // AG = 1.0 reference or diagonal
+    }
+
+    static inline void apply_sparse_Qr_to_vec(
+        const ExpCMCodeStructure& topo,
+        const std::vector<Scalar>& q_edges_1nt,
+        const std::vector<Scalar>* q_edges_2nt,
+        const Vector& vec_in,
+        Vector& vec_out
+    ) {
+        vec_out.setZero(topo.N);
+        for (size_t idx = 0; idx < topo.edges.size(); ++idx) {
+            const Scalar q = q_edges_1nt[idx];
+            if (q == 0.0) continue;
+            const auto& e = topo.edges[idx];
+            vec_out(e.x) += q * (vec_in(e.y) - vec_in(e.x));
+        }
+        if (q_edges_2nt != nullptr && !q_edges_2nt->empty()) {
+            for (size_t idx = 0; idx < topo.edges_2nt.size(); ++idx) {
+                const Scalar q = (*q_edges_2nt)[idx];
+                if (q == 0.0) continue;
+                const auto& e2 = topo.edges_2nt[idx];
+                vec_out(e2.x) += q * (vec_in(e2.y) - vec_in(e2.x));
+            }
+        }
+    }
+
     /**
-     * Jointly evaluate ExpCM log-likelihood and exact analytical gradients
-     * (∂lnL/∂β, ∂lnL/∂ω, ∂lnL/∂κ) in a single pass over sites using
-     * reversible spectral decomposition + 2-pass Inside-Outside + spectral Fréchet derivatives.
+     * Evaluate log-likelihood and O(9N) sparse branch-length gradients from precomputed
+     * site eigensystems (zero N x N eigendecompositions performed during branch polish).
+     */
+    static Scalar compute_expcm_value_and_branch_gradients(
+        const Tree& tree,
+        const Alignment& aln,
+        const ExpCMCodeStructure& topo,
+        const Matrix61Codon& Q0,
+        const Preferences& prefs,
+        const ExpCMParameters& params,
+        const std::vector<ExpCMSiteEigen>& site_eigens,
+        const std::vector<size_t>& leaf_to_taxon,
+        Scalar branch_scale,
+        bool weight_homology,
+        std::vector<Scalar>& out_branch_grads,
+        std::vector<std::array<Scalar, 3>>* out_bridge_grads = nullptr
+    ) {
+        const size_t num_sites = site_eigens.size();
+        const size_t num_nodes = tree.num_nodes();
+        const size_t num_bridges = tree.bridges.size();
+        const int N = topo.N;
+
+        out_branch_grads.assign(num_nodes, 0.0);
+        if (out_bridge_grads) {
+            out_bridge_grads->assign(num_bridges, std::array<Scalar, 3>{0.0, 0.0, 0.0});
+        }
+        if (num_sites == 0) return 0.0;
+
+        const bool beta_zero = (std::abs(params.beta) < Scalar(1e-15));
+        const size_t n_e1 = topo.edges.size();
+        const size_t n_e2 = (params.delta_2h > 0.0) ? topo.edges_2nt.size() : 0;
+
+        auto accumulate_site_branch_grads = [&](
+            size_t site,
+            InsideOutsideWorkspace& ws,
+            std::vector<Matrix>& P_branches,
+            std::vector<std::array<Matrix, 3>>& P_bridges,
+            std::vector<Scalar>& q_e1,
+            std::vector<Scalar>& q_e2,
+            Vector& pi_dyn,
+            Vector& D_br,
+            Vector& V_br,
+            Vector& PD_br,
+            Vector& q_pd,
+            std::vector<Scalar>& br_acc,
+            std::vector<std::array<Scalar, 3>>& wb_acc,
+            Scalar& site_ll_out
+        ) {
+            site_ll_out = 0.0;
+            Scalar sw = effective_site_weight(aln, site, weight_homology);
+            if (sw <= 0.0) return;
+
+            const auto& site_eigen = site_eigens[site];
+            const auto& pattern = aln.patterns[aln.site_to_pattern[site]];
+
+            Scalar b_rel[20], dh_eff[20];
+            compute_clamped_site_potentials(prefs, site, params.beta, b_rel, dh_eff);
+            Scalar F_aa[20][20];
+            for (int ax = 0; ax < 20; ++ax) {
+                F_aa[ax][ax] = 1.0;
+                for (int ay = 0; ay < 20; ++ay) {
+                    if (ax == ay) continue;
+                    F_aa[ax][ay] = beta_zero ? params.omega : (params.omega * std::exp(kimura_log_phi(b_rel[ay] - b_rel[ax])));
+                }
+            }
+            for (size_t idx = 0; idx < n_e1; ++idx) {
+                const auto& e = topo.edges[idx];
+                Scalar f_xy = e.is_syn ? Scalar(1.0)
+                                       : ((e.aa_x >= 0 && e.aa_y >= 0) ? F_aa[e.aa_x][e.aa_y] : params.omega);
+                q_e1[idx] = f_xy * Q0(e.x, e.y);
+            }
+            if (n_e2 > 0) {
+                for (size_t idx = 0; idx < n_e2; ++idx) {
+                    const auto& e2 = topo.edges_2nt[idx];
+                    Scalar f_xy = e2.is_syn ? Scalar(1.0)
+                                            : ((e2.aa_x >= 0 && e2.aa_y >= 0) ? F_aa[e2.aa_x][e2.aa_y] : params.omega);
+                    q_e2[idx] = f_xy * Q0(e2.x, e2.y);
+                }
+            }
+
+            for (const auto& node : tree.nodes) {
+                if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                    site_eigen.transition_matrix_into(node.branch_length * branch_scale, P_branches[node.id]);
+                } else {
+                    P_branches[node.id].setIdentity(N, N);
+                }
+            }
+            for (size_t b = 0; b < num_bridges; ++b) {
+                for (int r = 0; r < 3; ++r) {
+                    if (tree.bridges[b].weights[r] > 0.0 || r == 0) {
+                        site_eigen.transition_matrix_into(tree.bridges[b].branch_lengths[r] * branch_scale, P_bridges[b][r]);
+                    } else {
+                        P_bridges[b][r].setIdentity(N, N);
+                    }
+                }
+            }
+
+            pi_dyn = site_eigen.pi;
+            compute_inside_outside_in_place(
+                tree, pattern, leaf_to_taxon, P_branches, pi_dyn, N, ws,
+                num_bridges == 0 ? nullptr : &P_bridges
+            );
+            site_ll_out = sw * ws.log_likelihood;
+            if (ws.likelihood <= 0.0) return;
+
+            const Scalar coeff = sw * branch_scale / ws.likelihood;
+            for (const auto& node : tree.nodes) {
+                if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                    int32_t bid = node.id;
+                    apply_sparse_Qr_to_vec(topo, q_e1, n_e2 > 0 ? &q_e2 : nullptr, ws.P_D[bid], q_pd);
+                    br_acc[bid] += coeff * ws.V[bid].head(N).dot(q_pd);
+                }
+            }
+            if (out_bridge_grads && num_bridges > 0) {
+                for (size_t b = 0; b < num_bridges; ++b) {
+                    const auto& wb = tree.bridges[b];
+                    int32_t uid = wb.hub_node_id;
+                    const Vector& M_A = ws.P_D[wb.children[0]];
+                    const Vector& M_B = ws.P_D[wb.children[1]];
+                    const Vector& M_C = ws.P_D[wb.children[2]];
+                    const Vector& U_uid = ws.U[uid];
+                    int total_boost = ws.boost_counts[uid];
+
+                    for (int r = 0; r < 3; ++r) {
+                        if (wb.weights[r] <= 0.0) continue;
+                        if (r == 0) {
+                            D_br.noalias() = M_A.cwiseProduct(M_B);
+                            V_br.noalias() = wb.weights[0] * U_uid.cwiseProduct(M_C);
+                        } else if (r == 1) {
+                            D_br.noalias() = M_A.cwiseProduct(M_C);
+                            V_br.noalias() = wb.weights[1] * U_uid.cwiseProduct(M_B);
+                        } else {
+                            D_br.noalias() = M_B.cwiseProduct(M_C);
+                            V_br.noalias() = wb.weights[2] * U_uid.cwiseProduct(M_A);
+                        }
+                        int net_boost = total_boost;
+                        while (net_boost > 0) { V_br *= 1e150; --net_boost; }
+                        while (net_boost < 0) { V_br *= 1e-150; ++net_boost; }
+                        PD_br.noalias() = P_bridges[b][r] * D_br;
+                        apply_sparse_Qr_to_vec(topo, q_e1, n_e2 > 0 ? &q_e2 : nullptr, PD_br, q_pd);
+                        wb_acc[b][r] += coeff * V_br.head(N).dot(q_pd);
+                    }
+                }
+            }
+        };
+
+        std::vector<Scalar> site_lls(num_sites, 0.0);
+        int n_threads = optimal_omp_threads(num_sites, 8);
+        #ifdef _OPENMP
+        const bool already_in_parallel = (omp_in_parallel() != 0);
+        #else
+        const bool already_in_parallel = true;
+        #endif
+
+        if (already_in_parallel || n_threads <= 1) {
+            InsideOutsideWorkspace ws;
+            ws.init(num_nodes, N);
+            std::vector<Matrix> P_branches(num_nodes, Matrix::Zero(N, N));
+            std::vector<std::array<Matrix, 3>> P_bridges(num_bridges);
+            std::vector<Scalar> q_e1(n_e1, 0.0), q_e2(n_e2, 0.0);
+            Vector pi_dyn(N), D_br(N), V_br(N), PD_br(N), q_pd(N);
+            std::vector<std::array<Scalar, 3>> wb_acc(num_bridges, std::array<Scalar, 3>{0.0, 0.0, 0.0});
+            for (size_t site = 0; site < num_sites; ++site) {
+                accumulate_site_branch_grads(
+                    site, ws, P_branches, P_bridges, q_e1, q_e2, pi_dyn, D_br, V_br, PD_br, q_pd,
+                    out_branch_grads, wb_acc, site_lls[site]
+                );
+            }
+            if (out_bridge_grads) *out_bridge_grads = std::move(wb_acc);
+            return neumaier_sum(site_lls);
+        }
+
+        std::vector<std::vector<Scalar>> thr_br(static_cast<size_t>(n_threads), std::vector<Scalar>(num_nodes, 0.0));
+        std::vector<std::vector<std::array<Scalar, 3>>> thr_wb(
+            static_cast<size_t>(n_threads), std::vector<std::array<Scalar, 3>>(num_bridges, std::array<Scalar, 3>{0.0, 0.0, 0.0})
+        );
+        #pragma omp parallel num_threads(n_threads)
+        {
+            #ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            #else
+            int tid = 0;
+            #endif
+            InsideOutsideWorkspace ws;
+            ws.init(num_nodes, N);
+            std::vector<Matrix> P_branches(num_nodes, Matrix::Zero(N, N));
+            std::vector<std::array<Matrix, 3>> P_bridges(num_bridges);
+            std::vector<Scalar> q_e1(n_e1, 0.0), q_e2(n_e2, 0.0);
+            Vector pi_dyn(N), D_br(N), V_br(N), PD_br(N), q_pd(N);
+            #pragma omp for schedule(dynamic, 4)
+            for (size_t site = 0; site < num_sites; ++site) {
+                accumulate_site_branch_grads(
+                    site, ws, P_branches, P_bridges, q_e1, q_e2, pi_dyn, D_br, V_br, PD_br, q_pd,
+                    thr_br[static_cast<size_t>(tid)], thr_wb[static_cast<size_t>(tid)], site_lls[site]
+                );
+            }
+        }
+        for (int t = 0; t < n_threads; ++t) {
+            for (size_t b = 0; b < num_nodes; ++b) {
+                out_branch_grads[b] += thr_br[static_cast<size_t>(t)][b];
+            }
+            if (out_bridge_grads) {
+                for (size_t b = 0; b < num_bridges; ++b) {
+                    for (int r = 0; r < 3; ++r) {
+                        (*out_bridge_grads)[b][r] += thr_wb[static_cast<size_t>(t)][b][r];
+                    }
+                }
+            }
+        }
+        return neumaier_sum(site_lls);
+    }
+
+    /**
+     * Jointly evaluate ExpCM / ESM log-likelihood and exact analytical gradients
+     * (∂lnL/∂β, ∂lnL/∂ω, ∂lnL/∂κ or GTR θ, and optional O(9N) ∂lnL/∂t_b)
+     * in a single pass over sites using log-space Kimura mechanics,
+     * 2-pass Inside-Outside, and spectral Fréchet derivatives.
      */
     static ExpCMGradients compute_expcm_joint_frechet_gradients(
         const Tree& tree,
@@ -2826,34 +3147,54 @@ public:
         const GeneticCode& gcode,
         const Preferences& prefs,
         const ExpCMParameters& params,
-        Scalar branch_scale = 1.0
+        Scalar branch_scale = 1.0,
+        bool weight_homology = false,
+        bool compute_branch_grads = false
     ) {
         params.validate();
 
         const auto& topo = ExpCMCodeStructure::get(gcode);
         const int N = topo.N;
-        size_t num_nodes = tree.num_nodes();
-        size_t num_sites = prefs.num_sites();
+        const size_t num_nodes = tree.num_nodes();
+        const size_t num_bridges = tree.bridges.size();
+        const size_t num_sites = prefs.num_sites();
         std::vector<size_t> leaf_to_taxon = build_leaf_to_taxon_map(tree, aln);
 
         ExpCMQMatrix Q_matrix;
         Q_matrix.build(gcode, params);
         const Matrix61Codon& Q = Q_matrix.Q;
+        const Vector61Codon& pi0 = Q_matrix.pi_0;
+        const Scalar inv_ns = 1.0 / std::max<Scalar>(params.neutral_scale, Scalar(1e-12));
+        const bool beta_zero = (std::abs(params.beta) < Scalar(1e-15));
+        const size_t n_e1 = topo.edges.size();
+        const size_t n_e2 = (params.delta_2h > 0.0) ? topo.edges_2nt.size() : 0;
 
-        Vector61Codon phi_codons(N);
-        for (int x = 0; x < N; ++x) {
-            const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
-            phi_codons(x) = params.phi(nucs[0]) * params.phi(nucs[1]) * params.phi(nucs[2]);
+        Scalar q0_asym = 0.0, q0_max = 1e-12;
+        for (const auto& e : topo.edges) {
+            Scalar f1 = pi0(e.x) * Q(e.x, e.y);
+            Scalar f2 = pi0(e.y) * Q(e.y, e.x);
+            q0_asym = std::max(q0_asym, std::abs(f1 - f2));
+            q0_max = std::max(q0_max, std::max(f1, f2));
+        }
+        const bool q0_reversible = (q0_asym <= Scalar(1e-7) * q0_max);
+
+        Scalar r_nuc[4][4] = {{0}};
+        if (params.use_gtr_f3x4) {
+            r_nuc[0][1] = r_nuc[1][0] = params.gtr.theta_AC;
+            r_nuc[0][2] = r_nuc[2][0] = 1.0;
+            r_nuc[0][3] = r_nuc[3][0] = params.gtr.theta_AT;
+            r_nuc[1][2] = r_nuc[2][1] = params.gtr.theta_CG;
+            r_nuc[1][3] = r_nuc[3][1] = params.gtr.theta_CT;
+            r_nuc[2][3] = r_nuc[3][2] = params.gtr.theta_GT;
         }
 
         std::vector<Scalar> site_ll(num_sites, 0.0);
         std::vector<Scalar> site_g_beta(num_sites, 0.0);
         std::vector<Scalar> site_g_omega(num_sites, 0.0);
         std::vector<Scalar> site_g_kappa(num_sites, 0.0);
+        std::vector<std::array<Scalar, 5>> site_g_gtr(num_sites, std::array<Scalar, 5>{0, 0, 0, 0, 0});
 
         int n_threads = optimal_omp_threads(num_sites, 8);
-        (void)n_threads;
-
         #ifdef _OPENMP
         const bool already_in_parallel = (omp_in_parallel() != 0);
         #else
@@ -2871,97 +3212,133 @@ public:
             Matrix& E,
             Vector61Codon& u_v,
             Vector61Codon& v_d,
-            Vector61Codon& ln_pref,
+            Vector61Codon& dh_vec,
             Vector& pi_dyn,
             Vector& D_br,
             Vector& V_br,
-            ExpCMSiteEigen& site_eigen
+            Vector& PD_br,
+            Vector& q_pd,
+            std::vector<Scalar>& q_e1,
+            std::vector<Scalar>& q_e2,
+            ExpCMSiteEigen& site_eigen,
+            std::vector<Scalar>* br_acc,
+            std::vector<std::array<Scalar, 3>>* wb_acc
         ) {
+            const Scalar sw = effective_site_weight(aln, site, weight_homology);
+            if (sw <= 0.0) return;
+
             const size_t pattern_idx = aln.site_to_pattern[site];
             const auto& pattern = aln.patterns[pattern_idx];
-            constexpr Scalar D_EPS = 1e-10;
 
-            Scalar pi_beta_aa[20], ln_pi_aa[20];
-            for (int a = 0; a < 20; ++a) {
-                Scalar pa = prefs.at(site, static_cast<size_t>(a));
-                pi_beta_aa[a] = std::pow(pa, params.beta);
-                ln_pi_aa[a] = std::log(pa);
-            }
+            Scalar b_rel[20], dh_eff[20];
+            compute_clamped_site_potentials(prefs, site, params.beta, b_rel, dh_eff);
 
-            Scalar F_aa[20][20], dF_dbeta_aa[20][20], dF_domega_aa[20][20];
+            Scalar F_aa[20][20], Psi_aa[20][20], dF_dbeta_aa[20][20], dF_domega_aa[20][20];
             for (int ax = 0; ax < 20; ++ax) {
                 F_aa[ax][ax] = 1.0;
+                Psi_aa[ax][ax] = 1.0;
                 dF_dbeta_aa[ax][ax] = 0.0;
                 dF_domega_aa[ax][ax] = 0.0;
                 for (int ay = 0; ay < 20; ++ay) {
                     if (ax == ay) continue;
-                    Scalar ratio_beta = pi_beta_aa[ax] / pi_beta_aa[ay];
-                    Scalar ln_ratio = ln_pi_aa[ax] - ln_pi_aa[ay];
-                    Scalar ln_ratio_beta = params.beta * ln_ratio;
-                    Scalar diff_rb = 1.0 - ratio_beta;
-
-                    if (std::fabs(diff_rb) < EXPCM_ALMOST_ZERO) {
+                    const Scalar x = b_rel[ay] - b_rel[ax];
+                    if (beta_zero) {
                         F_aa[ax][ay] = params.omega;
-                    } else {
-                        F_aa[ax][ay] = params.omega * (-ln_ratio_beta / diff_rb);
-                    }
-
-                    if (std::fabs(diff_rb) < D_EPS) {
-                        dF_dbeta_aa[ax][ay] = params.omega * (-ln_ratio / 2.0);
+                        Psi_aa[ax][ay] = params.omega;
                         dF_domega_aa[ax][ay] = 1.0;
                     } else {
-                        Scalar denom_sq = diff_rb * diff_rb;
-                        dF_dbeta_aa[ax][ay] = params.omega * (-ln_ratio * (diff_rb + ratio_beta * ln_ratio_beta) / denom_sq);
-                        dF_domega_aa[ax][ay] = -ln_ratio_beta / diff_rb;
+                        const Scalar phi_x = std::exp(kimura_log_phi(x));
+                        F_aa[ax][ay] = params.omega * phi_x;
+                        Psi_aa[ax][ay] = params.omega * std::exp(kimura_log_psi(x));
+                        dF_domega_aa[ax][ay] = phi_x;
                     }
+                    dF_dbeta_aa[ax][ay] = params.omega * (dh_eff[ay] - dh_eff[ax]) * kimura_dphi_dx(x);
                 }
             }
 
             Vector61Codon pi_site = Vector61Codon::Zero(N);
-            Scalar Z = 0.0;
+            Scalar max_log_pi = -std::numeric_limits<Scalar>::infinity();
+            Scalar log_u_arr[64];
             for (int x = 0; x < N; ++x) {
                 int8_t ax = topo.codon_aa_idx[static_cast<size_t>(x)];
-                Scalar pb = (ax >= 0) ? pi_beta_aa[ax] : std::pow(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(x)]), params.beta);
-                ln_pref(x) = (ax >= 0) ? ln_pi_aa[ax] : std::log(prefs.at(site, topo.sense_codon_aa[static_cast<size_t>(x)]));
-                pi_site(x) = pb * phi_codons(x);
-                Z += pi_site(x);
+                Scalar bx = (ax >= 0) ? b_rel[ax] : Scalar(0.0);
+                dh_vec(x) = (ax >= 0) ? dh_eff[ax] : Scalar(0.0);
+                Scalar lu = std::log(std::max<Scalar>(pi0(x), Scalar(1e-300))) + bx;
+                log_u_arr[x] = lu;
+                if (lu > max_log_pi) max_log_pi = lu;
             }
-            if (Z > 0.0) {
-                pi_site /= Z;
+            Scalar Z = 0.0;
+            for (int x = 0; x < N; ++x) {
+                Scalar v = std::exp(log_u_arr[x] - max_log_pi);
+                pi_site(x) = v;
+                Z += v;
             }
+            if (Z > 0.0) pi_site /= Z;
 
             Vector61Codon sqrt_pi(N), inv_sqrt_pi(N);
             for (int i = 0; i < N; ++i) {
-                Scalar p = std::max(pi_site(i), Scalar(1e-30));
+                Scalar p = std::max(pi_site(i), Scalar(1e-160));
                 sqrt_pi(i) = std::sqrt(p);
                 inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
             }
 
             Matrix61Codon::Base S_mat = Matrix61Codon::Base::Zero(N, N);
             Vector61Codon diag = Vector61Codon::Zero(N);
-            for (const auto& e : topo.edges) {
-                Scalar f_xy = e.is_syn ? Scalar(1.0)
-                                       : ((e.aa_x >= 0 && e.aa_y >= 0) ? F_aa[e.aa_x][e.aa_y] : params.omega);
-                Scalar p_xy = f_xy * Q(e.x, e.y);
-                S_mat(e.x, e.y) = sqrt_pi(e.x) * p_xy * inv_sqrt_pi(e.y);
+            for (size_t idx = 0; idx < n_e1; ++idx) {
+                const auto& e = topo.edges[idx];
+                Scalar f_xy = Scalar(1.0);
+                Scalar psi_xy = Scalar(1.0);
+                if (!e.is_syn && e.aa_x >= 0 && e.aa_y >= 0) {
+                    f_xy = F_aa[e.aa_x][e.aa_y];
+                    psi_xy = Psi_aa[e.aa_x][e.aa_y];
+                }
+                const Scalar q_xy = Q(e.x, e.y);
+                const Scalar p_xy = f_xy * q_xy;
+                if (compute_branch_grads) q_e1[idx] = p_xy;
+                if (q0_reversible) {
+                    S_mat(e.x, e.y) = psi_xy * std::sqrt(std::max<Scalar>(0.0, q_xy * Q(e.y, e.x)));
+                } else {
+                    S_mat(e.x, e.y) = sqrt_pi(e.x) * p_xy * inv_sqrt_pi(e.y);
+                }
                 diag(e.x) -= p_xy;
+            }
+            if (n_e2 > 0) {
+                for (size_t idx = 0; idx < n_e2; ++idx) {
+                    const auto& e2 = topo.edges_2nt[idx];
+                    Scalar f_xy = Scalar(1.0);
+                    Scalar psi_xy = Scalar(1.0);
+                    if (!e2.is_syn && e2.aa_x >= 0 && e2.aa_y >= 0) {
+                        f_xy = F_aa[e2.aa_x][e2.aa_y];
+                        psi_xy = Psi_aa[e2.aa_x][e2.aa_y];
+                    }
+                    const Scalar q_xy = Q(e2.x, e2.y);
+                    const Scalar p_xy = f_xy * q_xy;
+                    if (compute_branch_grads) q_e2[idx] = p_xy;
+                    if (q0_reversible) {
+                        S_mat(e2.x, e2.y) = psi_xy * std::sqrt(std::max<Scalar>(0.0, q_xy * Q(e2.y, e2.x)));
+                    } else {
+                        S_mat(e2.x, e2.y) = sqrt_pi(e2.x) * p_xy * inv_sqrt_pi(e2.y);
+                    }
+                    diag(e2.x) -= p_xy;
+                }
             }
             S_mat.diagonal() = diag;
             S_mat = 0.5 * (S_mat + S_mat.transpose());
-
             site_eigen.decompose_symmetric(S_mat, pi_site, sqrt_pi, inv_sqrt_pi);
 
             for (const auto& node : tree.nodes) {
                 if (node.id != tree.root_id) {
                     site_eigen.transition_matrix_into(node.branch_length * branch_scale, P_branches[node.id]);
+                } else {
+                    P_branches[node.id].setIdentity(N, N);
                 }
             }
-            for (size_t b = 0; b < tree.bridges.size(); ++b) {
+            for (size_t b = 0; b < num_bridges; ++b) {
                 for (int r = 0; r < 3; ++r) {
                     if (tree.bridges[b].weights[r] > 0.0 || r == 0) {
                         site_eigen.transition_matrix_into(tree.bridges[b].branch_lengths[r] * branch_scale, P_bridges[b][r]);
                     } else {
-                        P_bridges[b][r] = Matrix::Identity(N, N);
+                        P_bridges[b][r].setIdentity(N, N);
                     }
                 }
             }
@@ -2969,14 +3346,58 @@ public:
             pi_dyn = pi_site;
             compute_inside_outside_in_place(
                 tree, pattern, leaf_to_taxon, P_branches, pi_dyn, N, ws,
-                tree.bridges.empty() ? nullptr : &P_bridges
+                num_bridges == 0 ? nullptr : &P_bridges
             );
 
             Scalar L_r = ws.likelihood;
-            site_ll[site] = ws.log_likelihood;
+            site_ll[site] = sw * ws.log_likelihood;
             if (L_r <= 0.0) return;
 
-            Scalar inv_L = 1.0 / L_r;
+            const Scalar inv_L = 1.0 / L_r;
+            const Scalar w_inv_L = sw * inv_L;
+
+            // Optional O(9N) branch-length and Wheatstone-bridge derivatives
+            if (compute_branch_grads && br_acc) {
+                const Scalar br_coeff = w_inv_L * branch_scale;
+                for (const auto& node : tree.nodes) {
+                    if (node.id != tree.root_id && node.parent_id != INVALID_INDEX) {
+                        int32_t bid = node.id;
+                        apply_sparse_Qr_to_vec(topo, q_e1, n_e2 > 0 ? &q_e2 : nullptr, ws.P_D[bid], q_pd);
+                        (*br_acc)[bid] += br_coeff * ws.V[bid].head(N).dot(q_pd);
+                    }
+                }
+                if (wb_acc && num_bridges > 0) {
+                    for (size_t b = 0; b < num_bridges; ++b) {
+                        const auto& wb = tree.bridges[b];
+                        int32_t uid = wb.hub_node_id;
+                        const Vector& M_A = ws.P_D[wb.children[0]];
+                        const Vector& M_B = ws.P_D[wb.children[1]];
+                        const Vector& M_C = ws.P_D[wb.children[2]];
+                        const Vector& U_uid = ws.U[uid];
+                        int total_boost = ws.boost_counts[uid];
+
+                        for (int r = 0; r < 3; ++r) {
+                            if (wb.weights[r] <= 0.0) continue;
+                            if (r == 0) {
+                                D_br.noalias() = M_A.cwiseProduct(M_B);
+                                V_br.noalias() = wb.weights[0] * U_uid.cwiseProduct(M_C);
+                            } else if (r == 1) {
+                                D_br.noalias() = M_A.cwiseProduct(M_C);
+                                V_br.noalias() = wb.weights[1] * U_uid.cwiseProduct(M_B);
+                            } else {
+                                D_br.noalias() = M_B.cwiseProduct(M_C);
+                                V_br.noalias() = wb.weights[2] * U_uid.cwiseProduct(M_A);
+                            }
+                            int net_boost = total_boost;
+                            while (net_boost > 0) { V_br *= 1e150; --net_boost; }
+                            while (net_boost < 0) { V_br *= 1e-150; ++net_boost; }
+                            PD_br.noalias() = P_bridges[b][r] * D_br;
+                            apply_sparse_Qr_to_vec(topo, q_e1, n_e2 > 0 ? &q_e2 : nullptr, PD_br, q_pd);
+                            (*wb_acc)[b][r] += br_coeff * V_br.head(N).dot(q_pd);
+                        }
+                    }
+                }
+            }
 
             // Accumulate spectral Fréchet sensitivity matrix H_r across all branches and bridges
             H_r.setZero(N, N);
@@ -2993,7 +3414,7 @@ public:
                     H_r.noalias() += A_tilde.cwiseProduct(E);
                 }
             }
-            for (size_t b = 0; b < tree.bridges.size(); ++b) {
+            for (size_t b = 0; b < num_bridges; ++b) {
                 const auto& wb = tree.bridges[b];
                 int32_t uid = wb.hub_node_id;
                 const Vector& M_A = ws.P_D[wb.children[0]];
@@ -3017,14 +3438,8 @@ public:
                         V_br.noalias() = wb.weights[2] * U_uid.cwiseProduct(M_A);
                     }
                     int net_boost = total_boost;
-                    while (net_boost > 0) {
-                        V_br *= 1e150;
-                        net_boost--;
-                    }
-                    while (net_boost < 0) {
-                        V_br *= 1e-150;
-                        net_boost++;
-                    }
+                    while (net_boost > 0) { V_br *= 1e150; --net_boost; }
+                    while (net_boost < 0) { V_br *= 1e-150; ++net_boost; }
 
                     u_v.noalias() = site_eigen.U_pi.transpose() * V_br;
                     v_d.noalias() = site_eigen.V_pi * D_br;
@@ -3039,70 +3454,144 @@ public:
             W_r.noalias() = site_eigen.V_pi.transpose() * H_r * site_eigen.U_pi.transpose();
 
             // Root stationary derivative wrt beta
-            Scalar mean_ln_pref = pi_site.dot(ln_pref);
+            Scalar mean_dh = pi_site.dot(dh_vec);
             Scalar root_term_beta = 0.0;
             for (int x = 0; x < N; ++x) {
-                root_term_beta += pi_site(x) * (ln_pref(x) - mean_ln_pref) * ws.D[tree.root_id](x);
+                root_term_beta += pi_site(x) * (dh_vec(x) - mean_dh) * ws.D[tree.root_id](x);
             }
             root_term_beta *= inv_L;
 
-            // Sparse O(|E_1|) contraction using zero row sums of dP_*:
-            // sum_{x,y} dP(x,y) W_r(x,y) = sum_{(x,y) in E_1} dP(x,y) * (W_r(x,y) - W_r(x,x))
             Scalar g_beta_br = 0.0, g_omega_br = 0.0, g_kappa_br = 0.0;
+            std::array<Scalar, 5> g_gtr_br{0.0, 0.0, 0.0, 0.0, 0.0};
+
             for (const auto& e : topo.edges) {
                 const Scalar dw = W_r(e.x, e.y) - W_r(e.x, e.x);
                 const Scalar q_xy = Q(e.x, e.y);
-                if (!e.is_syn) {
-                    Scalar dF_b = 0.0, dF_w = 0.0;
-                    if (e.aa_x >= 0 && e.aa_y >= 0) {
-                        dF_b = dF_dbeta_aa[e.aa_x][e.aa_y];
-                        dF_w = dF_domega_aa[e.aa_x][e.aa_y];
-                    }
-                    g_beta_br += dF_b * q_xy * dw;
-                    g_omega_br += dF_w * q_xy * dw;
+                Scalar f_xy = Scalar(1.0);
+                if (!e.is_syn && e.aa_x >= 0 && e.aa_y >= 0) {
+                    f_xy = F_aa[e.aa_x][e.aa_y];
+                    g_beta_br += dF_dbeta_aa[e.aa_x][e.aa_y] * q_xy * dw;
+                    g_omega_br += dF_domega_aa[e.aa_x][e.aa_y] * q_xy * dw;
                 }
-                if (e.is_ts) {
-                    Scalar f_xy = e.is_syn ? Scalar(1.0)
-                                           : ((e.aa_x >= 0 && e.aa_y >= 0) ? F_aa[e.aa_x][e.aa_y] : params.omega);
-                    g_kappa_br += f_xy * params.phi(e.nuc_to) * dw;
+                if (params.use_gtr_f3x4) {
+                    int g_idx = gtr_theta_index(e.nuc_from, e.nuc_to);
+                    if (g_idx >= 0) {
+                        g_gtr_br[static_cast<size_t>(g_idx)] +=
+                            f_xy * params.pos_nuc_freqs(e.nuc_pos, e.nuc_to) * inv_ns * dw;
+                    }
+                } else if (e.is_ts) {
+                    g_kappa_br += f_xy * params.phi(e.nuc_to) * inv_ns * dw;
                 }
             }
 
-            site_g_beta[site] = root_term_beta + g_beta_br;
-            site_g_omega[site] = g_omega_br;
-            site_g_kappa[site] = g_kappa_br;
+            if (n_e2 > 0) {
+                for (const auto& e2 : topo.edges_2nt) {
+                    const Scalar dw = W_r(e2.x, e2.y) - W_r(e2.x, e2.x);
+                    const Scalar q_xy = Q(e2.x, e2.y);
+                    Scalar f_xy = Scalar(1.0);
+                    if (!e2.is_syn && e2.aa_x >= 0 && e2.aa_y >= 0) {
+                        f_xy = F_aa[e2.aa_x][e2.aa_y];
+                        g_beta_br += dF_dbeta_aa[e2.aa_x][e2.aa_y] * q_xy * dw;
+                        g_omega_br += dF_domega_aa[e2.aa_x][e2.aa_y] * q_xy * dw;
+                    }
+                    if (params.use_gtr_f3x4) {
+                        int g0 = gtr_theta_index(e2.from[0], e2.to[0]);
+                        int g1 = gtr_theta_index(e2.from[1], e2.to[1]);
+                        Scalar pf = f_xy * params.delta_2h * inv_ns *
+                                    params.pos_nuc_freqs(e2.pos[0], e2.to[0]) *
+                                    params.pos_nuc_freqs(e2.pos[1], e2.to[1]) * dw;
+                        if (g0 >= 0) {
+                            g_gtr_br[static_cast<size_t>(g0)] += pf * r_nuc[e2.from[1]][e2.to[1]];
+                        }
+                        if (g1 >= 0) {
+                            g_gtr_br[static_cast<size_t>(g1)] += pf * r_nuc[e2.from[0]][e2.to[0]];
+                        }
+                    }
+                }
+            }
+
+            site_g_beta[site] = sw * (root_term_beta + g_beta_br);
+            site_g_omega[site] = sw * g_omega_br;
+            site_g_kappa[site] = sw * g_kappa_br;
+            for (size_t gi = 0; gi < 5; ++gi) {
+                site_g_gtr[site][gi] = sw * g_gtr_br[gi];
+            }
         };
+
+        std::vector<Scalar> branch_grads_total(compute_branch_grads ? num_nodes : 0, 0.0);
+        std::vector<std::array<Scalar, 3>> bridge_grads_total(
+            compute_branch_grads ? num_bridges : 0, std::array<Scalar, 3>{0.0, 0.0, 0.0}
+        );
 
         if (already_in_parallel || n_threads <= 1) {
             InsideOutsideWorkspace ws;
             ws.init(num_nodes, N);
             std::vector<Matrix> P_branches(num_nodes, Matrix::Zero(N, N));
-            std::vector<std::array<Matrix, 3>> P_bridges(tree.bridges.size());
+            std::vector<std::array<Matrix, 3>> P_bridges(num_bridges);
             Matrix61Codon H_r(N, N), W_r(N, N), A_tilde(N, N);
             Matrix E(N, N);
-            Vector61Codon u_v(N), v_d(N), ln_pref(N);
-            Vector pi_dyn(N), D_br(N), V_br(N);
+            Vector61Codon u_v(N), v_d(N), dh_vec(N);
+            Vector pi_dyn(N), D_br(N), V_br(N), PD_br(N), q_pd(N);
+            std::vector<Scalar> q_e1(compute_branch_grads ? n_e1 : 0, 0.0);
+            std::vector<Scalar> q_e2(compute_branch_grads ? n_e2 : 0, 0.0);
             ExpCMSiteEigen site_eigen;
 
             for (size_t site = 0; site < num_sites; ++site) {
-                eval_site_grad(site, ws, P_branches, P_bridges, H_r, W_r, A_tilde, E, u_v, v_d, ln_pref, pi_dyn, D_br, V_br, site_eigen);
+                eval_site_grad(
+                    site, ws, P_branches, P_bridges, H_r, W_r, A_tilde, E, u_v, v_d, dh_vec,
+                    pi_dyn, D_br, V_br, PD_br, q_pd, q_e1, q_e2, site_eigen,
+                    compute_branch_grads ? &branch_grads_total : nullptr,
+                    (compute_branch_grads && num_bridges > 0) ? &bridge_grads_total : nullptr
+                );
             }
         } else {
+            std::vector<std::vector<Scalar>> thr_br(
+                compute_branch_grads ? static_cast<size_t>(n_threads) : 0,
+                std::vector<Scalar>(num_nodes, 0.0)
+            );
+            std::vector<std::vector<std::array<Scalar, 3>>> thr_wb(
+                compute_branch_grads ? static_cast<size_t>(n_threads) : 0,
+                std::vector<std::array<Scalar, 3>>(num_bridges, std::array<Scalar, 3>{0.0, 0.0, 0.0})
+            );
             #pragma omp parallel num_threads(n_threads)
             {
+                #ifdef _OPENMP
+                int tid = omp_get_thread_num();
+                #else
+                int tid = 0;
+                #endif
                 InsideOutsideWorkspace ws;
                 ws.init(num_nodes, N);
                 std::vector<Matrix> P_branches(num_nodes, Matrix::Zero(N, N));
-                std::vector<std::array<Matrix, 3>> P_bridges(tree.bridges.size());
+                std::vector<std::array<Matrix, 3>> P_bridges(num_bridges);
                 Matrix61Codon H_r(N, N), W_r(N, N), A_tilde(N, N);
                 Matrix E(N, N);
-                Vector61Codon u_v(N), v_d(N), ln_pref(N);
-                Vector pi_dyn(N), D_br(N), V_br(N);
+                Vector61Codon u_v(N), v_d(N), dh_vec(N);
+                Vector pi_dyn(N), D_br(N), V_br(N), PD_br(N), q_pd(N);
+                std::vector<Scalar> q_e1(compute_branch_grads ? n_e1 : 0, 0.0);
+                std::vector<Scalar> q_e2(compute_branch_grads ? n_e2 : 0, 0.0);
                 ExpCMSiteEigen site_eigen;
 
                 #pragma omp for schedule(dynamic, 4)
                 for (size_t site = 0; site < num_sites; ++site) {
-                    eval_site_grad(site, ws, P_branches, P_bridges, H_r, W_r, A_tilde, E, u_v, v_d, ln_pref, pi_dyn, D_br, V_br, site_eigen);
+                    eval_site_grad(
+                        site, ws, P_branches, P_bridges, H_r, W_r, A_tilde, E, u_v, v_d, dh_vec,
+                        pi_dyn, D_br, V_br, PD_br, q_pd, q_e1, q_e2, site_eigen,
+                        compute_branch_grads ? &thr_br[static_cast<size_t>(tid)] : nullptr,
+                        (compute_branch_grads && num_bridges > 0) ? &thr_wb[static_cast<size_t>(tid)] : nullptr
+                    );
+                }
+            }
+            if (compute_branch_grads) {
+                for (int t = 0; t < n_threads; ++t) {
+                    for (size_t b = 0; b < num_nodes; ++b) {
+                        branch_grads_total[b] += thr_br[static_cast<size_t>(t)][b];
+                    }
+                    for (size_t b = 0; b < num_bridges; ++b) {
+                        for (int r = 0; r < 3; ++r) {
+                            bridge_grads_total[b][r] += thr_wb[static_cast<size_t>(t)][b][r];
+                        }
+                    }
                 }
             }
         }
@@ -3112,6 +3601,20 @@ public:
         res.grad_beta = neumaier_sum(site_g_beta);
         res.grad_omega = neumaier_sum(site_g_omega);
         res.grad_kappa = neumaier_sum(site_g_kappa);
+        std::vector<Scalar> tmp_g(num_sites, 0.0);
+        for (size_t gi = 0; gi < 5; ++gi) {
+            for (size_t s = 0; s < num_sites; ++s) tmp_g[s] = site_g_gtr[s][gi];
+            Scalar sum_gi = neumaier_sum(tmp_g);
+            if (gi == 0) res.grad_theta_AC = sum_gi;
+            else if (gi == 1) res.grad_theta_AT = sum_gi;
+            else if (gi == 2) res.grad_theta_CG = sum_gi;
+            else if (gi == 3) res.grad_theta_CT = sum_gi;
+            else if (gi == 4) res.grad_theta_GT = sum_gi;
+        }
+        if (compute_branch_grads) {
+            res.grad_branch_lengths = std::move(branch_grads_total);
+            res.grad_bridge_lengths = std::move(bridge_grads_total);
+        }
         return res;
     }
 

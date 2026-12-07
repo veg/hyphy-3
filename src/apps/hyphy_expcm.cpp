@@ -5,6 +5,7 @@
 #include "hyphy/core/likelihood.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/preferences.hpp"
+#include "hyphy/core/esm_bridge.hpp"
 #include "hyphy/analyses/expcm_optimizer.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/analyses/persite_optimizer.hpp"
@@ -39,7 +40,13 @@ static void print_usage(const char* prog) {
               << Console::bold("Required arguments:") << "\n"
               << "  " << Console::brand("--alignment FILE") << "     Path to codon alignment (FASTA or NEXUS)\n"
               << "  " << Console::brand("--tree FILE") << "          Path to Newick tree file\n"
-              << "  " << Console::brand("--preferences FILE") << "   Path to site-specific preferences (CSV)\n\n"
+              << "  " << Console::brand("--preferences FILE") << "   Path to site preferences (CSV or hyphy3_site_priors_v1 JSON)\n"
+              << "  " << Console::brand("--site-priors FILE") << "   Alias for --preferences accepting ESM-2 site_priors JSON\n"
+              << "  " << Console::brand("--esm [MODEL]") << "        Compute ESM-2 priors (default: esm2_t33_650M_UR50D)\n"
+              << "  " << Console::brand("--esm-ref MODE") << "       Reference sequence mode: map_root, consensus, taxon:NAME\n"
+              << "  " << Console::brand("--esm-download") << "       Allow downloading uncached ESM-2 weights\n"
+              << "  " << Console::brand("--no-esm-download") << "    Forbid downloading ESM-2 weights\n"
+              << "  " << Console::brand("--esm-device DEV") << "     PyTorch device: auto, cuda, mps, cpu\n\n"
               << Console::bold("Parameter options:") << "\n"
               << "  " << Console::brand("--beta VALUE") << "         Stringency parameter [default: auto-optimize]\n"
               << "  " << Console::brand("--omega VALUE") << "        dN/dS ratio [default: auto-optimize]\n"
@@ -76,12 +83,15 @@ int run_expcm(int argc, char* argv[]) {
     std::string omegabysite_file;
 
     double beta_val = 0.0;
+    bool beta_provided = false;
     double omega_val = 0.0;
     double kappa_val = 0.0;
     bool fix_beta = false;
     bool fix_omega = false;
     bool fix_kappa = false;
     bool optimize_branch_lengths = false;
+    bool use_esm = false;
+    ESMBridgeOptions esm_opts;
 
     double fdr_level = 0.05;
     double gradient_tol = 1e-6;
@@ -97,8 +107,31 @@ int run_expcm(int argc, char* argv[]) {
                 alignment_file = argv[++i];
             } else if ((arg == "--tree" || arg == "-t") && i + 1 < argc) {
                 tree_file = argv[++i];
-            } else if (arg == "--preferences" && i + 1 < argc) {
+            } else if ((arg == "--preferences" || arg == "--prefs" || arg == "--site-priors") && i + 1 < argc) {
                 preferences_file = argv[++i];
+                if (arg == "--site-priors") esm_opts.site_priors_path = preferences_file;
+            } else if (arg == "--esm") {
+                use_esm = true;
+                if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                    std::string nxt = argv[i + 1];
+                    if (nxt.rfind("esm2_", 0) == 0) {
+                        esm_opts.model_name = nxt;
+                        ++i;
+                    }
+                }
+            } else if (arg == "--esm-model" && i + 1 < argc) {
+                use_esm = true;
+                esm_opts.model_name = argv[++i];
+            } else if (arg == "--esm-ref" && i + 1 < argc) {
+                esm_opts.ref_mode = argv[++i];
+            } else if (arg == "--esm-device" && i + 1 < argc) {
+                esm_opts.device = argv[++i];
+            } else if (arg == "--esm-download") {
+                esm_opts.allow_download = true;
+                esm_opts.forbid_download = false;
+            } else if (arg == "--no-esm-download") {
+                esm_opts.forbid_download = true;
+                esm_opts.allow_download = false;
             } else if ((arg == "--code" || arg == "-c") && i + 1 < argc) {
                 code_name = argv[++i];
             } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
@@ -107,6 +140,7 @@ int run_expcm(int argc, char* argv[]) {
                 omegabysite_file = argv[++i];
             } else if (arg == "--beta" && i + 1 < argc) {
                 beta_val = parse_double_full("--beta", argv[++i]);
+                beta_provided = true;
             } else if (arg == "--omega" && i + 1 < argc) {
                 omega_val = parse_double_full("--omega", argv[++i]);
             } else if (arg == "--kappa" && i + 1 < argc) {
@@ -147,9 +181,9 @@ int run_expcm(int argc, char* argv[]) {
         return 1;
     }
 
-    if (alignment_file.empty() || preferences_file.empty()) {
+    if (alignment_file.empty() || (preferences_file.empty() && !use_esm)) {
         std::cerr << Console::danger("Error: ")
-                  << "Required arguments missing (--alignment, --tree, --preferences)\n\n";
+                  << "Required arguments missing (--alignment and either --preferences/--site-priors or --esm)\n\n";
         print_usage(argv[0]);
         return 1;
     }
@@ -222,7 +256,15 @@ int run_expcm(int argc, char* argv[]) {
 
     Preferences prefs;
     try {
-        prefs = Preferences::from_csv(preferences_file);
+        if (!preferences_file.empty()) {
+            prefs = slice_priors_for_alignment(Preferences::load_auto(preferences_file), aln);
+        } else {
+            esm_opts.alignment_filepath = alignment_file;
+            esm_opts.quiet = !verbose;
+            prefs = ESMBridge::resolve_site_priors(aln, &tree, *gcode, esm_opts);
+            preferences_file = esm_opts.site_priors_path.empty()
+                ? ("ESM:" + esm_opts.model_name) : esm_opts.site_priors_path;
+        }
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error loading preferences: ") << e.what() << "\n";
         return 1;
@@ -259,7 +301,7 @@ int run_expcm(int argc, char* argv[]) {
             ExpCMOptimizer optimizer(tree, aln, *gcode, prefs);
 
             ExpCMParameters initial_params;
-            initial_params.beta = beta_val > 0 ? beta_val : 3.0;
+            initial_params.beta = (beta_provided && fix_beta) ? beta_val : (beta_val > 0 ? beta_val : 3.0);
             initial_params.omega = omega_val > 0 ? omega_val : 1.0;
             initial_params.kappa = kappa_val > 0 ? kappa_val : 2.0;
             initial_params.phi = empirical_phi;
@@ -272,9 +314,9 @@ int run_expcm(int argc, char* argv[]) {
             auto result = optimizer.optimize(initial_params, ExpCMOptimizer::Bounds(), criteria);
 
             Eigen::Vector3d real_params = result.get_real_params();
-            beta = fix_beta && beta_val > 0 ? beta_val : real_params(0);
-            omega = fix_omega && omega_val > 0 ? omega_val : real_params(1);
-            kappa = fix_kappa && kappa_val > 0 ? kappa_val : real_params(2);
+            beta = (fix_beta && beta_provided) ? beta_val : real_params(0);
+            omega = (fix_omega && omega_val > 0) ? omega_val : real_params(1);
+            kappa = (fix_kappa && kappa_val > 0) ? kappa_val : real_params(2);
             global_lnl = result.optimal_likelihood;
             if (fix_beta || fix_omega || fix_kappa) {
                 ExpCMParameters fixed_p(beta, omega, kappa, empirical_phi);

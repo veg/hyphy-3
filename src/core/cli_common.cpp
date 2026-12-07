@@ -259,8 +259,25 @@ Provenance build_cli_provenance(
     if (opts.nuisance_sharing != "shared") prov.invocation.arguments["nuisance_sharing"] = opts.nuisance_sharing;
     if (opts.partition_branches != "proportional") prov.invocation.arguments["partition_branches"] = opts.partition_branches;
     if (!opts.include_bubbles) prov.invocation.arguments["include_bubbles"] = "false";
+    if (opts.esm_requested()) {
+        prov.invocation.arguments["esm"] = "true";
+        prov.invocation.arguments["esm_model"] = opts.esm_model;
+        prov.invocation.arguments["esm_ref"] = opts.esm_ref_mode;
+        prov.invocation.arguments["esm_device"] = opts.esm_device;
+        if (!opts.site_priors_file.empty()) prov.invocation.arguments["site_priors"] = opts.site_priors_file;
+        if (opts.esm_allow_download) prov.invocation.arguments["esm_download"] = "true";
+        if (opts.esm_forbid_download) prov.invocation.arguments["no_esm_download"] = "true";
+    }
     for (const auto& [k, v] : extra_args) {
         prov.invocation.arguments[k] = v;
+    }
+
+    if (!opts.site_priors_file.empty()) {
+        size_t sp_sz = 0;
+        std::string sp_hash = crypto::SHA256::hash_file(opts.site_priors_file, &sp_sz);
+        if (!sp_hash.empty()) {
+            prov.inputs["site_priors"] = {opts.site_priors_file, "hyphy3_site_priors_v1", sp_hash, sp_sz};
+        }
     }
 
     if (!opts.alignment_file.empty()) {

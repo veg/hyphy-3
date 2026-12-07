@@ -33,6 +33,9 @@
 #include "hyphy/analyses/ohmic.hpp"
 #include "hyphy/core/hierarchical_alignment.hpp"
 #include "hyphy/analyses/horizon_bubbles.hpp"
+#include "hyphy/core/preferences.hpp"
+#include "hyphy/core/esm_bridge.hpp"
+#include "hyphy/analyses/esm_selection.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -1208,4 +1211,189 @@ NB_MODULE(_hyphy3, m) {
             return HorizonBubbleAnalyzer::to_json(res).dump();
         }, "comp_idx"_a = 0, "code_name"_a = "", nb::call_guard<nb::gil_scoped_release>());
 
+    // ESM-2 Site Priors & Mutation-Selection Selection Suite
+    nb::class_<SitePriorsMetadata>(m, "SitePriorsMetadata")
+        .def(nb::init<>())
+        .def_rw("schema", &SitePriorsMetadata::schema)
+        .def_rw("model_name", &SitePriorsMetadata::model_name)
+        .def_rw("reference_mode", &SitePriorsMetadata::reference_mode)
+        .def_rw("reference_sequence_aa", &SitePriorsMetadata::reference_sequence_aa)
+        .def_rw("alignment_sha256", &SitePriorsMetadata::alignment_sha256)
+        .def_rw("windowed_inference", &SitePriorsMetadata::windowed_inference)
+        .def_ro("from_log_potentials", &SitePriorsMetadata::from_log_potentials);
+
+    nb::class_<Preferences>(m, "Preferences")
+        .def(nb::init<>())
+        .def_static("from_csv", &Preferences::from_csv, "filepath"_a, "minpref"_a = 0.002)
+        .def_static("from_site_priors_json", &Preferences::from_site_priors_json, "filepath"_a)
+        .def_static("from_site_priors_json_str", &Preferences::from_site_priors_json_str, "json_str"_a)
+        .def_static("load_auto", &Preferences::load_auto, "filepath"_a, "minpref"_a = 0.002)
+        .def_static("uniform", &Preferences::uniform, "num_sites"_a)
+        .def_static("from_log_potentials", [](const Matrix& H, const SitePriorsMetadata& meta) {
+            if (H.cols() != 20) {
+                throw std::invalid_argument("Preferences.from_log_potentials requires an L x 20 matrix");
+            }
+            Eigen::Matrix<Scalar, Eigen::Dynamic, 20, Eigen::RowMajor> hr(H.rows(), 20);
+            for (Eigen::Index r = 0; r < H.rows(); ++r) {
+                for (Eigen::Index c = 0; c < 20; ++c) hr(r, c) = H(r, c);
+            }
+            return Preferences::from_log_potentials(hr, meta);
+        }, "H"_a, "metadata"_a = SitePriorsMetadata{})
+        .def("num_sites", &Preferences::num_sites)
+        .def("has_native_log_potentials", &Preferences::has_native_log_potentials)
+        .def("metadata", &Preferences::metadata)
+        .def("log_potential", [](const Preferences& p, size_t r, char aa) { return p.log_potential(r, aa); }, "site"_a, "aa"_a)
+        .def("log_potential_idx", [](const Preferences& p, size_t r, size_t a) { return p.log_potential(r, a); }, "site"_a, "aa_idx"_a);
+
+    m.def("reconstruct_esm_reference_aa",
+          [](const Alignment& aln, const Tree* tree, const GeneticCode& gcode, const std::string& ref_mode) {
+              return reconstruct_esm_reference_aa(aln, tree, gcode, ref_mode);
+          }, "alignment"_a, "tree"_a.none(), "gcode"_a, "ref_mode"_a = "map_root");
+
+    m.def("slice_priors_for_alignment", &slice_priors_for_alignment, "priors"_a, "alignment"_a);
+
+    nb::class_<ESMSelectionSettings>(m, "ESMSelectionSettings")
+        .def(nb::init<>())
+        .def_rw("p_value_threshold", &ESMSelectionSettings::p_value_threshold)
+        .def_rw("fdr_threshold", &ESMSelectionSettings::fdr_threshold)
+        .def_rw("srv", &ESMSelectionSettings::srv)
+        .def_rw("refine_branch_lengths", &ESMSelectionSettings::refine_branch_lengths)
+        .def_rw("error_sink", &ESMSelectionSettings::error_sink)
+        .def_rw("error_sink_max_weight", &ESMSelectionSettings::error_sink_max_weight)
+        .def_rw("error_sink_omega", &ESMSelectionSettings::error_sink_omega)
+        .def_rw("weight_homology", &ESMSelectionSettings::weight_homology)
+        .def_rw("beta_fixed", &ESMSelectionSettings::beta_fixed)
+        .def_rw("delta_2h", &ESMSelectionSettings::delta_2h)
+        .def_rw("test_branches", &ESMSelectionSettings::test_branches)
+        .def_rw("test_branch_regex", &ESMSelectionSettings::test_branch_regex)
+        .def_rw("quiet", &ESMSelectionSettings::quiet);
+
+    nb::class_<ESMBaselineFit>(m, "ESMBaselineFit")
+        .def_ro("model_name", &ESMBaselineFit::model_name)
+        .def_ro("reference_mode", &ESMBaselineFit::reference_mode)
+        .def_ro("alignment_sha256", &ESMBaselineFit::alignment_sha256)
+        .def_ro("windowed_inference", &ESMBaselineFit::windowed_inference)
+        .def_ro("mg94_log_l", &ESMBaselineFit::mg94_log_l)
+        .def_ro("mg94_omega", &ESMBaselineFit::mg94_omega)
+        .def_ro("esm_log_l", &ESMBaselineFit::esm_log_l)
+        .def_ro("delta_log_l", &ESMBaselineFit::delta_log_l)
+        .def_ro("delta_aic", &ESMBaselineFit::delta_aic)
+        .def_ro("beta_0", &ESMBaselineFit::beta_0)
+        .def_ro("omega_0", &ESMBaselineFit::omega_0)
+        .def_ro("expected_omega_esm", &ESMBaselineFit::expected_omega_esm)
+        .def_ro("omega_test_h0_omega", &ESMBaselineFit::omega_test_h0_omega)
+        .def_ro("omega_test_h1_omega", &ESMBaselineFit::omega_test_h1_omega)
+        .def_ro("omega_test_lrt", &ESMBaselineFit::omega_test_lrt)
+        .def_ro("omega_test_p_value", &ESMBaselineFit::omega_test_p_value)
+        .def_ro("fitted_tree", &ESMBaselineFit::fitted_tree)
+        .def_ro("site_expected_omega_esm", &ESMBaselineFit::site_expected_omega_esm);
+
+    nb::class_<ESMBustedResult>(m, "ESMBustedResult")
+        .def_ro("escape_mode", &ESMBustedResult::escape_mode)
+        .def_ro("class_omegas", &ESMBustedResult::class_omegas)
+        .def_ro("class_weights", &ESMBustedResult::class_weights)
+        .def_ro("null_log_l", &ESMBustedResult::null_log_l)
+        .def_ro("alt_log_l", &ESMBustedResult::alt_log_l)
+        .def_ro("lrt", &ESMBustedResult::lrt)
+        .def_ro("p_value", &ESMBustedResult::p_value)
+        .def_ro("has_positive_selection", &ESMBustedResult::has_positive_selection)
+        .def_ro("evidence_ratios", &ESMBustedResult::evidence_ratios)
+        .def_ro("site_posterior_adaptive", &ESMBustedResult::site_posterior_adaptive)
+        .def_ro("site_ebf_adaptive", &ESMBustedResult::site_ebf_adaptive)
+        .def_ro("site_posterior_neutral_escape", &ESMBustedResult::site_posterior_neutral_escape)
+        .def_ro("site_ebf_neutral_escape", &ESMBustedResult::site_ebf_neutral_escape);
+
+    nb::class_<ESMFelSiteResult>(m, "ESMFelSiteResult")
+        .def_ro("site_index", &ESMFelSiteResult::site_index)
+        .def_ro("n_unique_codons", &ESMFelSiteResult::n_unique_codons)
+        .def_ro("n_unique_aa", &ESMFelSiteResult::n_unique_aa)
+        .def_ro("invariant_aa_gated", &ESMFelSiteResult::invariant_aa_gated)
+        .def_ro("alpha", &ESMFelSiteResult::alpha)
+        .def_ro("omega_e", &ESMFelSiteResult::omega_e)
+        .def_ro("null_log_l", &ESMFelSiteResult::null_log_l)
+        .def_ro("alt_log_l", &ESMFelSiteResult::alt_log_l)
+        .def_ro("lrt", &ESMFelSiteResult::lrt)
+        .def_ro("p_value", &ESMFelSiteResult::p_value)
+        .def_ro("p_diversifying", &ESMFelSiteResult::p_diversifying)
+        .def_ro("bh_q_value", &ESMFelSiteResult::bh_q_value)
+        .def_ro("bh_q_diversifying", &ESMFelSiteResult::bh_q_diversifying)
+        .def_ro("classification", &ESMFelSiteResult::classification);
+
+    nb::class_<ESMFelResult>(m, "ESMFelResult")
+        .def_ro("total_null_log_l", &ESMFelResult::total_null_log_l)
+        .def_ro("total_alt_log_l", &ESMFelResult::total_alt_log_l)
+        .def_ro("sites_diversifying", &ESMFelResult::sites_diversifying)
+        .def_ro("sites_hyper_purifying", &ESMFelResult::sites_hyper_purifying)
+        .def_ro("sites_diversifying_fdr", &ESMFelResult::sites_diversifying_fdr)
+        .def_ro("sites_invariant", &ESMFelResult::sites_invariant)
+        .def_ro("sites", &ESMFelResult::sites);
+
+    nb::class_<ESMMemeSiteResult>(m, "ESMMemeSiteResult")
+        .def_ro("site_index", &ESMMemeSiteResult::site_index)
+        .def_ro("n_unique_aa", &ESMMemeSiteResult::n_unique_aa)
+        .def_ro("alpha", &ESMMemeSiteResult::alpha)
+        .def_ro("omega_minus", &ESMMemeSiteResult::omega_minus)
+        .def_ro("omega_plus", &ESMMemeSiteResult::omega_plus)
+        .def_ro("weight_plus", &ESMMemeSiteResult::weight_plus)
+        .def_ro("null_log_l", &ESMMemeSiteResult::null_log_l)
+        .def_ro("alt_log_l", &ESMMemeSiteResult::alt_log_l)
+        .def_ro("lrt", &ESMMemeSiteResult::lrt)
+        .def_ro("p_value", &ESMMemeSiteResult::p_value)
+        .def_ro("bh_q_value", &ESMMemeSiteResult::bh_q_value)
+        .def_ro("max_branch_ebf", &ESMMemeSiteResult::max_branch_ebf)
+        .def_ro("num_episodic_branches", &ESMMemeSiteResult::num_episodic_branches);
+
+    nb::class_<ESMMemeResult>(m, "ESMMemeResult")
+        .def_ro("sites_episodic", &ESMMemeResult::sites_episodic)
+        .def_ro("sites_episodic_fdr", &ESMMemeResult::sites_episodic_fdr)
+        .def_ro("sites", &ESMMemeResult::sites);
+
+    nb::class_<ESMRelaxResult>(m, "ESMRelaxResult")
+        .def_ro("num_test_branches", &ESMRelaxResult::num_test_branches)
+        .def_ro("num_reference_branches", &ESMRelaxResult::num_reference_branches)
+        .def_ro("k_relax", &ESMRelaxResult::k_relax)
+        .def_ro("null_log_l", &ESMRelaxResult::null_log_l)
+        .def_ro("alt_log_l", &ESMRelaxResult::alt_log_l)
+        .def_ro("lrt", &ESMRelaxResult::lrt)
+        .def_ro("p_value", &ESMRelaxResult::p_value)
+        .def_ro("call", &ESMRelaxResult::call);
+
+    nb::class_<ESMContrastFelSiteResult>(m, "ESMContrastFelSiteResult")
+        .def_ro("site_index", &ESMContrastFelSiteResult::site_index)
+        .def_ro("n_unique_aa", &ESMContrastFelSiteResult::n_unique_aa)
+        .def_ro("alpha", &ESMContrastFelSiteResult::alpha)
+        .def_ro("omega_shared", &ESMContrastFelSiteResult::omega_shared)
+        .def_ro("group_omegas", &ESMContrastFelSiteResult::group_omegas)
+        .def_ro("lrt", &ESMContrastFelSiteResult::lrt)
+        .def_ro("p_value", &ESMContrastFelSiteResult::p_value)
+        .def_ro("bh_q_value", &ESMContrastFelSiteResult::bh_q_value);
+
+    nb::class_<ESMContrastFelResult>(m, "ESMContrastFelResult")
+        .def_ro("group_names", &ESMContrastFelResult::group_names)
+        .def_ro("sites_differential", &ESMContrastFelResult::sites_differential)
+        .def_ro("sites_differential_fdr", &ESMContrastFelResult::sites_differential_fdr)
+        .def_ro("sites", &ESMContrastFelResult::sites);
+
+    nb::class_<ESMSelectionAnalyzer>(m, "ESMSelectionAnalyzer")
+        .def(nb::init<Tree, Alignment, Preferences, ESMSelectionSettings>(),
+             "tree"_a, "alignment"_a, "priors"_a, "settings"_a = ESMSelectionSettings{})
+        .def("baseline", &ESMSelectionAnalyzer::baseline)
+        .def("fit_baseline", &ESMSelectionAnalyzer::fit_baseline, nb::call_guard<nb::gil_scoped_release>())
+        .def("run_busted", &ESMSelectionAnalyzer::run_busted, "escape_mode"_a = true, nb::call_guard<nb::gil_scoped_release>())
+        .def("run_fel", &ESMSelectionAnalyzer::run_fel, nb::call_guard<nb::gil_scoped_release>())
+        .def("run_meme", [](ESMSelectionAnalyzer& an) { return an.run_meme(nullptr); }, nb::call_guard<nb::gil_scoped_release>())
+        .def("run_relax", &ESMSelectionAnalyzer::run_relax, "is_test"_a, "is_ref"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def("run_contrast_fel", &ESMSelectionAnalyzer::run_contrast_fel, "branch_sets"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("busted_to_modern_json",
+                    [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMBustedResult& r) {
+                        return ESMSelectionAnalyzer::to_modern_json("esm_busted", t, a, b, s, Provenance{}, "", &r).dump(2);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a)
+        .def_static("fel_to_modern_json",
+                    [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMFelResult& r) {
+                        return ESMSelectionAnalyzer::to_modern_json("esm_fel", t, a, b, s, Provenance{}, "", nullptr, &r).dump(2);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a)
+        .def_static("meme_to_modern_json",
+                    [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMMemeResult& r) {
+                        return ESMSelectionAnalyzer::to_modern_json("esm_meme", t, a, b, s, Provenance{}, "", nullptr, nullptr, &r).dump(2);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a);
 }

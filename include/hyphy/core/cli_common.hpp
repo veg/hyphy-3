@@ -10,6 +10,7 @@
 #include "hyphy/core/progress_bar.hpp"
 #include "hyphy/core/provenance.hpp"
 #include "hyphy/core/json_output.hpp"
+#include "hyphy/core/esm_bridge.hpp"
 #if __has_include("hyphy/report/viewer_assets.hpp")
 // viewer_assets.hpp is generated into the build tree by hyphy3_viewer_assets and
 // is only on the include path of targets linking hyphy3_report. html_report.hpp
@@ -86,6 +87,17 @@ struct CommonCLIOptions {
     std::string nuisance_sharing = "shared";
     std::string partition_branches = "proportional";
     bool include_bubbles = true;
+
+    // ESM-2 protein language model site priors options
+    bool use_esm = false;
+    std::string esm_model = "esm2_t33_650M_UR50D";
+    std::string site_priors_file;
+    std::string esm_ref_mode = "map_root";
+    bool esm_allow_download = false;
+    bool esm_forbid_download = false;
+    std::string esm_device = "auto";
+
+    bool esm_requested() const { return use_esm || !site_priors_file.empty(); }
 
     // Populated by parse_common_cli_arg if an invalid --json-format was supplied
     bool has_error = false;
@@ -515,7 +527,106 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         opts.include_bubbles = false;
         return CommonArgParseStatus::Handled;
     }
+    if (arg == "--esm") {
+        opts.use_esm = true;
+        if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+            std::string nxt = argv[i + 1];
+            if (nxt.rfind("esm2_", 0) == 0) {
+                if (!find_esm_model_info(nxt)) {
+                    opts.has_error = true;
+                    opts.error_message = "Error: unsupported --esm model '" + nxt + "'.";
+                    std::cerr << Console::danger(opts.error_message) << "\n";
+                    return CommonArgParseStatus::Error;
+                }
+                opts.esm_model = nxt;
+                ++i;
+            }
+        }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--esm-model") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        if (!find_esm_model_info(val)) {
+            opts.has_error = true;
+            opts.error_message = "Error: unsupported --esm-model '" + val +
+                "'. Supported: esm2_t33_650M_UR50D, esm2_t30_150M_UR50D, esm2_t36_3B_UR50D, esm2_t12_35M_UR50D, esm2_t6_8M_UR50D.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.use_esm = true;
+        opts.esm_model = val;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--site-priors") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.site_priors_file = argv[++i];
+        opts.use_esm = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--esm-ref") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        if (val != "map_root" && val != "consensus" && val.rfind("taxon:", 0) != 0) {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --esm-ref '" + val +
+                "'. Expected 'map_root', 'consensus', or 'taxon:<NAME>'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.esm_ref_mode = val;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--esm-download") {
+        opts.esm_allow_download = true;
+        opts.esm_forbid_download = false;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--no-esm-download") {
+        opts.esm_forbid_download = true;
+        opts.esm_allow_download = false;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--esm-device") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        if (val != "auto" && val != "cuda" && val != "mps" && val != "cpu") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --esm-device '" + val +
+                "'. Expected 'auto', 'cuda', 'mps', or 'cpu'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.esm_device = val;
+        return CommonArgParseStatus::Handled;
+    }
     return CommonArgParseStatus::Unhandled;
+}
+
+inline ESMBridgeOptions make_esm_bridge_options(const CommonCLIOptions& opts) {
+    ESMBridgeOptions bo;
+    bo.model_name = opts.esm_model;
+    bo.site_priors_path = opts.site_priors_file;
+    bo.ref_mode = opts.esm_ref_mode;
+    bo.device = opts.esm_device;
+    bo.allow_download = opts.esm_allow_download;
+    bo.forbid_download = opts.esm_forbid_download;
+    bo.quiet = opts.quiet;
+    bo.alignment_filepath = opts.alignment_file;
+    return bo;
+}
+
+inline bool is_esm_subcommand(const char* prog) {
+    if (!prog) return false;
+    std::string s(prog);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s.find("esm-busted") != std::string::npos || s.find("esm_busted") != std::string::npos ||
+           s.find("esm-fel") != std::string::npos    || s.find("esm_fel") != std::string::npos ||
+           s.find("esm-meme") != std::string::npos   || s.find("esm_meme") != std::string::npos ||
+           s.find("esm-relax") != std::string::npos  || s.find("esm_relax") != std::string::npos ||
+           s.find("esm-contrast-fel") != std::string::npos || s.find("esm_contrast_fel") != std::string::npos ||
+           s.find("esm-cfel") != std::string::npos;
 }
 
 /**

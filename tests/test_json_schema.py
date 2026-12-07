@@ -753,6 +753,116 @@ def test_hierarchical_squint_bindings_and_schemas():
     print("Hierarchical SQUINT Python bindings & v3 JSON Schema tests passed successfully!")
 
 
+def test_esm_selection_and_characterize_schemas():
+    import numpy as np
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    cd2_aln = os.path.join(repo_root, "benchmarks", "data", "cd2.fna")
+    cd2_tree = os.path.join(repo_root, "benchmarks", "data", "cd2_fitted.nwk")
+    hyphy3_bin = os.environ.get("HYPHY3_BIN", os.path.join(repo_root, "build", "hyphy3"))
+
+    priors_schema_path = os.path.join(repo_root, "schemas", "v3", "site_priors.v1.schema.json")
+    esm_schema_path = os.path.join(repo_root, "schemas", "v3", "esm_selection.v3.schema.json")
+    char_schema_path = os.path.join(repo_root, "schemas", "v3", "characterize.v3.schema.json")
+
+    for p in (cd2_aln, cd2_tree, hyphy3_bin, priors_schema_path, esm_schema_path, char_schema_path):
+        assert os.path.exists(p), f"Missing required path: {p}"
+
+    with open(priors_schema_path) as f:
+        priors_schema = json.load(f)
+    with open(esm_schema_path) as f:
+        esm_schema = json.load(f)
+    with open(char_schema_path) as f:
+        char_schema = json.load(f)
+
+    # 1. Construct a valid hyphy3_site_priors_v1 fixture for CD2 (187 codons)
+    aln = hp.Alignment.from_fasta(cd2_aln)
+    tree = hp.Tree.from_newick_file(cd2_tree)
+    gc = hp.GeneticCode.universal()
+    ref_aa = hp.reconstruct_esm_reference_aa(aln, tree, gc, "map_root")
+    assert len(ref_aa) == aln.num_codons == 187
+
+    rng = np.random.default_rng(7)
+    H = rng.normal(0.0, 1.5, size=(187, 20))
+    H -= H.mean(axis=1, keepdims=True)
+    priors_payload = {
+        "schema": "hyphy3_site_priors_v1",
+        "model": "esm2_t12_35M_UR50D",
+        "alphabet": "ACDEFGHIKLMNPQRSTVWY",
+        "n_sites": 187,
+        "reference_mode": "map_root",
+        "reference_sequence_aa": ref_aa,
+        "alignment_sha256": "0" * 64,
+        "windowed_inference": False,
+        "log_potentials": [[round(float(x), 6) for x in row] for row in H],
+    }
+    jsonschema.validate(instance=priors_payload, schema=priors_schema)
+
+    # Check Python bindings directly
+    prefs = hp.Preferences.from_site_priors_json_str(json.dumps(priors_payload))
+    assert prefs.num_sites() == 187 and prefs.has_native_log_potentials()
+    prefs_np = hp.Preferences.from_log_potentials(H)
+    assert prefs_np.num_sites() == 187 and prefs_np.has_native_log_potentials()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        priors_json = os.path.join(tmpdir, "cd2_priors.json")
+        with open(priors_json, "w") as f:
+            json.dump(priors_payload, f)
+
+        # 2. Validate CLI outputs for esm-busted, esm-fel, esm-meme against esm_selection.v3.schema.json
+        for subcmd, out_name in [
+            ("esm-busted", "cd2.ESM_BUSTED.json"),
+            ("esm-fel", "cd2.ESM_FEL.json"),
+            ("esm-meme", "cd2.ESM_MEME.json"),
+        ]:
+            out_path = os.path.join(tmpdir, out_name)
+            r = subprocess.run(
+                [hyphy3_bin, subcmd, "--alignment", cd2_aln, "--tree", cd2_tree,
+                 "--site-priors", priors_json, "--quick", "--no-progress", "--quiet", "--output", out_path],
+                capture_output=True, text=True, check=True
+            )
+            assert r.returncode == 0
+            with open(out_path) as f:
+                doc = json.load(f)
+            jsonschema.validate(instance=doc, schema=esm_schema)
+            assert "esm_baseline" in doc
+            assert doc["site_results"]["row_count"] == 187
+
+        # 3. Validate characterize.v3.schema.json WITHOUT ESM (all ESM keys absent)
+        no_esm_out = os.path.join(tmpdir, "cd2.NO_ESM.CHARACTERIZE.json")
+        subprocess.run(
+            [hyphy3_bin, "characterize", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--no-spr", "--no-html", "--quiet", "--output", no_esm_out],
+            capture_output=True, text=True, check=True
+        )
+        with open(no_esm_out) as f:
+            no_esm_doc = json.load(f)
+        jsonschema.validate(instance=no_esm_doc, schema=char_schema)
+        assert "esm_baseline" not in no_esm_doc
+        assert "esm_classification" not in no_esm_doc["site_atlas"][0]
+        assert "sites_esm_simes_fdr_significant" not in no_esm_doc["summary_counts"]
+
+        # 4. Validate characterize.v3.schema.json WITH --site-priors (MG94 intact + ESM fields valid)
+        with_esm_out = os.path.join(tmpdir, "cd2.ESM.CHARACTERIZE.json")
+        subprocess.run(
+            [hyphy3_bin, "characterize", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--site-priors", priors_json, "--no-spr", "--no-html", "--quiet", "--output", with_esm_out],
+            capture_output=True, text=True, check=True
+        )
+        with open(with_esm_out) as f:
+            with_esm_doc = json.load(f)
+        jsonschema.validate(instance=with_esm_doc, schema=char_schema)
+        assert "esm_baseline" in with_esm_doc
+        assert "gene_wide_selection" in with_esm_doc
+        assert "simes_omnibus_p" in with_esm_doc["site_atlas"][0]
+        assert "esm_classification" in with_esm_doc["site_atlas"][0]
+        assert "esm_simes_omnibus_p" in with_esm_doc["site_atlas"][0]
+        assert "sites_esm_simes_fdr_significant" in with_esm_doc["summary_counts"]
+        assert "sites_mg94_purified_by_esm" in with_esm_doc["summary_counts"]
+        assert "sites_esm_cryptic_unmasked" in with_esm_doc["summary_counts"]
+
+    print("ESM selection & ESM characterize JSON schema tests passed successfully!")
+
+
 if __name__ == "__main__":
     test_fel_modern_and_legacy_json_schema()
     test_fel_branch_subset_json_schema()
@@ -768,6 +878,7 @@ if __name__ == "__main__":
     test_ohmic_modern_and_legacy_json_schema()
     test_forecast_modern_json_schema_and_numpy()
     test_hierarchical_squint_bindings_and_schemas()
+    test_esm_selection_and_characterize_schemas()
 
 
 

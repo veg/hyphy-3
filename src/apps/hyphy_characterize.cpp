@@ -54,6 +54,8 @@ static void print_characterize_usage(const char* prog) {
               << "  " << Console::brand("--max-expansion") << " <float>      Maximum MSA length expansion ratio for Gate 4 (default: 2.0)\n"
               << "  " << Console::brand("--no-spr") << "                     Disable coupled SPR + indel search\n"
               << "  " << Console::brand("--threads") << " <int>              Number of OpenMP threads (0 = auto)\n"
+              << "  " << Console::brand("--esm [MODEL]") << "                Add ESM-2 Selection Layer (default: esm2_t33_650M_UR50D)\n"
+              << "  " << Console::brand("--site-priors") << " <json>         Use precomputed hyphy3_site_priors_v1 JSON\n"
               << "  " << Console::brand("--quiet, -q") << "                  Suppress progress output\n";
 }
 
@@ -275,6 +277,13 @@ int run_characterize(int argc, char* argv[])
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: ") << e.what() << "\n";
         return 1;
+    }
+
+    if (h_opts.esm_requested()) {
+        h_opts.alignment_file = !unaligned_path.empty() ? unaligned_path : aln_path;
+        settings.enable_esm = true;
+        settings.esm_options = make_esm_bridge_options(h_opts);
+        settings.esm_options.quiet = settings.quiet;
     }
 
     CharacterizeEngine engine(settings);

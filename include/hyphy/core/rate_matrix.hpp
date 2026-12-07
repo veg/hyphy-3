@@ -379,41 +379,139 @@ public:
 };
 
 /**
- * ExpCM (Experimentally informed Codon Model) Parameters
+ * ExpCM (Experimentally informed Codon Model) / ESM MutSel Parameters
  *
- * Parameters for ExpCM: HKY-like mutation rates combined with
- * site-specific selection based on amino-acid preferences.
+ * Supports both legacy HKY1x4 mutation rates (DMS ExpCM parity) and
+ * full 5-rate GTR + F3x4 positional nucleotide backbone (MG94xREV_F3x4 parity),
+ * with optional 2-nucleotide instantaneous hit multiplier (delta_2h).
  */
 struct ExpCMParameters {
-    Scalar beta = 1.0;        // Stringency (preference exponent)
+    Scalar beta = 1.0;        // Stringency (preference/potential exponent, >= 0)
     Scalar omega = 0.5;       // Non-synonymous / synonymous rate ratio
-    Scalar kappa = 2.0;       // Transition / transversion ratio
-    Vector4 phi = Vector4::Ones() / 4.0;  // Nucleotide frequencies (must sum to 1)
+    Scalar kappa = 2.0;       // Transition / transversion ratio (HKY1x4 mode)
+    Vector4 phi = Vector4::Ones() / 4.0;  // Nucleotide frequencies (HKY1x4 mode)
+
+    // Optional MG94xREV_F3x4 backbone
+    bool use_gtr_f3x4 = false;
+    GTRParameters gtr{};
+    Eigen::Matrix<Scalar, 3, 4> pos_nuc_freqs = Eigen::Matrix<Scalar, 3, 4>::Constant(0.25);
+    Scalar delta_2h = 0.0;
+    Scalar neutral_scale = 1.0;
 
     ExpCMParameters() = default;
 
     ExpCMParameters(Scalar b, Scalar w, Scalar k, const Vector4& p)
         : beta(b), omega(w), kappa(k), phi(p) {}
 
+    static ExpCMParameters from_mg94(
+        const GTRParameters& gtr_in,
+        const Eigen::Matrix<Scalar, 3, 4>& pos_freqs,
+        Scalar beta_val,
+        Scalar omega_val,
+        Scalar delta_2h_val = 0.0,
+        Scalar neutral_scale_val = 1.0
+    ) {
+        ExpCMParameters p;
+        p.beta = beta_val;
+        p.omega = omega_val;
+        p.use_gtr_f3x4 = true;
+        p.gtr = gtr_in;
+        p.pos_nuc_freqs = pos_freqs;
+        p.delta_2h = delta_2h_val;
+        p.neutral_scale = neutral_scale_val;
+        return p;
+    }
+
     void validate() const {
-        if (beta <= 0.0 || beta > 10.0) {
-            throw std::invalid_argument("beta must be in (0, 10]");
+        if (!std::isfinite(beta) || beta < 0.0 || beta > 25.0) {
+            throw std::invalid_argument("beta must be in [0, 25]");
         }
-        if (omega <= 0.0 || omega > 100.0) {
-            throw std::invalid_argument("omega must be in (0, 100]");
+        if (!std::isfinite(omega) || omega < 0.0 || omega > 1000.0) {
+            throw std::invalid_argument("omega must be in [0, 1000]");
         }
-        if (kappa <= 0.0 || kappa > 100.0) {
-            throw std::invalid_argument("kappa must be in (0, 100]");
+        if (!std::isfinite(neutral_scale) || neutral_scale <= 0.0) {
+            throw std::invalid_argument("neutral_scale must be positive");
         }
-        Scalar phi_sum = phi.sum();
-        if (std::fabs(phi_sum - 1.0) > 1e-6) {
-            throw std::invalid_argument("phi must sum to 1.0");
-        }
-        if ((phi.array() <= 0.0).any()) {
-            throw std::invalid_argument("phi values must be positive");
+        if (use_gtr_f3x4) {
+            if (gtr.theta_AC <= 0.0 || gtr.theta_AT <= 0.0 || gtr.theta_CG <= 0.0 ||
+                gtr.theta_CT <= 0.0 || gtr.theta_GT <= 0.0) {
+                throw std::invalid_argument("GTR exchangeability parameters must be positive");
+            }
+            for (int pos = 0; pos < 3; ++pos) {
+                Scalar row_s = pos_nuc_freqs.row(pos).sum();
+                if (std::fabs(row_s - 1.0) > 1e-4 || (pos_nuc_freqs.row(pos).array() <= 0.0).any()) {
+                    throw std::invalid_argument("pos_nuc_freqs rows must be positive and sum to 1.0");
+                }
+            }
+        } else {
+            if (!std::isfinite(kappa) || kappa <= 0.0 || kappa > 100.0) {
+                throw std::invalid_argument("kappa must be in (0, 100]");
+            }
+            Scalar phi_sum = phi.sum();
+            if (std::fabs(phi_sum - 1.0) > 1e-6) {
+                throw std::invalid_argument("phi must sum to 1.0");
+            }
+            if ((phi.array() <= 0.0).any()) {
+                throw std::invalid_argument("phi values must be positive");
+            }
         }
     }
 };
+
+// Overflow-proof log Kimura fixation factor: log(x / (1 - exp(-x))).
+inline Scalar kimura_log_phi(Scalar x) noexcept {
+    if (std::abs(x) < Scalar(1e-4)) {
+        const Scalar x2 = x * x;
+        const Scalar x4 = x2 * x2;
+        return Scalar(0.5) * x - x2 / Scalar(24.0) + x4 / Scalar(2880.0) - (x4 * x2) / Scalar(181440.0);
+    }
+    if (x > Scalar(45.0)) {
+        return std::log(x);
+    }
+    if (x < Scalar(-45.0)) {
+        return x + std::log(-x);
+    }
+    if (x > Scalar(0.0)) {
+        return std::log(x) - std::log(-std::expm1(-x));
+    }
+    return x + std::log(-x) - std::log(-std::expm1(x));
+}
+
+// Even, overflow-proof symmetric Kimura factor: log( (x/2) / sinh(x/2) ) <= 0.
+inline Scalar kimura_log_psi(Scalar x) noexcept {
+    const Scalar ax = std::abs(x);
+    if (ax < Scalar(1e-4)) {
+        const Scalar x2 = ax * ax;
+        const Scalar x4 = x2 * x2;
+        return -x2 / Scalar(24.0) + x4 / Scalar(2880.0) - (x4 * x2) / Scalar(181440.0);
+    }
+    if (ax > Scalar(45.0)) {
+        return std::log(ax) - Scalar(0.5) * ax;
+    }
+    return std::log(ax) - std::log(-std::expm1(-ax)) - Scalar(0.5) * ax;
+}
+
+// Derivative d/dx [ x / (1 - exp(-x)) ] = (1 - (1 + x) * exp(-x)) / (1 - exp(-x))^2.
+inline Scalar kimura_dphi_dx(Scalar x) noexcept {
+    if (std::abs(x) < Scalar(1e-3)) {
+        const Scalar x2 = x * x;
+        return Scalar(0.5) + x / Scalar(6.0) - (x * x2) / Scalar(180.0) + (x * x2 * x2) / Scalar(5040.0);
+    }
+    if (x > Scalar(45.0)) {
+        return Scalar(1.0);
+    }
+    if (x < Scalar(-45.0)) {
+        return (x > Scalar(-700.0)) ? (std::exp(x) * (Scalar(1.0) - x)) : Scalar(0.0);
+    }
+    if (x > Scalar(0.0)) {
+        const Scalar em = std::exp(-x);
+        const Scalar d = -std::expm1(-x);
+        return (Scalar(1.0) - (Scalar(1.0) + x) * em) / (d * d);
+    }
+    const Scalar ep = std::exp(x);
+    const Scalar d = std::expm1(x);
+    return ep * (d - x) / (d * d);
+}
 
 // Stack-allocated (up to 64 sense codons) dynamic codon matrix and vector
 struct Matrix61Codon : public Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic, 0, 64, 64> {
@@ -475,8 +573,20 @@ struct ExpCMCodeStructure {
         int16_t y = 0;
         int8_t nuc_from = 0;
         int8_t nuc_to = 0;
+        int8_t nuc_pos = 0;
         bool is_syn = false;
         bool is_ts = false;
+        int8_t aa_x = -1;
+        int8_t aa_y = -1;
+    };
+
+    struct Edge2NT {
+        int16_t x = 0;
+        int16_t y = 0;
+        std::array<int8_t, 2> from{};
+        std::array<int8_t, 2> to{};
+        std::array<int8_t, 2> pos{};
+        bool is_syn = false;
         int8_t aa_x = -1;
         int8_t aa_y = -1;
     };
@@ -488,6 +598,7 @@ struct ExpCMCodeStructure {
     std::vector<int8_t> codon_aa_idx;
     std::vector<std::array<int8_t, 3>> codon_nucs;
     std::vector<Edge> edges;
+    std::vector<Edge2NT> edges_2nt;
 
     static bool is_transition(int8_t nuc_from, int8_t nuc_to) {
         return (nuc_from == 0 && nuc_to == 2) ||
@@ -512,22 +623,38 @@ struct ExpCMCodeStructure {
         }
         edges.clear();
         edges.reserve(static_cast<size_t>(N) * 9);
+        edges_2nt.clear();
+        edges_2nt.reserve(static_cast<size_t>(N) * 27);
         for (int x = 0; x < N; ++x) {
             int8_t ax = codon_aa_idx[static_cast<size_t>(x)];
             for (int y = 0; y < N; ++y) {
                 if (x == y) continue;
                 const auto& diff = gcode.diff_matrix[static_cast<size_t>(x)][static_cast<size_t>(y)];
-                if (diff.num_diffs != 1) continue;
-                Edge e;
-                e.x = static_cast<int16_t>(x);
-                e.y = static_cast<int16_t>(y);
-                e.nuc_from = diff.nuc_from;
-                e.nuc_to = diff.nuc_to;
-                e.is_syn = diff.synonymous;
-                e.is_ts = is_transition(diff.nuc_from, diff.nuc_to);
-                e.aa_x = ax;
-                e.aa_y = codon_aa_idx[static_cast<size_t>(y)];
-                edges.push_back(e);
+                int8_t ay = codon_aa_idx[static_cast<size_t>(y)];
+                if (diff.num_diffs == 1) {
+                    Edge e;
+                    e.x = static_cast<int16_t>(x);
+                    e.y = static_cast<int16_t>(y);
+                    e.nuc_from = diff.nuc_from;
+                    e.nuc_to = diff.nuc_to;
+                    e.nuc_pos = diff.diff_pos[0];
+                    e.is_syn = diff.synonymous;
+                    e.is_ts = is_transition(diff.nuc_from, diff.nuc_to);
+                    e.aa_x = ax;
+                    e.aa_y = ay;
+                    edges.push_back(e);
+                } else if (diff.num_diffs == 2) {
+                    Edge2NT e2;
+                    e2.x = static_cast<int16_t>(x);
+                    e2.y = static_cast<int16_t>(y);
+                    e2.from = {diff.diff_from[0], diff.diff_from[1]};
+                    e2.to = {diff.diff_to[0], diff.diff_to[1]};
+                    e2.pos = {diff.diff_pos[0], diff.diff_pos[1]};
+                    e2.is_syn = diff.synonymous;
+                    e2.aa_x = ax;
+                    e2.aa_y = ay;
+                    edges_2nt.push_back(e2);
+                }
             }
         }
     }
@@ -551,31 +678,110 @@ struct ExpCMCodeStructure {
 };
 
 /**
- * ExpCM Q Matrix (Mutation Term)
+ * Shared shift-invariant, overflow-safe site potential clamp:
+ *   b_rel[a] = max(beta * (h[a] - max(h)), -36.0)
+ * Inactive for all standard ESM/DMS ranges (span <= 36 nats) while preserving
+ * >= 1e-16 equilibrium dynamic range and < 1e-9 spectral accuracy even at extreme beta = 25.
+ */
+inline void compute_clamped_site_potentials(
+    const Preferences& prefs,
+    size_t site,
+    Scalar beta,
+    Scalar b_rel[20],
+    Scalar dh_eff[20]
+) {
+    const auto h_row = prefs.log_row(site);
+    const Scalar h_max = h_row.maxCoeff();
+    for (int a = 0; a < 20; ++a) {
+        const Scalar dh = h_row(0, a) - h_max;
+        const Scalar scaled = beta * dh;
+        if (scaled < Scalar(-36.0)) {
+            b_rel[a] = Scalar(-36.0);
+            dh_eff[a] = Scalar(0.0);
+        } else {
+            b_rel[a] = scaled;
+            dh_eff[a] = dh;
+        }
+    }
+}
+
+/**
+ * ExpCM / ESM Neutral Q Matrix (Mutation Term)
  *
- * HKY-like substitution rates for codons. Independent of site-specific
- * preferences. Size: N × N (sense codons).
+ * Supports both HKY1x4 and full 5-rate GTR + F3x4 mutation backbones
+ * with optional global neutral flux scaling. Independent of site priors.
  */
 class ExpCMQMatrix {
 public:
     Matrix61Codon Q = Matrix61Codon::Zero();
+    Vector61Codon pi_0 = Vector61Codon::Zero();
+    Scalar neutral_scale_factor = 1.0;
 
     void build(const GeneticCode& gcode, const ExpCMParameters& params) {
         const auto& topo = ExpCMCodeStructure::get(gcode);
         const int N = topo.N;
         Q = Matrix61Codon::Zero(N, N);
+        pi_0 = Vector61Codon::Zero(N);
 
-        for (const auto& e : topo.edges) {
-            Scalar val = params.phi(e.nuc_to);
-            if (e.is_ts) {
-                val *= params.kappa;
+        const Scalar inv_scale = 1.0 / std::max<Scalar>(params.neutral_scale, 1e-12);
+
+        if (!params.use_gtr_f3x4) {
+            Scalar z_pi = 0.0;
+            for (int x = 0; x < N; ++x) {
+                const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
+                Scalar p = params.phi(nucs[0]) * params.phi(nucs[1]) * params.phi(nucs[2]);
+                pi_0(x) = p;
+                z_pi += p;
             }
-            Q(e.x, e.y) = val;
+            if (z_pi > 0.0) pi_0 /= z_pi;
+
+            for (const auto& e : topo.edges) {
+                Scalar val = params.phi(e.nuc_to);
+                if (e.is_ts) {
+                    val *= params.kappa;
+                }
+                Q(e.x, e.y) = val * inv_scale;
+            }
+        } else {
+            const Scalar r_nuc[4][4] = {
+                {0.0, params.gtr.theta_AC, 1.0, params.gtr.theta_AT},
+                {params.gtr.theta_AC, 0.0, params.gtr.theta_CG, params.gtr.theta_CT},
+                {1.0, params.gtr.theta_CG, 0.0, params.gtr.theta_GT},
+                {params.gtr.theta_AT, params.gtr.theta_CT, params.gtr.theta_GT, 0.0}
+            };
+            Scalar z_pi = 0.0;
+            for (int x = 0; x < N; ++x) {
+                const auto& nucs = topo.codon_nucs[static_cast<size_t>(x)];
+                Scalar p = params.pos_nuc_freqs(0, nucs[0]) *
+                           params.pos_nuc_freqs(1, nucs[1]) *
+                           params.pos_nuc_freqs(2, nucs[2]);
+                pi_0(x) = p;
+                z_pi += p;
+            }
+            if (z_pi > 0.0) pi_0 /= z_pi;
+
+            for (const auto& e : topo.edges) {
+                Scalar nuc_rate = r_nuc[e.nuc_from][e.nuc_to];
+                Scalar target_freq = params.pos_nuc_freqs(e.nuc_pos, e.nuc_to);
+                Q(e.x, e.y) = (nuc_rate * target_freq) * inv_scale;
+            }
+            if (params.delta_2h > 0.0) {
+                for (const auto& e2 : topo.edges_2nt) {
+                    Scalar nuc_rate = r_nuc[e2.from[0]][e2.to[0]] * r_nuc[e2.from[1]][e2.to[1]];
+                    Scalar target_freq = params.pos_nuc_freqs(e2.pos[0], e2.to[0]) *
+                                         params.pos_nuc_freqs(e2.pos[1], e2.to[1]);
+                    Q(e2.x, e2.y) = (params.delta_2h * nuc_rate * target_freq) * inv_scale;
+                }
+            }
         }
 
+        Scalar flux = 0.0;
         for (int x = 0; x < N; ++x) {
-            Q(x, x) = -Q.row(x).sum();
+            Scalar rsum = Q.row(x).sum();
+            Q(x, x) = -rsum;
+            flux += pi_0(x) * rsum;
         }
+        neutral_scale_factor = flux * params.neutral_scale;
     }
 
 private:
@@ -587,8 +793,7 @@ private:
 /**
  * ExpCM F Matrix (Fixation Term)
  *
- * Site-specific selection based on amino-acid preferences.
- * For each site, creates an N × N matrix with selection values.
+ * Log-space Kimura fixation selection matrix F_{r}(beta, omega).
  */
 class ExpCMFMatrix {
 public:
@@ -601,20 +806,18 @@ public:
         Scalar omega,
         Scalar F_aa[20][20]
     ) {
-        Scalar pi_beta[20];
-        for (int a = 0; a < 20; ++a) {
-            pi_beta[a] = std::pow(prefs.at(site, static_cast<size_t>(a)), beta);
-        }
+        Scalar b_rel[20], dh_eff[20];
+        compute_clamped_site_potentials(prefs, site, beta, b_rel, dh_eff);
+        const bool beta_zero = (std::abs(beta) < Scalar(1e-15));
         for (int ax = 0; ax < 20; ++ax) {
             F_aa[ax][ax] = 1.0;
             for (int ay = 0; ay < 20; ++ay) {
                 if (ax == ay) continue;
-                Scalar ratio_beta = pi_beta[ax] / pi_beta[ay];
-                if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
+                if (beta_zero) {
                     F_aa[ax][ay] = omega;
                 } else {
-                    Scalar ln_ratio_beta = std::log(ratio_beta);
-                    F_aa[ax][ay] = omega * (-ln_ratio_beta / (1.0 - ratio_beta));
+                    const Scalar x = b_rel[ay] - b_rel[ax];
+                    F_aa[ax][ay] = omega * std::exp(kimura_log_phi(x));
                 }
             }
         }
@@ -643,22 +846,15 @@ public:
                 }
                 int8_t ay = topo.codon_aa_idx[static_cast<size_t>(y)];
                 if (ax >= 0 && ay >= 0) {
-                    if (ax == ay) {
-                        F(x, y) = 1.0;
-                    } else {
-                        F(x, y) = F_aa[ax][ay];
-                    }
+                    F(x, y) = (ax == ay) ? Scalar(1.0) : F_aa[ax][ay];
                 } else {
                     char aa_y = topo.sense_codon_aa[static_cast<size_t>(y)];
                     if (aa_x == aa_y) {
                         F(x, y) = 1.0;
                     } else {
-                        Scalar ratio_beta = std::pow(prefs.at(site, aa_x) / prefs.at(site, aa_y), params.beta);
-                        if (std::fabs(1.0 - ratio_beta) < EXPCM_ALMOST_ZERO) {
-                            F(x, y) = params.omega;
-                        } else {
-                            F(x, y) = params.omega * (-std::log(ratio_beta) / (1.0 - ratio_beta));
-                        }
+                        const Scalar x_diff = params.beta *
+                            (prefs.log_potential(site, aa_y) - prefs.log_potential(site, aa_x));
+                        F(x, y) = params.omega * std::exp(kimura_log_phi(x_diff));
                     }
                 }
             }
@@ -733,7 +929,7 @@ struct ExpCMSiteEigen {
         sqrt_pi.resize(N);
         inv_sqrt_pi.resize(N);
         for (int i = 0; i < N; ++i) {
-            Scalar p = std::max(pi(i), Scalar(1e-30));
+            Scalar p = std::max(pi(i), Scalar(1e-160));
             sqrt_pi(i) = std::sqrt(p);
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
@@ -779,18 +975,32 @@ struct ExpCMSiteEigen {
         return res;
     }
 
+    template <typename MatType>
+    static inline void normalize_stochastic_rows(MatType& P) {
+        for (Eigen::Index r = 0; r < P.rows(); ++r) {
+            Scalar rs = P.row(r).sum();
+            if (rs > Scalar(0.0) && std::abs(rs - Scalar(1.0)) > Scalar(1e-13)) {
+                P.row(r) /= rs;
+            }
+        }
+    }
+
     Matrix61Codon transition_matrix(Scalar branch_length) const {
         if (!is_reversible) {
-            return matrix_exp_ss(P_fallback * branch_length).cwiseMax(0.0);
+            Matrix61Codon P_t = matrix_exp_ss(P_fallback * branch_length).cwiseMax(0.0);
+            normalize_stochastic_rows(P_t);
+            return P_t;
         }
         Vector61Codon exp_lambda = (eigenvalues * branch_length).array().exp().matrix();
-        Matrix61Codon P_t = (U_pi * exp_lambda.asDiagonal()) * V_pi;
-        return P_t.cwiseMax(0.0);
+        Matrix61Codon P_t = ((U_pi * exp_lambda.asDiagonal()) * V_pi).cwiseMax(0.0);
+        normalize_stochastic_rows(P_t);
+        return P_t;
     }
 
     void transition_matrix_into(Scalar branch_length, Matrix& P_out) const {
         if (!is_reversible) {
             P_out = matrix_exp_ss(P_fallback * branch_length).cwiseMax(0.0);
+            normalize_stochastic_rows(P_out);
             return;
         }
         thread_local Vector61Codon exp_lambda;
@@ -800,6 +1010,7 @@ struct ExpCMSiteEigen {
         P_out.resize(U_pi.rows(), V_pi.cols());
         P_out.noalias() = U_scaled * V_pi;
         P_out = P_out.cwiseMax(0.0);
+        normalize_stochastic_rows(P_out);
     }
 
     void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,

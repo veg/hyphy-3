@@ -563,7 +563,26 @@
           "simes_omnibus_p": { "type": "number", "minimum": 0, "maximum": 1 },
           "simes_omnibus_q": { "type": "number", "minimum": 0, "maximum": 1 },
           "classification": { "type": "string" },
-          "artifact_eliminated": { "type": "boolean" }
+          "artifact_eliminated": { "type": "boolean" },
+          "expected_omega_esm": { "type": ["number", "null"] },
+          "esm_alpha": { "type": ["number", "null"] },
+          "esm_omega_e": { "type": ["number", "null"] },
+          "esm_fel_lrt": { "type": ["number", "null"] },
+          "esm_fel_p_value": { "type": ["number", "null"] },
+          "esm_fel_p_diversifying": { "type": ["number", "null"] },
+          "esm_fel_bh_q": { "type": ["number", "null"] },
+          "esm_omega_minus": { "type": ["number", "null"] },
+          "esm_omega_plus": { "type": ["number", "null"] },
+          "esm_weight_plus": { "type": ["number", "null"] },
+          "esm_meme_lrt": { "type": ["number", "null"] },
+          "esm_meme_p_value": { "type": ["number", "null"] },
+          "esm_meme_bh_q": { "type": ["number", "null"] },
+          "esm_max_branch_ebf": { "type": ["number", "null"] },
+          "esm_busted_ebf_adaptive": { "type": ["number", "null"] },
+          "esm_busted_ebf_neutral_escape": { "type": ["number", "null"] },
+          "esm_simes_omnibus_p": { "type": ["number", "null"] },
+          "esm_simes_omnibus_q": { "type": ["number", "null"] },
+          "esm_classification": { "type": "string" }
         },
         "required": [
           "site",
@@ -639,7 +658,13 @@
         "branches_relaxed": { "type": "integer", "minimum": 0 },
         "branches_loss_of_constraint": { "type": "integer", "minimum": 0 },
         "false_positive_sites_eliminated": { "type": "integer", "minimum": 0 },
-        "true_positive_sites_rescued": { "type": "integer", "minimum": 0 }
+        "true_positive_sites_rescued": { "type": "integer", "minimum": 0 },
+        "sites_esm_pervasive_diversifying": { "type": "integer", "minimum": 0 },
+        "sites_esm_hyper_purifying": { "type": "integer", "minimum": 0 },
+        "sites_esm_episodic_diversifying": { "type": "integer", "minimum": 0 },
+        "sites_esm_simes_fdr_significant": { "type": "integer", "minimum": 0 },
+        "sites_mg94_purified_by_esm": { "type": "integer", "minimum": 0 },
+        "sites_esm_cryptic_unmasked": { "type": "integer", "minimum": 0 }
       },
       "required": [
         "sites_pervasive_diversifying",
@@ -844,6 +869,36 @@
           "sites_count": { "type": "integer", "minimum": 0 },
           "skipped_reason": { "type": "string" },
           "result": { "$ref": "#" }
+        }
+      }
+    },
+    "esm_baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model_name": { "type": "string" },
+        "reference_mode": { "type": "string" },
+        "alignment_sha256": { "type": "string" },
+        "windowed_inference": { "type": "boolean" },
+        "beta_0": { "type": ["number", "null"] },
+        "omega_0": { "type": ["number", "null"] },
+        "expected_omega_esm": { "type": ["number", "null"] },
+        "mg94_log_likelihood": { "type": ["number", "null"] },
+        "esm_log_likelihood": { "type": ["number", "null"] },
+        "delta_log_likelihood": { "type": ["number", "null"] },
+        "delta_aic": { "type": ["number", "null"] },
+        "esm_omega_lrt": { "type": ["number", "null"] },
+        "esm_omega_p_value": { "type": ["number", "null"] },
+        "busted_escape_lrt": { "type": ["number", "null"] },
+        "busted_escape_p_value": { "type": ["number", "null"] },
+        "busted_has_positive_selection": { "type": "boolean" },
+        "busted_class_omegas": {
+          "type": "array",
+          "items": { "type": ["number", "null"] }
+        },
+        "busted_class_weights": {
+          "type": "array",
+          "items": { "type": ["number", "null"] }
         }
       }
     }
