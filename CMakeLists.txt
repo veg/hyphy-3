@@ -408,7 +408,7 @@ if(HYPHY3_BUILD_TESTS)
 
     foreach(_test_tgt IN LISTS _hyphy3_test_targets)
         target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
-        if(HYPHY3_PCH)
+        if(HYPHY3_PCH AND NOT "${_test_tgt}" STREQUAL "hyphy_mss_test")
             target_link_libraries(${_test_tgt} PRIVATE hyphy3_test_pch)
             target_precompile_headers(${_test_tgt} REUSE_FROM hyphy3_test_pch)
         else()

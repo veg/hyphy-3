@@ -1,3 +1,7 @@
+#undef NDEBUG
+#undef EIGEN_NO_DEBUG
+#include <cassert>
+
 #include "hyphy/analyses/mss.hpp"
 #include "hyphy/analyses/busted.hpp"
 #include "hyphy/core/alignment.hpp"
@@ -7,8 +11,6 @@
 #include <iostream>
 #include <fstream>
 #include <cmath>
-#undef NDEBUG
-#include <cassert>
 
 using namespace hyphy::core;
 using namespace hyphy::analyses;
@@ -115,12 +117,12 @@ int main() {
         }
     }
 
-    // 5. Test SynREV Preset with Flux Normalization
+    // 5. Test SynREV Preset with Flux Normalization (default CLI compute_ci + compute_lrt path)
     MSSSettings synrev_settings;
     synrev_settings.model_type = "SynREV";
     synrev_settings.normalization = MSSNormalization::Flux;
     synrev_settings.normalization_explicit = true;
-    synrev_settings.compute_ci = false;
+    synrev_settings.compute_ci = true;
     synrev_settings.compute_lrt = true;
 
     MSSResult res_synrev = analyzer.run(synrev_settings);
@@ -129,6 +131,8 @@ int main() {
               << " (df=" << res_synrev.omnibus_df << ", p=" << res_synrev.omnibus_p_value << ")\n";
     assert(res_synrev.rates.size() == 18);
     assert(res_synrev.mss_log_l > res_synrev.baseline_log_l + 5.0 && "SynREV on adh.nex must substantially improve log-likelihood");
+    auto synrev_j = MSSAnalyzer::to_json(res_synrev);
+    assert(synrev_j.is_object() && !synrev_j.empty());
 
     // Verify flux-weighted mean of class rates equals 1.0
     Scalar weighted_mean = 0.0;

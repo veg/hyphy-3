@@ -956,6 +956,7 @@ public:
         Matrix V_pi;
         Vector eigenvalues;
         Eigen::SelfAdjointEigenSolver<Matrix> es;
+        int es_dim = 0;
         Vector exp_lambda;
         Matrix U_scaled;
         std::vector<Matrix> P_br;
@@ -989,11 +990,15 @@ public:
                 B(e.v, e.v) -= r * e.q_vu;
             }
 
-            if (es.eigenvalues().size() != S) {
+            if (es_dim != S) {
                 es = Eigen::SelfAdjointEigenSolver<Matrix>(S);
+                es_dim = S;
             }
             es.compute(B, Eigen::ComputeEigenvectors);
-            eigenvalues = es.eigenvalues();
+            if (es.info() != Eigen::Success) {
+                throw std::runtime_error("MSS GeneEigenWorkspace: SelfAdjointEigenSolver failed to converge");
+            }
+            eigenvalues = es.eigenvalues().cwiseMin(0.0);
             U_pi.resize(S, S);
             V_pi.resize(S, S);
             U_pi.noalias() = cache.inv_sqrt_pi.asDiagonal() * es.eigenvectors();
