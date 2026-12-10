@@ -989,10 +989,18 @@ public:
                 B(e.v, e.v) -= r * e.q_vu;
             }
 
+/*
             if (es.eigenvalues().size() != S) {
                 es = Eigen::SelfAdjointEigenSolver<Matrix>(S);
             }
+*/
+            // Compute the eigendecomposition before accessing eigenvalues.
             es.compute(B, Eigen::ComputeEigenvectors);
+
+            if (es.info() != Eigen::Success) {
+                throw std::runtime_error( "MSS: Eigen self-adjoint eigendecomposition failed");
+            }
+
             eigenvalues = es.eigenvalues();
             U_pi.resize(S, S);
             V_pi.resize(S, S);
