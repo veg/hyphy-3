@@ -44,7 +44,7 @@ nlohmann::json ForecastResult::to_modern_json(
     meta.citations = {
         citation("Kosakovsky Pond SL, Frost SDW (2005) Not So Different After All: A Comparison of Methods for Detecting Amino Acid Sites Under Selection. Mol Biol Evol 22(5):1208-1222.", "10.1093/molbev/msi105", "15703242"),
         citation("Conant GC, Stadler PF (2009) Solvent exposure imparts similar selective pressures across a range of yeast proteins. Mol Biol Evol 26(5):1155-1161.", "10.1093/molbev/msp031", "19233963"),
-        citation("Lucaci AG et al. (2023) Extra base hits: widespread empirical support for instantaneous multiple-nucleotide changes and synonymous rate variation.", "10.1371/journal.pone.0248337", "33720978")
+        citation("Lucaci AG et al. (2021) Extra base hits: Widespread empirical support for instantaneous multiple-nucleotide changes. PLOS ONE 16(3):e0248337.", "10.1371/journal.pone.0248337", "33720978")
     };
     meta.settings = {
         {"branches", effective_branches},

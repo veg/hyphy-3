@@ -192,7 +192,7 @@ hyphy-3/
 If you use **HyPhy 3** or **WALRUS** in your research, please cite:
 
 - **WALRUS & HyPhy 3 Core**: Kosakovsky Pond SL, et al. *WALRUS & HyPhy 3: Differentiable Alignment-Aware Molecular Evolution and Unified Selection Forensics*. (2026).
-- **BUSTED-MH / BUSTED-S / BUSTED**: Lucaci AG, et al. *Mol Biol Evol.* 38(7):3081–3096 (2021); Wisotsky SR, et al. *Mol Biol Evol.* 37(8):2430–2439 (2020); Murrell B, et al. *Mol Biol Evol.* 32(5):1365–1371 (2015).
+- **BUSTED-MH / BUSTED-S / BUSTED**: Lucaci AG, et al. *PLOS ONE* 16(3):e0248337 (2021); Wisotsky SR, et al. *Mol Biol Evol.* 37(8):2430–2439 (2020); Murrell B, et al. *Mol Biol Evol.* 32(5):1365–1371 (2015).
 - **Contrast-FEL & FEL**: Kosakovsky Pond SL, et al. *Mol Biol Evol.* 38(3):1184–1198 (2021); Kosakovsky Pond SL & Frost SDW. *Mol Biol Evol.* 22(5):1208–1222 (2005).
 - **MEME, aBSREL, RELAX & FUBAR**: Murrell B, et al. *PLoS Genet.* 8(7):e1002764 (2012); Smith MD, et al. *Mol Biol Evol.* 32(5):1342–1353 (2015); Wertheim JO, et al. *Mol Biol Evol.* 32(3):820–832 (2015); Murrell B, et al. *Mol Biol Evol.* 30(5):1196–1205 (2013).
 
