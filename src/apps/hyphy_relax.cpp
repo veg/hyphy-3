@@ -14,17 +14,26 @@
 using namespace hyphy::core;
 using namespace hyphy::analyses;
 
-static void print_relax_banner() {
-    Panel::print_banner(
-        "RELAX",
-        "Test for Selection Relaxation",
-        "Detecting relaxed or intensified selection in a phylogenetic framework",
-        "Citation: Mol Biol Evol. 32(3): 820-832 (2015) • v3.0.0"
-    );
+static void print_relax_banner(bool esm_mode = false) {
+    if (esm_mode) {
+        Panel::print_banner(
+            "ESM-RELAX",
+            "ESM-2 Informed Test for Selection Relaxation",
+            "Landscape-stringency and rate relaxation/intensification across branch sets",
+            "Citation: Mol Biol Evol. 32(3): 820-832 (2015) • v3.0.0"
+        );
+    } else {
+        Panel::print_banner(
+            "RELAX",
+            "Test for Selection Relaxation",
+            "Detecting relaxed or intensified selection in a phylogenetic framework",
+            "Citation: Mol Biol Evol. 32(3): 820-832 (2015) • v3.0.0"
+        );
+    }
 }
 
-static void print_relax_usage(const char* prog) {
-    print_relax_banner();
+static void print_relax_usage(const char* prog, bool esm_mode = false) {
+    print_relax_banner(esm_mode);
     std::cout << Console::bold("Usage:") << " " << prog << " [OPTIONS]\n\n"
               << Console::bold("Required arguments:") << "\n"
               << "  " << Console::brand("--alignment") << " <file>   Path to codon alignment (FASTA or NEXUS)\n\n"
@@ -66,9 +75,9 @@ static void print_relax_usage(const char* prog) {
               << "  " << prog << " --alignment data/gene.fna --tree data/gene.nwk --test-regex \"PSEUDOGENE\" --threads 8\n\n";
 }
 
-int run_relax(int argc, char* argv[]) {
+static int run_relax_impl(int argc, char* argv[], bool force_esm) {
     CommonCLIOptions cli;
-    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    const bool invoked_as_esm = force_esm || is_esm_subcommand(argc > 0 ? argv[0] : "");
     if (invoked_as_esm) cli.use_esm = true;
     RELAXSettings settings;
 
@@ -87,6 +96,7 @@ int run_relax(int argc, char* argv[]) {
         }
 
         auto status = parse_common_cli_arg(i, argc, argv, cli);
+        if (status == CommonArgParseStatus::HelpShown) return 0;
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
@@ -181,11 +191,11 @@ int run_relax(int argc, char* argv[]) {
             settings.starting_points = static_cast<int>(parse_nonneg_ull(
                 "--starting-points", argv[++i], std::numeric_limits<int>::max(), 1));
         } else if (arg == "--help" || arg == "-h") {
-            print_relax_usage(argv[0]);
+            print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 0;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
-            print_relax_usage(argv[0]);
+            print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 1;
         }
     }
@@ -197,12 +207,12 @@ int run_relax(int argc, char* argv[]) {
 
     if (cli.alignment_file.empty()) {
         std::cerr << "Error: --alignment is required.\n\n";
-        print_relax_usage(argv[0]);
+        print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
     }
 
     finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_RELAX.json" : ".RELAX.json");
-    print_relax_banner();
+    print_relax_banner(invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
@@ -438,6 +448,14 @@ int run_relax(int argc, char* argv[]) {
 
     Panel::print_summary_card("RELAX Selection Relaxation Analysis Summary", sum_items, conclusion, res.is_significant);
     return 0;
+}
+
+int run_relax(int argc, char* argv[]) {
+    return run_relax_impl(argc, argv, false);
+}
+
+int run_esm_relax(int argc, char* argv[]) {
+    return run_relax_impl(argc, argv, true);
 }
 
 #ifdef HYPHY3_LEGACY_STANDALONE_MAIN

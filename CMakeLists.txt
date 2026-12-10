@@ -488,7 +488,48 @@ if(HYPHY3_PCH)
     target_precompile_headers(hyphy3 REUSE_FROM hyphy3_pch)
 endif()
 
-# Standalone CLI Applications
+# Standalone CLI Applications & Symlinks
+# Canonical <alias>:<entry_fn> registry used identically for standalone
+# executables (HYPHY3_STANDALONE_SYMLINKS=OFF), install(TARGETS), installed
+# symlinks (HYPHY3_STANDALONE_SYMLINKS=ON), and subcommand parity tests.
+set(_hyphy3_subcommands
+    walrus:run_characterize
+    characterize:run_characterize
+    fel:run_fel
+    contrast-fel:run_contrast_fel
+    meme:run_meme
+    busted:run_busted
+    busted-ph:run_busted_ph
+    absrel:run_absrel
+    relax:run_relax
+    fubar:run_fubar
+    prime:run_prime
+    toggle:run_toggle
+    forecast:run_forecast
+    gard:run_gard
+    slac:run_slac
+    dfel:run_dfel
+    mss:run_mss
+    ohmic:run_ohmic
+    tree:run_tree
+    joint-align:run_joint_align
+    expcm:run_expcm
+    esm-busted:run_esm_busted
+    esm-fel:run_esm_fel
+    esm-meme:run_esm_meme
+    esm-relax:run_esm_relax
+    esm-contrast-fel:run_esm_contrast_fel
+    report:run_report
+)
+set(_hyphy3_subcommand_aliases "")
+foreach(_spec IN LISTS _hyphy3_subcommands)
+    string(REPLACE ":" ";" _parts "${_spec}")
+    list(GET _parts 0 _alias)
+    list(APPEND _hyphy3_subcommand_aliases "${_alias}")
+endforeach()
+
+set(_hyphy3_cli_targets hyphy3)
+
 # With HYPHY3_STANDALONE_SYMLINKS these targets are not built at all: every
 # standalone main() is a thin wrapper forwarding to libhyphy3_apps::run_*()
 # (which hyphy3 also exposes through argv[0] dispatch).
@@ -502,42 +543,16 @@ if(NOT HYPHY3_STANDALONE_SYMLINKS)
         endif()
     endfunction()
 
-    hyphy3_add_standalone(hyphy3-fel          hyphy-fel          run_fel)
-    hyphy3_add_standalone(hyphy3-contrast-fel hyphy-contrast-fel run_contrast_fel)
-    hyphy3_add_standalone(hyphy3-meme         hyphy-meme         run_meme)
-    hyphy3_add_standalone(hyphy3-busted       hyphy-busted       run_busted)
-    hyphy3_add_standalone(hyphy3-absrel       hyphy-absrel       run_absrel)
-    hyphy3_add_standalone(hyphy3-relax        hyphy-relax        run_relax)
-    hyphy3_add_standalone(hyphy3-fubar        hyphy-fubar        run_fubar)
-    hyphy3_add_standalone(hyphy3-prime        hyphy-prime        run_prime)
-    hyphy3_add_standalone(hyphy3-toggle       hyphy-toggle       run_toggle)
-    hyphy3_add_standalone(hyphy3-forecast     hyphy-forecast     run_forecast)
-    hyphy3_add_standalone(hyphy3-gard         hyphy-gard         run_gard)
-    hyphy3_add_standalone(hyphy3-slac         hyphy-slac         run_slac)
-    hyphy3_add_standalone(hyphy3-dfel         hyphy-dfel         run_dfel)
-    hyphy3_add_standalone(hyphy3-mss          hyphy-mss          run_mss)
-    hyphy3_add_standalone(hyphy3-ohmic        hyphy-ohmic        run_ohmic)
-    hyphy3_add_standalone(hyphy3-tree         hyphy-tree         run_tree)
-    hyphy3_add_standalone(hyphy3-joint-align  hyphy-joint-align  run_joint_align)
-    hyphy3_add_standalone(hyphy3-characterize hyphy-characterize run_characterize)
-    hyphy3_add_standalone(hyphy3-walrus       hyphy-walrus       run_characterize)
-    hyphy3_add_standalone(hyphy3-expcm        hyphy-expcm        run_expcm)
+    foreach(_spec IN LISTS _hyphy3_subcommands)
+        string(REPLACE ":" ";" _parts "${_spec}")
+        list(GET _parts 0 _alias)
+        list(GET _parts 1 _entry_fn)
+        hyphy3_add_standalone(hyphy3-${_alias} hyphy-${_alias} ${_entry_fn})
+        list(APPEND _hyphy3_cli_targets hyphy3-${_alias})
+    endforeach()
 endif()
 
 include(GNUInstallDirs)
-if(HYPHY3_STANDALONE_SYMLINKS)
-    set(_hyphy3_cli_targets hyphy3)
-else()
-    set(_hyphy3_cli_targets
-        hyphy3 hyphy3-characterize hyphy3-walrus hyphy3-busted hyphy3-fel
-        hyphy3-absrel hyphy3-meme hyphy3-relax hyphy3-slac hyphy3-fubar
-        hyphy3-gard hyphy3-contrast-fel hyphy3-dfel hyphy3-prime hyphy3-toggle hyphy3-forecast hyphy3-mss
-        hyphy3-ohmic hyphy3-tree hyphy3-joint-align hyphy3-expcm
-    )
-    if(TARGET hyphy3-report)
-        list(APPEND _hyphy3_cli_targets hyphy3-report)
-    endif()
-endif()
 install(TARGETS ${_hyphy3_cli_targets}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
@@ -547,10 +562,7 @@ if(HYPHY3_STANDALONE_SYMLINKS)
     # (conda prefix relocation, moved DESTDIR staging, etc.). Declared after
     # install(TARGETS) so the driver and bindir already exist; install()
     # commands run in declaration order.
-    foreach(_alias IN ITEMS
-        fel contrast-fel meme busted absrel relax fubar prime toggle forecast gard slac dfel
-        mss ohmic tree joint-align characterize walrus expcm
-    )
+    foreach(_alias IN LISTS _hyphy3_subcommand_aliases)
         install(CODE "
             file(MAKE_DIRECTORY
                 \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
@@ -559,6 +571,20 @@ if(HYPHY3_STANDALONE_SYMLINKS)
                 \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/hyphy3-${_alias}\")
         ")
     endforeach()
+endif()
+
+if(HYPHY3_BUILD_TESTS)
+    string(REPLACE ";" "," _hyphy3_subcommand_aliases_csv "${_hyphy3_subcommand_aliases}")
+    add_test(NAME StandaloneSubcommandParityTest
+        COMMAND ${CMAKE_COMMAND}
+            -DHYPHY3=$<TARGET_FILE:hyphy3>
+            -DBIN_DIR=$<TARGET_FILE_DIR:hyphy3>
+            -DEXE_EXT=${CMAKE_EXECUTABLE_SUFFIX}
+            -DSTANDALONE_SYMLINKS=${HYPHY3_STANDALONE_SYMLINKS}
+            -DSUBCOMMAND_ALIASES=${_hyphy3_subcommand_aliases_csv}
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/subcommand_parity_test
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_standalone_subcommands.cmake
+    )
 endif()
 
 # WebAssembly (Emscripten) One-Button WALRUS Engine Target

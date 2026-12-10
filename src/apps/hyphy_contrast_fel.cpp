@@ -18,17 +18,26 @@ using namespace hyphy::core;
 using namespace hyphy::analyses;
 using namespace hyphy::opt;
 
-static void print_banner() {
-    Panel::print_banner(
-        "CONTRAST-FEL",
-        "Differential Selection Between Branch Sets",
-        "Empirical Bayes Ridge Shrinkage & Hypothesis Testing Across Lineages",
-        "Citation: Mol Biol Evol (2021) 38(3):1184–1198 • v3.0.0"
-    );
+static void print_banner(bool esm_mode = false) {
+    if (esm_mode) {
+        Panel::print_banner(
+            "ESM-CONTRAST-FEL",
+            "ESM-2 Informed Differential Selection Between Branch Sets",
+            "Differential excess omega across branch sets on an ESM-2 landscape",
+            "Citation: Mol Biol Evol (2021) 38(3):1184–1198 • v3.0.0"
+        );
+    } else {
+        Panel::print_banner(
+            "CONTRAST-FEL",
+            "Differential Selection Between Branch Sets",
+            "Empirical Bayes Ridge Shrinkage & Hypothesis Testing Across Lineages",
+            "Citation: Mol Biol Evol (2021) 38(3):1184–1198 • v3.0.0"
+        );
+    }
 }
 
-static void print_usage(const char* prog) {
-    print_banner();
+static void print_usage(const char* prog, bool esm_mode = false) {
+    print_banner(esm_mode);
     std::cout << Console::bold("Usage:") << " " << prog << " [OPTIONS]\n\n"
               << Console::bold("Required arguments (choose one):") << "\n"
               << "  " << Console::brand("--alignment, -a") << " <file>  Path to codon alignment (FASTA or NEXUS)\n"
@@ -64,9 +73,9 @@ static void print_usage(const char* prog) {
               << "  " << prog << " --alignment test.nex --pvalue 0.05 --qvalue 0.10\n\n";
 }
 
-int run_contrast_fel(int argc, char* argv[]) {
+static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
     CommonCLIOptions cli;
-    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    const bool invoked_as_esm = force_esm || is_esm_subcommand(argc > 0 ? argv[0] : "");
     if (invoked_as_esm) cli.use_esm = true;
     std::string branch_specs = "auto";
     Scalar pvalue_threshold = 0.05;
@@ -91,16 +100,17 @@ int run_contrast_fel(int argc, char* argv[]) {
             qvalue_threshold = parse_probability("--qvalue", argv[++i]);
             continue;
         } else if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
+            print_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 0;
         }
 
         auto status = parse_common_cli_arg(i, argc, argv, cli);
+        if (status == CommonArgParseStatus::HelpShown) return 0;
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
         std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
-        print_usage(argv[0]);
+        print_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
     }
     if (branch_specs == "auto" && cli.branches != "All" && !cli.branches.empty()) {
@@ -109,12 +119,12 @@ int run_contrast_fel(int argc, char* argv[]) {
 
     if (cli.alignment_file.empty()) {
         std::cerr << Console::danger("Error: --alignment is required.\n\n");
-        print_usage(argv[0]);
+        print_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
     }
 
     finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_CONTRAST_FEL.json" : ".CONTRAST-FEL.json");
-    print_banner();
+    print_banner(invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
@@ -523,6 +533,14 @@ int run_contrast_fel(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+int run_contrast_fel(int argc, char* argv[]) {
+    return run_contrast_fel_impl(argc, argv, false);
+}
+
+int run_esm_contrast_fel(int argc, char* argv[]) {
+    return run_contrast_fel_impl(argc, argv, true);
 }
 
 #ifdef HYPHY3_LEGACY_STANDALONE_MAIN

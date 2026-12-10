@@ -10,12 +10,17 @@ using namespace hyphy::core;
 
 // Subcommand entry points
 int run_fel(int argc, char* argv[]);
+int run_esm_fel(int argc, char* argv[]);
 int run_contrast_fel(int argc, char* argv[]);
+int run_esm_contrast_fel(int argc, char* argv[]);
 int run_meme(int argc, char* argv[]);
+int run_esm_meme(int argc, char* argv[]);
 int run_busted(int argc, char* argv[]);
+int run_esm_busted(int argc, char* argv[]);
 int run_busted_ph(int argc, char* argv[]);
 int run_absrel(int argc, char* argv[]);
 int run_relax(int argc, char* argv[]);
+int run_esm_relax(int argc, char* argv[]);
 int run_fubar(int argc, char* argv[]);
 int run_prime(int argc, char* argv[]);
 int run_gard(int argc, char* argv[]);
@@ -115,19 +120,19 @@ static std::optional<int> try_dispatch_subcommand(const std::string& cmd, int ar
         } else if (cmd == "fel") {
             return run_fel(argc, argv);
         } else if (cmd == "esm-fel" || cmd == "esm_fel" || cmd == "ESM-FEL") {
-            return run_fel(argc, argv);
+            return run_esm_fel(argc, argv);
         } else if (cmd == "contrast-fel" || cmd == "contrast_fel" || cmd == "cfel") {
             return run_contrast_fel(argc, argv);
         } else if (cmd == "esm-contrast-fel" || cmd == "esm_contrast_fel" || cmd == "esm-cfel" || cmd == "ESM-Contrast-FEL") {
-            return run_contrast_fel(argc, argv);
+            return run_esm_contrast_fel(argc, argv);
         } else if (cmd == "meme") {
             return run_meme(argc, argv);
         } else if (cmd == "esm-meme" || cmd == "esm_meme" || cmd == "ESM-MEME") {
-            return run_meme(argc, argv);
+            return run_esm_meme(argc, argv);
         } else if (cmd == "busted") {
             return run_busted(argc, argv);
         } else if (cmd == "esm-busted" || cmd == "esm_busted" || cmd == "ESM-BUSTED" || cmd == "ESM-BUSTED-E") {
-            return run_busted(argc, argv);
+            return run_esm_busted(argc, argv);
         } else if (cmd == "busted-ph" || cmd == "busted_ph" || cmd == "BUSTED-PH") {
             return run_busted_ph(argc, argv);
         } else if (cmd == "absrel") {
@@ -135,7 +140,7 @@ static std::optional<int> try_dispatch_subcommand(const std::string& cmd, int ar
         } else if (cmd == "relax") {
             return run_relax(argc, argv);
         } else if (cmd == "esm-relax" || cmd == "esm_relax" || cmd == "ESM-RELAX") {
-            return run_relax(argc, argv);
+            return run_esm_relax(argc, argv);
         } else if (cmd == "fubar" || cmd == "FUBAR" || cmd == "fub") {
             return run_fubar(argc, argv);
         } else if (cmd == "prime" || cmd == "PRIME") {

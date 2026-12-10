@@ -616,9 +616,18 @@ inline ESMBridgeOptions make_esm_bridge_options(const CommonCLIOptions& opts) {
     return bo;
 }
 
-inline bool is_esm_subcommand(const char* prog) {
-    if (!prog) return false;
+inline std::string invoked_command_label(const char* prog) {
+    if (!prog) return {};
     std::string s(prog);
+    const auto space = s.find(' ');
+    const std::string head = (space == std::string::npos) ? s : s.substr(0, space);
+    const auto sep = head.find_last_of("/\\");
+    const std::string base = (sep == std::string::npos) ? head : head.substr(sep + 1);
+    return (space == std::string::npos) ? base : (base + s.substr(space));
+}
+
+inline bool is_esm_subcommand(const char* prog) {
+    std::string s = invoked_command_label(prog);
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s.find("esm-busted") != std::string::npos || s.find("esm_busted") != std::string::npos ||

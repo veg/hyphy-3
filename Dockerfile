@@ -34,10 +34,12 @@ RUN cmake -S /src -B /build -G Ninja \
         hyphy3-contrast-fel \
         hyphy3-meme \
         hyphy3-busted \
+        hyphy3-busted-ph \
         hyphy3-absrel \
         hyphy3-relax \
         hyphy3-fubar \
         hyphy3-prime \
+        hyphy3-toggle \
         hyphy3-forecast \
         hyphy3-gard \
         hyphy3-slac \
@@ -49,6 +51,12 @@ RUN cmake -S /src -B /build -G Ninja \
         hyphy3-characterize \
         hyphy3-walrus \
         hyphy3-expcm \
+        hyphy3-esm-busted \
+        hyphy3-esm-fel \
+        hyphy3-esm-meme \
+        hyphy3-esm-relax \
+        hyphy3-esm-contrast-fel \
+        hyphy3-report \
     && strip /build/hyphy3 /build/hyphy3-*
 
 # ==============================================================================

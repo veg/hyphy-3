@@ -18,17 +18,26 @@ using namespace hyphy::core;
 using namespace hyphy::analyses;
 using namespace hyphy::opt;
 
-static void print_banner() {
-    Panel::print_banner(
-        "FEL",
-        "Fixed Effects Likelihood",
-        "Site-level test for diversifying and purifying selection",
-        "Citation: Not So Different After All (2005) MBE 22:1208 • v3.0.0"
-    );
+static void print_banner(bool esm_mode = false) {
+    if (esm_mode) {
+        Panel::print_banner(
+            "ESM-FEL",
+            "ESM-2 Informed Fixed Effects Likelihood",
+            "Site-level test for excess diversifying and hyper-purifying selection",
+            "Citation: Not So Different After All (2005) MBE 22:1208 • v3.0.0"
+        );
+    } else {
+        Panel::print_banner(
+            "FEL",
+            "Fixed Effects Likelihood",
+            "Site-level test for diversifying and purifying selection",
+            "Citation: Not So Different After All (2005) MBE 22:1208 • v3.0.0"
+        );
+    }
 }
 
-static void print_usage(const char* prog) {
-    print_banner();
+static void print_usage(const char* prog, bool esm_mode = false) {
+    print_banner(esm_mode);
     std::cout << Console::bold("Usage:") << " " << prog << " [OPTIONS]\n\n"
               << Console::bold("Required arguments:") << "\n"
               << "  " << Console::brand("--alignment") << " <file>   Path to codon alignment (FASTA or NEXUS)\n\n"
@@ -64,9 +73,9 @@ static void print_usage(const char* prog) {
               << "  " << prog << " --alignment tests/data/COXI.nex --code Vertebrate-mtDNA --legacy-json\n\n";
 }
 
-int run_fel(int argc, char* argv[]) {
+static int run_fel_impl(int argc, char* argv[], bool force_esm) {
     CommonCLIOptions opts;
-    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    const bool invoked_as_esm = force_esm || is_esm_subcommand(argc > 0 ? argv[0] : "");
     if (invoked_as_esm) opts.use_esm = true;
     bool srv_enabled = true;
 
@@ -97,23 +106,23 @@ int run_fel(int argc, char* argv[]) {
         } else if (arg == "--no-srv") {
             srv_enabled = false;
         } else if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
+            print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 0;
         } else {
             std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
-            print_usage(argv[0]);
+            print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 1;
         }
     }
 
     if (opts.alignment_file.empty()) {
         std::cerr << Console::danger("Error: --alignment is required.\n\n");
-        print_usage(argv[0]);
+        print_usage(argv[0], invoked_as_esm || opts.use_esm);
         return 1;
     }
 
     finalize_common_cli_options(opts, invoked_as_esm ? ".ESM_FEL.json" : ".FEL.json");
-    print_banner();
+    print_banner(invoked_as_esm || opts.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
@@ -531,6 +540,14 @@ int run_fel(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+int run_fel(int argc, char* argv[]) {
+    return run_fel_impl(argc, argv, false);
+}
+
+int run_esm_fel(int argc, char* argv[]) {
+    return run_fel_impl(argc, argv, true);
 }
 
 #ifdef HYPHY3_LEGACY_STANDALONE_MAIN

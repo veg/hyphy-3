@@ -18,17 +18,26 @@ using namespace hyphy::core;
 using namespace hyphy::analyses;
 using namespace hyphy::opt;
 
-static void print_banner() {
-    Panel::print_banner(
-        "MEME",
-        "Mixed Effects Model of Evolution",
-        "Detecting individual sites subject to episodic diversifying selection",
-        "Citation: PLoS Genet 8(7): e1002764 (2012) • v3.0.0"
-    );
+static void print_banner(bool esm_mode = false) {
+    if (esm_mode) {
+        Panel::print_banner(
+            "ESM-MEME",
+            "Matched-Landscape ESM-2 Mixed Effects Model of Evolution",
+            "Episodic diversifying selection preserving ESM-2 stationary preferences",
+            "Citation: PLoS Genet 8(7): e1002764 (2012) • v3.0.0"
+        );
+    } else {
+        Panel::print_banner(
+            "MEME",
+            "Mixed Effects Model of Evolution",
+            "Detecting individual sites subject to episodic diversifying selection",
+            "Citation: PLoS Genet 8(7): e1002764 (2012) • v3.0.0"
+        );
+    }
 }
 
-static void print_usage(const char* prog) {
-    print_banner();
+static void print_usage(const char* prog, bool esm_mode = false) {
+    print_banner(esm_mode);
     std::cout << Console::bold("Usage:") << " " << prog << " [OPTIONS]\n\n"
               << Console::bold("Required arguments:") << "\n"
               << "  " << Console::brand("--alignment") << " <file>   Path to codon alignment (FASTA or NEXUS)\n\n"
@@ -67,14 +76,18 @@ static void print_usage(const char* prog) {
               << "  " << prog << " --alignment tests/data/adh.nex --threads 8 --legacy-json\n\n";
 }
 
-int run_meme(int argc, char* argv[]) {
+static int run_meme_impl(int argc, char* argv[], bool force_esm) {
     CommonCLIOptions opts;
-    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    const bool invoked_as_esm = force_esm || is_esm_subcommand(argc > 0 ? argv[0] : "");
     if (invoked_as_esm) opts.use_esm = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (parse_common_cli_arg(i, argc, argv, opts)) {
+        auto status = parse_common_cli_arg(i, argc, argv, opts);
+        if (status == CommonArgResult::HelpShown) {
+            return 0;
+        }
+        if (status) {
             if (opts.has_error) {
                 return 1;
             }
@@ -121,23 +134,23 @@ int run_meme(int argc, char* argv[]) {
                 return 1;
             }
         } else if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
+            print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 0;
         } else {
             std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
-            print_usage(argv[0]);
+            print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 1;
         }
     }
 
     if (opts.alignment_file.empty()) {
         std::cerr << Console::danger("Error: --alignment is required.\n\n");
-        print_usage(argv[0]);
+        print_usage(argv[0], invoked_as_esm || opts.use_esm);
         return 1;
     }
 
     finalize_common_cli_options(opts, invoked_as_esm ? ".ESM_MEME.json" : ".MEME.json");
-    print_banner();
+    print_banner(invoked_as_esm || opts.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
@@ -460,6 +473,14 @@ int run_meme(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+int run_meme(int argc, char* argv[]) {
+    return run_meme_impl(argc, argv, false);
+}
+
+int run_esm_meme(int argc, char* argv[]) {
+    return run_meme_impl(argc, argv, true);
 }
 
 #ifdef HYPHY3_LEGACY_STANDALONE_MAIN

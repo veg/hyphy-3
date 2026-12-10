@@ -26,6 +26,9 @@ int run_report(int argc, char* argv[]) {
         if (arg == "--help" || arg == "-h") {
             print_report_usage(argv[0]);
             return 0;
+        } else if (arg == "--version" || arg == "-v") {
+            std::cout << "HyPhy 3 v" HYPHY3_VERSION " (commit: " HYPHY3_GIT_COMMIT ", build: " HYPHY3_BUILD_TYPE ")\n";
+            return 0;
         } else if (arg == "--html" && i + 1 < argc) {
             html_file = argv[++i];
         } else if (!arg.empty() && arg[0] != '-' && json_file.empty()) {

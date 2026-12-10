@@ -18,8 +18,15 @@ using namespace hyphy::core;
 using namespace hyphy::analyses;
 using namespace hyphy::opt;
 
-static void print_banner(bool ph_mode = false) {
-    if (ph_mode) {
+static void print_banner(bool ph_mode = false, bool esm_mode = false) {
+    if (esm_mode) {
+        Panel::print_banner(
+            "ESM-BUSTED",
+            "ESM-2 Informed Branch-site Unrestricted Statistical Test",
+            "Gene-wide adaptive escape vs. protein language model landscape constraints",
+            "Citation: Mol Biol Evol. 32: 1365-1371 (2015) • v3.0.0"
+        );
+    } else if (ph_mode) {
         Panel::print_banner(
             "BUSTED-PH",
             "Branch-site Unrestricted Statistical Test • Phenotype",
@@ -36,8 +43,8 @@ static void print_banner(bool ph_mode = false) {
     }
 }
 
-static void print_usage(const char* prog, bool ph_mode = false) {
-    print_banner(ph_mode);
+static void print_usage(const char* prog, bool ph_mode = false, bool esm_mode = false) {
+    print_banner(ph_mode, esm_mode);
     std::cout << Console::bold("Usage:") << " " << prog << " [OPTIONS]\n\n"
               << Console::bold("Required arguments:") << "\n"
               << "  " << Console::brand("--alignment") << " <file>   Path to codon alignment (FASTA or NEXUS)\n\n"
@@ -82,20 +89,18 @@ static void print_usage(const char* prog, bool ph_mode = false) {
               << "  " << prog << " --alignment tests/data/adh.nex --auto --threads 8\n\n";
 }
 
-int run_busted(int argc, char* argv[]) {
+static int run_busted_impl(int argc, char* argv[], bool force_esm) {
     CommonCLIOptions cli;
     BUSTEDSettings settings;
-    const bool invoked_as_esm = is_esm_subcommand(argc > 0 ? argv[0] : "");
+    const bool invoked_as_esm = force_esm || is_esm_subcommand(argc > 0 ? argv[0] : "");
     if (invoked_as_esm) cli.use_esm = true;
     bool esm_escape_mode = true;
 
-    std::string prog_str = (argc > 0 && argv[0]) ? argv[0] : "hyphy3 busted";
-    std::string prog_lower = prog_str;
+    std::string prog_lower = invoked_command_label(argc > 0 ? argv[0] : "hyphy3 busted");
     std::transform(prog_lower.begin(), prog_lower.end(), prog_lower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (prog_lower.find("busted-ph") != std::string::npos ||
-        prog_lower.find("busted_ph") != std::string::npos ||
-        prog_lower.find("--phenotype") != std::string::npos) {
+        prog_lower.find("busted_ph") != std::string::npos) {
         settings.phenotype_mode = true;
     }
 
@@ -108,6 +113,7 @@ int run_busted(int argc, char* argv[]) {
             continue;
         }
         auto status = parse_common_cli_arg(i, argc, argv, cli);
+        if (status == CommonArgParseStatus::HelpShown) return 0;
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
@@ -164,11 +170,11 @@ int run_busted(int argc, char* argv[]) {
         } else if (arg == "--escape") {
             esm_escape_mode = true;
         } else if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0], settings.phenotype_mode);
+            print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
             return 0;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
-            print_usage(argv[0], settings.phenotype_mode);
+            print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
             return 1;
         }
     }
@@ -181,14 +187,14 @@ int run_busted(int argc, char* argv[]) {
 
     if (cli.alignment_file.empty()) {
         std::cerr << "Error: --alignment is required.\n\n";
-        print_usage(argv[0], settings.phenotype_mode);
+        print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
         return 1;
     }
 
     finalize_common_cli_options(
         cli, invoked_as_esm ? ".ESM_BUSTED.json" : (settings.phenotype_mode ? ".BUSTED-PH.json" : ".BUSTED.json")
     );
-    print_banner(settings.phenotype_mode);
+    print_banner(settings.phenotype_mode, invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
@@ -631,10 +637,18 @@ int run_busted(int argc, char* argv[]) {
     return 0;
 }
 
+int run_busted(int argc, char* argv[]) {
+    return run_busted_impl(argc, argv, false);
+}
+
+int run_esm_busted(int argc, char* argv[]) {
+    return run_busted_impl(argc, argv, true);
+}
+
 int run_busted_ph(int argc, char* argv[]) {
     std::vector<char*> args;
     std::string prog = (argc > 0 && argv[0]) ? std::string(argv[0]) : "hyphy3 busted-ph";
-    std::string prog_lower = prog;
+    std::string prog_lower = invoked_command_label(prog.c_str());
     std::transform(prog_lower.begin(), prog_lower.end(), prog_lower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (prog_lower.find("busted-ph") == std::string::npos && prog_lower.find("busted_ph") == std::string::npos) {

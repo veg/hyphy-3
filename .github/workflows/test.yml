@@ -123,15 +123,14 @@ jobs:
       - name: Install and verify symlinks
         run: |
           cmake --install build --prefix "$PWD/stage"
-          for name in fel meme busted absrel relax fubar prime forecast gard slac dfel \
-                      contrast-fel mss ohmic tree joint-align characterize walrus expcm; do
+          for name in walrus characterize fel contrast-fel meme busted busted-ph absrel relax \
+                      fubar prime toggle forecast gard slac dfel mss ohmic tree joint-align \
+                      expcm esm-busted esm-fel esm-meme esm-relax esm-contrast-fel report; do
             link="stage/bin/hyphy3-$name"
             test -L "$link" || { echo "FAIL: $link is not a symlink"; exit 1; }
+            test "$(readlink "$link")" = "hyphy3" || { echo "FAIL: $link -> $(readlink "$link")"; exit 1; }
+            "$link" --help >/dev/null || { echo "FAIL: $link --help exited non-zero"; exit 1; }
           done
-          # Dispatch through the alias: standalone name must reach run_fel.
-          stage/bin/hyphy3-fel --help >/dev/null
-          stage/bin/hyphy3-walrus --help >/dev/null
-          test "$(readlink stage/bin/hyphy3-fel)" = "hyphy3"
 
   deep:
     if: >-
