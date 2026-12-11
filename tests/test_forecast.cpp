@@ -852,3 +852,199 @@ TEST_CASE("FORECAST: Fast vs Exact Parity on cd2.fna, adh.fna, and 115-taxon adh
         CHECK(corr_lp > 0.97);
     }
 }
+
+TEST_CASE("FORECAST: Flux-Normalized S-PRIME Psi Scale Invariance (#48)") {
+    std::string aln_path = resolve_test_path("benchmarks/data/cd2.fna");
+    std::string tree_path = resolve_test_path("benchmarks/data/cd2.nwk");
+
+    Alignment aln = Alignment::from_fasta(aln_path);
+    Tree tree = Tree::from_newick_file(tree_path);
+
+    const auto& code = *(aln.code ? aln.code : GeneticCode::universal());
+    const int S = code.num_sense_codons;
+    const size_t L = aln.num_codons;
+    const size_t num_patterns = aln.patterns.size();
+    REQUIRE(num_patterns >= 3);
+
+    std::vector<AminoAcidProperty> props = PropertyDatabase::get_predefined_properties("3PROP");
+    const size_t K = props.size();
+    std::vector<Matrix> prop_diffs(K, Matrix::Zero(S, S));
+    for (size_t k = 0; k < K; ++k) {
+        for (int u = 0; u < S; ++u) {
+            const int au = aa_char_to_index(code.sense_codon_aa[u]);
+            for (int v = 0; v < S; ++v) {
+                const int av = aa_char_to_index(code.sense_codon_aa[v]);
+                if (au >= 0 && av >= 0) {
+                    prop_diffs[k](u, v) = std::abs(props[k].z_scores[au] - props[k].z_scores[av]);
+                }
+            }
+        }
+    }
+
+    GTRParameters gtr;
+    const auto flux_norm = ForecastAnalyzer::NsFluxNormalizer::build(
+        code, gtr, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, K
+    );
+
+    const std::vector<Scalar> g_lams = {0.4, -0.3, 0.2};
+    const Scalar raw_global_omega = 0.50;
+    const Scalar psi_bar_glob = flux_norm.psi_bar(g_lams, prop_diffs, 8.0);
+    const Scalar expected_glob_flux = raw_global_omega * psi_bar_glob;
+
+    const std::vector<Scalar> lam_neg = {-10.0, -10.0, -10.0};
+    const std::vector<Scalar> lam_pos = {10.0, 10.0, 10.0};
+    const Scalar psi_bar_neg = flux_norm.psi_bar(lam_neg, prop_diffs, 8.0);
+    const Scalar psi_bar_pos = flux_norm.psi_bar(lam_pos, prop_diffs, 8.0);
+    REQUIRE(psi_bar_neg > 50.0);
+    REQUIRE(psi_bar_pos < 0.05);
+
+    const Scalar alpha_neg = 0.50;
+    const Scalar dN_neg = 0.30;
+    const Scalar beta_raw_neg = dN_neg / psi_bar_neg;
+
+    const Scalar alpha_pos = 1.00;
+    const Scalar dN_pos = 0.15;
+    const Scalar beta_raw_pos = dN_pos / psi_bar_pos;
+    REQUIRE(beta_raw_pos > 10.0);
+
+    const size_t s_neg = aln.patterns[0].sites.at(0);
+    const size_t s_pos = aln.patterns[1].sites.at(0);
+    const size_t s_fel = aln.patterns[2].sites.at(0);
+
+    std::vector<ForecastAnalyzer::PatternSiteStats> site_stats(L);
+    for (size_t site : aln.patterns[0].sites) {
+        site_stats[site].alpha = alpha_neg;
+        site_stats[site].beta = beta_raw_neg;
+        site_stats[site].lambdas = lam_neg;
+    }
+    for (size_t site : aln.patterns[1].sites) {
+        site_stats[site].alpha = alpha_pos;
+        site_stats[site].beta = beta_raw_pos;
+        site_stats[site].lambdas = lam_pos;
+    }
+    for (size_t site : aln.patterns[2].sites) {
+        site_stats[site].alpha = 1.00;
+        site_stats[site].beta = 1e-4;
+        site_stats[site].beta_is_fel_flux = true;
+        site_stats[site].lambdas = g_lams;
+    }
+    for (size_t p = 3; p < num_patterns; ++p) {
+        for (size_t site : aln.patterns[p].sites) {
+            site_stats[site].alpha = 1.0;
+            site_stats[site].beta = 0.5;
+            site_stats[site].lambdas = {0.0, 0.0, 0.0};
+        }
+    }
+
+    std::vector<Scalar> q_vals(L, 0.5);
+    std::vector<Vector> pat_anc_cod(num_patterns, aln.codon_frequencies_f3x4);
+    std::array<Scalar, 20> uniform_aa{};
+    uniform_aa.fill(0.05);
+    std::vector<std::array<Scalar, 20>> pat_anc_aa(num_patterns, uniform_aa);
+    std::vector<int> pat_root_cod(num_patterns, 0);
+
+    const Matrix syn_mat = Matrix::Ones(S, S);
+
+    ForecastSettings fs_prior;
+    fs_prior.branches = "Internal";
+    fs_prior.property_set = "3PROP";
+    fs_prior.syn_model = "None";
+    fs_prior.ancestral_exponent = 0.0;
+    fs_prior.rate_prior_weight = 0.02;
+    fs_prior.omega_prior_weight = 0.05;
+    fs_prior.horizon = 0.05;
+    fs_prior.reference_taxon = aln.taxon_names[0];
+
+    ForecastResult res_prior = ForecastAnalyzer::assemble_forecast_outputs(
+        tree, aln, fs_prior, "Internal", "MG94", "residence_time", "exact",
+        aln.num_taxa, aln.num_taxa, 0, fs_prior.reference_taxon,
+        gtr, -100.0, -100.0, 200.0, raw_global_omega, g_lams, props, prop_diffs, syn_mat,
+        0.0, 0.0, 0.0, 1.0, 1, {"NEUTRAL"}, {1.0},
+        site_stats, q_vals, pat_anc_cod, pat_anc_aa, pat_root_cod
+    );
+
+    ForecastSettings fs_noprior = fs_prior;
+    fs_noprior.rate_prior_weight = 1e-6;
+    fs_noprior.omega_prior_weight = 1e-6;
+
+    ForecastResult res_noprior = ForecastAnalyzer::assemble_forecast_outputs(
+        tree, aln, fs_noprior, "Internal", "MG94", "residence_time", "exact",
+        aln.num_taxa, aln.num_taxa, 0, fs_noprior.reference_taxon,
+        gtr, -100.0, -100.0, 200.0, raw_global_omega, g_lams, props, prop_diffs, syn_mat,
+        0.0, 0.0, 0.0, 1.0, 1, {"NEUTRAL"}, {1.0},
+        site_stats, q_vals, pat_anc_cod, pat_anc_aa, pat_root_cod
+    );
+
+    CHECK(res_prior.global_omega == doctest::Approx(expected_glob_flux).epsilon(1e-10));
+
+    // 1. Extreme negative lambda: beta stays at true physical dN, omega stays near ~0.59,
+    // no generator rate blowup (+30) or horizon saturation, and no +2..+5 nat DMS prior distortion.
+    CHECK(res_prior.site_results[s_neg].beta == doctest::Approx(dN_neg).epsilon(1e-10));
+    const Scalar expected_omega_neg = (dN_neg + 0.05 * expected_glob_flux) / (alpha_neg + 0.05);
+    CHECK(res_prior.site_results[s_neg].effective_omega == doctest::Approx(expected_omega_neg).epsilon(1e-10));
+    CHECK(res_prior.codon_rate_matrix.row(static_cast<Eigen::Index>(s_neg)).maxCoeff() < 5.0);
+    CHECK(res_prior.site_results[s_neg].expected_substitutions_horizon < 0.25);
+
+    const Scalar dms_prior_shift_neg =
+        (res_prior.aa_dms_matrix.row(static_cast<Eigen::Index>(s_neg)) -
+         res_noprior.aa_dms_matrix.row(static_cast<Eigen::Index>(s_neg))).cwiseAbs().maxCoeff();
+    CHECK(dms_prior_shift_neg < 0.05);
+
+    const int focal_aa_neg = aa_char_to_index(res_noprior.site_results[s_neg].focal_aa);
+    REQUIRE(focal_aa_neg >= 0);
+    for (int b = 0; b < 20; ++b) {
+        if (b == focal_aa_neg) {
+            CHECK(res_noprior.aa_dms_matrix(static_cast<Eigen::Index>(s_neg), b) == doctest::Approx(0.0).epsilon(1e-12));
+            continue;
+        }
+        Scalar eta = 0.0;
+        for (size_t k = 0; k < K; ++k) {
+            eta += lam_neg[k] * std::abs(props[k].z_scores[focal_aa_neg] - props[k].z_scores[b]);
+        }
+        const Scalar log_psi = -8.0 * std::tanh(eta / 8.0);
+        const Scalar analytical = std::log(beta_raw_neg / alpha_neg) + log_psi;
+        CHECK(res_noprior.aa_dms_matrix(static_cast<Eigen::Index>(s_neg), b) == doctest::Approx(analytical).epsilon(1e-4));
+    }
+
+    // 2. Extreme positive lambda: beta recovers physical dN (0.15) instead of >50, omega < 0.25.
+    CHECK(res_prior.site_results[s_pos].beta == doctest::Approx(dN_pos).epsilon(1e-10));
+    CHECK(res_prior.site_results[s_pos].effective_omega < 0.25);
+
+    const int focal_aa_pos = aa_char_to_index(res_noprior.site_results[s_pos].focal_aa);
+    REQUIRE(focal_aa_pos >= 0);
+    for (int b = 0; b < 20; ++b) {
+        if (b == focal_aa_pos) {
+            CHECK(res_noprior.aa_dms_matrix(static_cast<Eigen::Index>(s_pos), b) == doctest::Approx(0.0).epsilon(1e-12));
+            continue;
+        }
+        Scalar eta = 0.0;
+        for (size_t k = 0; k < K; ++k) {
+            eta += lam_pos[k] * std::abs(props[k].z_scores[focal_aa_pos] - props[k].z_scores[b]);
+        }
+        const Scalar log_psi = -8.0 * std::tanh(eta / 8.0);
+        const Scalar analytical = std::log(beta_raw_pos / alpha_pos) + log_psi;
+        CHECK(res_noprior.aa_dms_matrix(static_cast<Eigen::Index>(s_pos), b) == doctest::Approx(analytical).epsilon(1e-4));
+    }
+
+    // 3. FEL-skipped boundary site retains its neutral FEL flux beta without multiplying by psi_bar(g_lams).
+    CHECK(res_prior.site_results[s_fel].beta == doctest::Approx(1e-4).epsilon(1e-12));
+
+    // 4. build_reversible_site_codon_model preserves detailed balance with normalized psi_tilde.
+    Matrix Q_neg, P_neg;
+    Vector pi_neg;
+    std::array<Scalar, 20> ones_phi{};
+    ones_phi.fill(1.0);
+    ForecastAnalyzer::build_reversible_site_codon_model(
+        S, code, gtr, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4,
+        syn_mat, prop_diffs, alpha_neg, dN_neg, lam_neg, ones_phi, 8.0, 0.05,
+        Q_neg, pi_neg, P_neg
+    );
+    Scalar max_db_err = 0.0;
+    for (int u = 0; u < S; ++u) {
+        CHECK(std::abs(Q_neg.row(u).sum()) < 1e-12);
+        for (int v = 0; v < S; ++v) {
+            max_db_err = std::max(max_db_err, std::abs(pi_neg(u) * Q_neg(u, v) - pi_neg(v) * Q_neg(v, u)));
+        }
+    }
+    CHECK(max_db_err < 1e-13);
+}

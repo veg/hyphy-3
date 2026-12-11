@@ -215,6 +215,95 @@ public:
         return ForecastAnalyzer(std::move(t), std::move(a), std::move(s));
     }
 
+    struct NsFluxEdge {
+        int u = 0;
+        int v = 0;
+        Scalar weight = 0.0;
+    };
+
+    struct NsFluxNormalizer {
+        std::vector<NsFluxEdge> edges;
+        Scalar total_weight = 0.0;
+        size_t K = 0;
+
+        static NsFluxNormalizer build(
+            const GeneticCode& code,
+            const GTRParameters& gtr_rates,
+            const Eigen::Matrix<Scalar, 3, 4>& pos_nuc_freqs,
+            const Vector& f3x4_codon_freqs,
+            size_t num_props
+        ) {
+            NsFluxNormalizer norm;
+            norm.K = num_props;
+            const int S = code.num_sense_codons;
+            Vector pi(S);
+            Scalar pi_sum = 0.0;
+            for (int u = 0; u < S; ++u) {
+                pi(u) = std::max<Scalar>(f3x4_codon_freqs(u), 1e-12);
+                pi_sum += pi(u);
+            }
+            if (pi_sum > 0.0) {
+                pi /= pi_sum;
+            } else {
+                pi.setConstant(1.0 / static_cast<Scalar>(S));
+            }
+            const Scalar r_nuc[4][4] = {
+                {0.0, gtr_rates.theta_AC, 1.0, gtr_rates.theta_AT},
+                {gtr_rates.theta_AC, 0.0, gtr_rates.theta_CG, gtr_rates.theta_CT},
+                {1.0, gtr_rates.theta_CG, 0.0, gtr_rates.theta_GT},
+                {gtr_rates.theta_AT, gtr_rates.theta_CT, gtr_rates.theta_GT, 0.0}
+            };
+            norm.edges.reserve(static_cast<size_t>(S * 9));
+            for (int u = 0; u < S; ++u) {
+                for (int v = 0; v < S; ++v) {
+                    if (u == v) continue;
+                    const auto& diff = code.diff_matrix[u][v];
+                    if (diff.num_diffs != 1 || diff.synonymous) continue;
+                    const Scalar q_uv = r_nuc[diff.diff_from[0]][diff.diff_to[0]] *
+                                        pos_nuc_freqs(diff.diff_pos[0], diff.diff_to[0]);
+                    const Scalar w = pi(u) * q_uv;
+                    if (w > 0.0) {
+                        norm.edges.push_back({u, v, w});
+                        norm.total_weight += w;
+                    }
+                }
+            }
+            return norm;
+        }
+
+        Scalar psi_bar(
+            const std::vector<Scalar>& lambdas,
+            const std::vector<Matrix>& codon_prop_diffs,
+            Scalar max_bound
+        ) const {
+            if (total_weight <= 1e-15 || K == 0 || lambdas.empty() || codon_prop_diffs.size() < K) {
+                return 1.0;
+            }
+            const Scalar mb = std::max<Scalar>(max_bound, 1e-6);
+            const size_t n_lam = std::min(K, lambdas.size());
+            bool all_zero = true;
+            for (size_t k = 0; k < n_lam; ++k) {
+                if (std::abs(lambdas[k]) > 1e-15) {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if (all_zero) return 1.0;
+
+            Scalar num = 0.0;
+            for (const auto& e : edges) {
+                Scalar eta = 0.0;
+                for (size_t k = 0; k < n_lam; ++k) {
+                    eta += lambdas[k] * codon_prop_diffs[k](e.u, e.v);
+                }
+                const Scalar psi = std::exp(-mb * std::tanh(eta / mb));
+                num += e.weight * psi;
+            }
+            const Scalar val = num / total_weight;
+            return (std::isfinite(val) && val > 1e-15) ? val : 1.0;
+        }
+    };
+
     // Build exact reversible site-specific S x S codon generator Q_j, stationary distribution pi_star,
     // and finite-horizon transition probability matrix P_horizon = exp(Q_j * tau).
     static void build_reversible_site_codon_model(
@@ -235,7 +324,10 @@ public:
         Vector& out_pi_star,
         Matrix& out_P_horizon
     ) {
-        const size_t K = site_lambdas.size();
+        const size_t K = std::min(site_lambdas.size(), codon_prop_diffs.size());
+        const Scalar psi_bar = NsFluxNormalizer::build(
+            code, gtr, pos_nuc_freqs, f3x4_codon_freqs, K
+        ).psi_bar(site_lambdas, codon_prop_diffs, max_bound);
 
         // 1. Exact closed-form stationary distribution pi_j^*(u) proportional to pi_F3x4(u) * phi_aa[AA(u)]
         out_pi_star.resize(S);
@@ -297,8 +389,9 @@ public:
                     }
                     Scalar eta_eff = max_bound * std::tanh(eta / max_bound);
                     Scalar psi = std::exp(-eta_eff);
+                    Scalar psi_tilde = psi / psi_bar;
                     Scalar dir_tilt = std::sqrt(phi_v / phi_u);
-                    rate_mod = beta_gen * psi * dir_tilt;
+                    rate_mod = beta_gen * psi_tilde * dir_tilt;
                 }
 
                 out_Q(u, v) = rate_mod * nuc_rate * target_nuc_freq;
@@ -344,6 +437,7 @@ public:
         Scalar beta_bg = 0.0;
         Scalar omnibus_lrt = 0.0;
         Scalar omnibus_p_value = 1.0;
+        bool beta_is_fel_flux = false;
         std::vector<Scalar> lambdas;
     };
 
@@ -971,7 +1065,8 @@ public:
         const std::string& eff_anc_weighting,
         std::vector<Vector>& pat_anc_codon_probs,
         std::vector<std::array<Scalar, 20>>& pat_anc_aa_probs,
-        std::vector<int>& pat_root_codon
+        std::vector<int>& pat_root_codon,
+        const std::vector<Scalar>* global_lambdas_opt = nullptr
     ) {
         const auto& code = *(waln.code ? waln.code : GeneticCode::universal());
         const int S = code.num_sense_codons;
@@ -984,6 +1079,14 @@ public:
         const std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(wtree, waln);
         const std::vector<Scalar> node_anc_weights = compute_node_anc_weights(
             wtree, is_test_branch, has_bg, eff_anc_weighting
+        );
+        const NsFluxNormalizer flux_norm = NsFluxNormalizer::build(
+            code, gtr_rates, waln.pos_nuc_frequencies, waln.codon_frequencies_f3x4, K
+        );
+        const Scalar global_omega_flux = global_omega * (
+            (global_lambdas_opt != nullptr)
+                ? flux_norm.psi_bar(*global_lambdas_opt, codon_prop_diffs, max_bound)
+                : 1.0
         );
 
         std::vector<size_t> pattern_rep_site(num_patterns, 0);
@@ -1020,9 +1123,9 @@ public:
         Vector pi_invariant;
         if (has_invariant_pat) {
             std::vector<Scalar> z_lams(K, 0.0);
-            if (!pm_inv.update_from_template(1e-4, 1e-4 * global_omega, z_lams, prime_tpl, max_bound)) {
+            if (!pm_inv.update_from_template(1e-4, 1e-4 * global_omega_flux, z_lams, prime_tpl, max_bound)) {
                 pm_inv.update(
-                    1e-4, 1e-4 * global_omega, z_lams, codon_prop_diffs,
+                    1e-4, 1e-4 * global_omega_flux, z_lams, codon_prop_diffs,
                     gtr_rates, waln.pos_nuc_frequencies, waln.codon_frequencies_f3x4,
                     code, max_bound
                 );
@@ -1082,13 +1185,15 @@ public:
                     test_pm_ptr = &pm_inv;
                     root_pi_ptr = &pi_invariant;
                 } else {
-                    const Scalar a_pat = std::max<Scalar>(psr.alpha, 1e-4);
-                    const Scalar b_pat = std::max<Scalar>(psr.beta, 1e-4 * global_omega);
-                    const Scalar b_bg_pat = std::max<Scalar>(psr.beta_bg, 1e-4 * global_omega);
                     std::fill(lams_pat.begin(), lams_pat.end(), 0.0);
                     for (size_t k = 0; k < K && k < psr.lambdas.size(); ++k) {
                         lams_pat[k] = psr.lambdas[k];
                     }
+                    const Scalar psi_bar_pat = flux_norm.psi_bar(lams_pat, codon_prop_diffs, max_bound);
+                    const Scalar beta_flux_pat = psr.beta_is_fel_flux ? psr.beta : (psr.beta * psi_bar_pat);
+                    const Scalar a_pat = std::max<Scalar>(psr.alpha, 1e-4);
+                    const Scalar b_pat = std::max<Scalar>(beta_flux_pat, 1e-4 * global_omega_flux) / psi_bar_pat;
+                    const Scalar b_bg_pat = std::max<Scalar>(psr.beta_bg, 1e-4 * global_omega_flux);
 
                     if (!pm_pat.update_from_template(a_pat, b_pat, lams_pat, prime_tpl, max_bound)) {
                         pm_pat.update(
@@ -1375,6 +1480,12 @@ public:
         const Scalar base_scale = std::max<Scalar>(pm_global.scale_factor, 1e-6);
         const Scalar horizon_tau = std::max<Scalar>(settings.horizon, 0.0) / base_scale;
 
+        const NsFluxNormalizer flux_norm = NsFluxNormalizer::build(
+            code, gtr_rates, waln.pos_nuc_frequencies, waln.codon_frequencies_f3x4, K
+        );
+        const Scalar psi_bar_global = flux_norm.psi_bar(global_lambdas, codon_prop_diffs, settings.max_bound);
+        const Scalar global_omega_flux = global_omega * psi_bar_global;
+
         std::array<Scalar, 20> f3x4_aa_freqs{};
         build_f3x4_aa_freqs(S, code, waln, f3x4_aa_freqs);
 
@@ -1412,7 +1523,7 @@ public:
         out.gtr_log_l = gtr_log_l;
         out.prime_global_log_l = prime_global_log_l;
         out.prime_global_aicc = prime_global_aicc;
-        out.global_omega = global_omega;
+        out.global_omega = global_omega_flux;
         out.global_lambdas = global_lambdas;
 
         out.mss_baseline_log_l = mss_base_ll;
@@ -1494,6 +1605,7 @@ public:
             std::array<Scalar, 20> pi_aa_star{};
             Scalar H_aa = 0.0;
             Scalar N_eff = 1.0;
+            Scalar psi_bar = 1.0;
             int default_focal_cod = 0;
             Vector default_P_row;
         };
@@ -1547,8 +1659,11 @@ public:
                 for (size_t k = 0; k < K && k < psr.lambdas.size(); ++k) {
                     lams_p[k] = psr.lambdas[k];
                 }
+                const Scalar psi_bar = flux_norm.psi_bar(lams_p, codon_prop_diffs, settings.max_bound);
+                pm.psi_bar = psi_bar;
+                const Scalar beta_flux_p = psr.beta_is_fel_flux ? psr.beta : (psr.beta * psi_bar);
                 const Scalar alpha_gen = psr.alpha + eps_rate;
-                const Scalar beta_gen = psr.beta + eps_rate * global_omega;
+                const Scalar beta_gen = beta_flux_p + eps_rate * global_omega_flux;
 
                 pm.Q_pat.setZero(S, S);
                 for (const auto& e : f_syn_edges) {
@@ -1565,8 +1680,9 @@ public:
                     }
                     const Scalar eta_eff = settings.max_bound * std::tanh(eta / settings.max_bound);
                     const Scalar psi = std::exp(-eta_eff);
+                    const Scalar psi_tilde = psi / psi_bar;
                     const Scalar dir_tilt = std::sqrt(phi_v / phi_u);
-                    const Scalar qval = beta_gen * psi * dir_tilt * e.base_rate;
+                    const Scalar qval = beta_gen * psi_tilde * dir_tilt * e.base_rate;
                     pm.Q_pat(e.u, e.v) = qval;
                     pm.Q_pat(e.u, e.u) -= qval;
                 }
@@ -1637,16 +1753,18 @@ public:
                 const auto& psr = site_stats[site];
                 const auto& pm = pat_models[p_idx];
 
+                const Scalar beta_flux = psr.beta_is_fel_flux ? psr.beta : (psr.beta * pm.psi_bar);
+
                 ForecastSiteResult fsr;
                 fsr.site_index = site;
                 fsr.alpha = psr.alpha;
-                fsr.beta = psr.beta;
+                fsr.beta = beta_flux;
                 fsr.beta_background = psr.beta_bg;
                 fsr.omnibus_lrt = psr.omnibus_lrt;
                 fsr.omnibus_p_value = psr.omnibus_p_value;
                 fsr.omnibus_q_value = (site < omnibus_q_vals.size()) ? omnibus_q_vals[site] : 1.0;
 
-                fsr.effective_omega = (psr.beta + eps_omega * global_omega) / (psr.alpha + eps_omega);
+                fsr.effective_omega = (beta_flux + eps_omega * global_omega_flux) / (psr.alpha + eps_omega);
 
                 fsr.lambdas.resize(K, 0.0);
                 for (size_t k = 0; k < K && k < psr.lambdas.size(); ++k) {
@@ -1683,6 +1801,7 @@ public:
                 fsr.effective_aa_count = pm.N_eff;
 
                 const Scalar log_omega_eff = std::log(std::max<Scalar>(fsr.effective_omega, 1e-12));
+                const Scalar log_psi_bar = std::log(std::max<Scalar>(pm.psi_bar, 1e-30));
                 const Scalar phi_focal = std::max<Scalar>(pm.phi_aa[focal_aa_idx], 1e-12);
 
                 for (int b = 0; b < 20; ++b) {
@@ -1696,8 +1815,9 @@ public:
                         eta += fsr.lambdas[k] * dz;
                     }
                     const Scalar log_psi = -settings.max_bound * std::tanh(eta / settings.max_bound);
+                    const Scalar log_psi_tilde = log_psi - log_psi_bar;
                     const Scalar log_dir = 0.5 * std::log(std::max<Scalar>(pm.phi_aa[b], 1e-12) / phi_focal);
-                    out.aa_dms_matrix(site, b) = log_omega_eff + log_psi + log_dir;
+                    out.aa_dms_matrix(site, b) = log_omega_eff + log_psi_tilde + log_dir;
                 }
 
                 const Vector* p_row_ptr = &pm.default_P_row;
@@ -2977,6 +3097,10 @@ private:
         const Scalar nm_tol = (num_nodes > 1500) ? 1e-3 : 1e-4;
         const int fel_max_iter = (num_nodes > 1500) ? 40 : 100;
         const int prime_max_iter = (num_nodes > 1500) ? 50 : 120;
+        const NsFluxNormalizer flux_norm = NsFluxNormalizer::build(
+            code, gtr_rates, waln.pos_nuc_frequencies, waln.codon_frequencies_f3x4, K
+        );
+        const Scalar global_omega_flux = global_omega * flux_norm.psi_bar(global_lambdas, codon_prop_diffs, settings.max_bound);
 
         int n_threads_pat = forecast_omp_threads(num_patterns, 4, 8);
         if (num_nodes > 40000) n_threads_pat = std::min(n_threads_pat, 6);
@@ -3011,6 +3135,7 @@ private:
                     ps.alpha = 0.0;
                     ps.beta = 0.0;
                     ps.beta_bg = 0.0;
+                    ps.beta_is_fel_flux = true;
                     ps.omnibus_lrt = 0.0;
                     ps.omnibus_p_value = 1.0;
                     ps.lambdas = mu_site;
@@ -3175,6 +3300,7 @@ private:
                     ps.alpha = alpha_fel;
                     ps.beta = beta_fel;
                     ps.beta_bg = beta_bg_fel;
+                    ps.beta_is_fel_flux = true;
                     ps.omnibus_lrt = 0.0;
                     ps.omnibus_p_value = 1.0;
                     ps.lambdas.assign(K, 0.0);
@@ -3331,11 +3457,13 @@ private:
                 auto& M_child = sk_ws.M_child;
 
                 const Scalar edge_scale = (used_fel_scale ? fel_to_prime_scale : 1.0) * s_codon;
-                const Scalar a_pat = std::max<Scalar>(ps.alpha, 1e-4);
-                const Scalar b_pat = std::max<Scalar>(ps.beta, 1e-4 * global_omega);
-                const Scalar b_bg_pat = std::max<Scalar>(ps.beta_bg, 1e-4 * global_omega);
                 std::fill(lams_io.begin(), lams_io.end(), 0.0);
                 for (size_t k = 0; k < K && k < ps.lambdas.size(); ++k) lams_io[k] = ps.lambdas[k];
+                const Scalar psi_bar_io = flux_norm.psi_bar(lams_io, codon_prop_diffs, settings.max_bound);
+                const Scalar beta_flux_io = ps.beta_is_fel_flux ? ps.beta : (ps.beta * psi_bar_io);
+                const Scalar a_pat = std::max<Scalar>(ps.alpha, 1e-4);
+                const Scalar b_pat = std::max<Scalar>(beta_flux_io, 1e-4 * global_omega_flux) / psi_bar_io;
+                const Scalar b_bg_pat = std::max<Scalar>(ps.beta_bg, 1e-4 * global_omega_flux);
 
                 if (!pm_io_test.update_from_template(a_pat, b_pat, lams_io, prime_tpl, settings.max_bound)) {
                     pm_io_test.update(a_pat, b_pat, lams_io, codon_prop_diffs, gtr_rates,
@@ -3903,6 +4031,7 @@ public:
                 ss.alpha = psr.alpha;
                 ss.beta = psr.beta;
                 ss.beta_bg = psr.beta_nuisance;
+                ss.beta_is_fel_flux = ((psr.fel_alpha == 0.0 && psr.fel_beta == 0.0) || psr.fel_beta <= 1e-4);
                 ss.omnibus_lrt = psr.omnibus_lrt;
                 ss.omnibus_p_value = psr.omnibus_p_value;
                 ss.lambdas.resize(K, 0.0);
@@ -3920,7 +4049,8 @@ public:
             compute_exact_inside_outside_anc_aa(
                 working_tree, working_aln, prime.gtr_rates, prime.codon_prop_diffs,
                 site_stats, prime.is_test_branch, has_bg, global_omega, settings.max_bound,
-                eff_anc_weighting, pat_anc_codon_probs, pat_anc_aa_probs, pat_root_codon
+                eff_anc_weighting, pat_anc_codon_probs, pat_anc_aa_probs, pat_root_codon,
+                &global_lambdas
             );
 
             // 6. Stage 6 generator assembly
