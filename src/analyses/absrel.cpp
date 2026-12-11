@@ -6,38 +6,109 @@
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/provenance.hpp"
 
+#include <iomanip>
+#include <sstream>
+
 namespace hyphy::analyses {
 
 using namespace hyphy::core;
 using namespace hyphy::opt;
 
-nlohmann::json ABSRELResult::to_legacy_json(const Tree& tree, const Alignment& aln) const {
-        (void)tree;
+namespace {
+
+std::string to_vision_newick(const Tree& tree, const Alignment& aln) {
+    if (tree.root_id == INVALID_INDEX || tree.nodes.empty()) {
+        return aln.embedded_tree_newick;
+    }
+    auto write_node = [&](auto& self, int32_t nid) -> std::string {
+        const auto& node = tree.nodes[static_cast<size_t>(nid)];
+        std::string res;
+        if (!node.children.empty()) {
+            res += "(";
+            for (size_t i = 0; i < node.children.size(); ++i) {
+                if (i > 0) res += ",";
+                res += self(self, node.children[i]);
+            }
+            res += ")";
+        }
+        if (nid != tree.root_id) {
+            res += Tree::quote_newick_label(node.name);
+            std::ostringstream ss;
+            ss << ":" << std::setprecision(8) << node.branch_length;
+            res += ss.str();
+        }
+        return res;
+    };
+    return write_node(write_node, tree.root_id) + ";";
+}
+
+} // namespace
+
+nlohmann::json ABSRELResult::to_legacy_json(const Tree& tree, const Alignment& aln, const Provenance& prov) const {
         nlohmann::json j;
 
         // Analysis metadata
         j["analysis"] = {
+            {"authors", "Martin D. Smith, Joel O. Wertheim, Steven Weaver, Ben Murrell, Konrad Scheffler, and Sergei L. Kosakovsky Pond"},
+            {"citation", "Less Is More: An Adaptive Branch-Site Random Effects Model for Efficient Detection of Episodic Diversifying Selection (2015). _Mol Biol Evol_ 32 (5): 1342-1353"},
+            {"contact", "spond@temple.edu"},
             {"info", "aBSREL (Adaptive branch-site random effects likelihood) uses an adaptive random effects branch-site model framework to test whether each branch has evolved under positive selection, inferring an optimal number of rate categories per branch."},
             {"reference", "Less Is More: An Adaptive Branch-Site Random Effects Model for Efficient Detection of Episodic Diversifying Selection (2015). Mol Biol Evol 32 (5): 1342-1353."},
-            {"version", "3.0.0"}
+            {"requirements", "in-frame codon alignment and a phylogenetic tree"},
+            {"version", "3.0"}
         };
 
         // Input
+        std::string input_file = "alignment";
+        if (auto it = prov.inputs.find("alignment"); it != prov.inputs.end() && !it->second.path.empty()) {
+            input_file = it->second.path;
+        } else if (!prov.inputs.empty() && !prov.inputs.begin()->second.path.empty()) {
+            input_file = prov.inputs.begin()->second.path;
+        }
         j["input"] = {
+            {"file name", input_file},
             {"number of sequences", aln.num_taxa},
             {"number of sites", aln.num_codons},
             {"partition count", 1},
-            {"trees", {{"0", aln.embedded_tree_newick}}}
+            {"trees", {{"0", to_vision_newick(tree, aln)}}}
+        };
+
+        // Data partitions
+        nlohmann::json cov = nlohmann::json::array();
+        for (size_t i = 0; i < aln.num_codons; ++i) {
+            cov.push_back(i);
+        }
+        j["data partitions"] = {
+            {"0", {
+                {"name", "absrel.filter.default"},
+                {"coverage", nlohmann::json::array({cov})}
+            }}
         };
 
         // Fits
+        nlohmann::json gtr_entry = {
+            {"Log Likelihood", finite_or_null(gtr_fit.log_likelihood)},
+            {"estimated parameters", gtr_fit.parameters},
+            {"AIC-c", finite_or_null(gtr_fit.aicc)},
+            {"display order", 0}
+        };
+        if (gtr_fit.parameters > 0 || gtr_fit.log_likelihood != 0.0) {
+            nlohmann::json gtr_ef = nlohmann::json::array();
+            for (int i = 0; i < 4; ++i) {
+                gtr_ef.push_back({finite_or_null(aln.nuc_frequencies(i))});
+            }
+            gtr_entry["Equilibrium frequencies"] = std::move(gtr_ef);
+            gtr_entry["Rate Distributions"] = {
+                {"Substitution rate from nucleotide A to nucleotide C", finite_or_null(gtr_params.theta_AC)},
+                {"Substitution rate from nucleotide A to nucleotide G", 1.0},
+                {"Substitution rate from nucleotide A to nucleotide T", finite_or_null(gtr_params.theta_AT)},
+                {"Substitution rate from nucleotide C to nucleotide G", finite_or_null(gtr_params.theta_CG)},
+                {"Substitution rate from nucleotide C to nucleotide T", finite_or_null(gtr_params.theta_CT)},
+                {"Substitution rate from nucleotide G to nucleotide T", finite_or_null(gtr_params.theta_GT)}
+            };
+        }
         j["fits"] = {
-            {"Nucleotide GTR", {
-                {"Log Likelihood", finite_or_null(gtr_fit.log_likelihood)},
-                {"estimated parameters", gtr_fit.parameters},
-                {"AIC-c", finite_or_null(gtr_fit.aicc)},
-                {"display order", 0}
-            }},
+            {"Nucleotide GTR", std::move(gtr_entry)},
             {"Baseline MG94xREV", {
                 {"Log Likelihood", finite_or_null(baseline_fit.log_likelihood)},
                 {"estimated parameters", baseline_fit.parameters},
@@ -58,10 +129,12 @@ nlohmann::json ABSRELResult::to_legacy_json(const Tree& tree, const Alignment& a
             nlohmann::json b_dict;
             b_dict["Baseline MG94xREV"] = finite_or_null(bres.baseline_branch_length);
             b_dict["Baseline MG94xREV omega ratio"] = finite_or_null(bres.baseline_omega);
+            b_dict["Global MG94xREV"] = finite_or_null(bres.baseline_branch_length);
             b_dict["Rate classes"] = bres.rate_classes;
             b_dict["Full adaptive model"] = finite_or_null(bres.full_branch_length);
             b_dict["Full adaptive model (synonymous subs/site)"] = finite_or_null(bres.full_es);
             b_dict["Full adaptive model (non-synonymous subs/site)"] = finite_or_null(bres.full_en);
+            b_dict["original name"] = name;
 
             // Rate distributions: [[omega, weight], ...]
             nlohmann::json rdist = nlohmann::json::array();
@@ -75,10 +148,63 @@ nlohmann::json ABSRELResult::to_legacy_json(const Tree& tree, const Alignment& a
                 b_dict["Uncorrected P-value"] = finite_or_null(bres.uncorrected_p_value);
                 b_dict["Corrected P-value"] = finite_or_null(bres.corrected_p_value);
                 b_dict["Sites @ EBF>=100"] = bres.sites_ebf_100;
+                if (!bres.class_posteriors.empty()) {
+                    nlohmann::json post_arr = nlohmann::json::array();
+                    for (const auto& row_p : bres.class_posteriors) {
+                        post_arr.push_back(sanitized_doubles(row_p));
+                    }
+                    b_dict["posterior"] = std::move(post_arr);
+                }
             }
             ba[name] = b_dict;
         }
-        j["branch attributes"] = {{"0", ba}};
+        j["branch attributes"] = {
+            {"0", std::move(ba)},
+            {"attributes", {
+                {"Baseline MG94xREV", {{"attribute type", "branch length"}, {"display order", 1}}},
+                {"Baseline MG94xREV omega ratio", {{"attribute type", "branch label"}, {"display order", 2}}},
+                {"Corrected P-value", {{"attribute type", "branch label"}, {"display order", 8}}},
+                {"Full adaptive model", {{"attribute type", "branch length"}, {"display order", 2}}},
+                {"Full adaptive model (non-synonymous subs/site)", {{"attribute type", "branch label"}, {"display order", 6}}},
+                {"Full adaptive model (synonymous subs/site)", {{"attribute type", "branch label"}, {"display order", 5}}},
+                {"Global MG94xREV", {{"attribute type", "branch length"}, {"display order", 3}}},
+                {"LRT", {{"attribute type", "branch label"}, {"display order", 7}}},
+                {"Rate Distributions", {{"attribute type", "branch label"}, {"display order", 4}}},
+                {"Rate classes", {{"attribute type", "branch label"}, {"display order", 3}}},
+                {"Sites @ EBF>=100", {{"attribute type", "branch label"}, {"display order", 10}}},
+                {"Uncorrected P-value", {{"attribute type", "branch label"}, {"display order", 9}}},
+                {"original name", {{"attribute type", "node label"}, {"display order", -1}}},
+                {"posterior", {{"attribute type", "branch annotations"}, {"display order", -1}}}
+            }}
+        };
+
+        // Branch-site log-likelihoods (HyPhy 2.5.58+ / HyPhy Vision Figure 1 & Table 2)
+        if (!unconstrained_site_log_l.empty()) {
+            nlohmann::json tested_sll = nlohmann::json::object();
+            for (const auto& [name, bres] : branches) {
+                if (bres.is_tested && !bres.tested_null_site_log_l.empty()) {
+                    tested_sll[name] = nlohmann::json::array({sanitized_doubles(bres.tested_null_site_log_l)});
+                }
+            }
+            j["Site Log Likelihood"] = {
+                {"unconstrained", nlohmann::json::array({sanitized_doubles(unconstrained_site_log_l)})},
+                {"tested", std::move(tested_sll)}
+            };
+        }
+
+        // Compressed ancestral substitutions
+        if (site_substitutions.size() == aln.num_codons) {
+            nlohmann::json subs_0 = nlohmann::json::object();
+            for (size_t s = 0; s < site_substitutions.size(); ++s) {
+                nlohmann::json site_obj = nlohmann::json::object();
+                site_obj["root"] = site_substitutions[s].root_codon;
+                for (const auto& [bname, codon] : site_substitutions[s].branch_codons) {
+                    site_obj[bname] = codon;
+                }
+                subs_0[std::to_string(s)] = std::move(site_obj);
+            }
+            j["substitutions"] = {{"0", std::move(subs_0)}};
+        }
 
         // Test Results
         j["test results"] = {
@@ -94,10 +220,11 @@ nlohmann::json ABSRELResult::to_legacy_json(const Tree& tree, const Alignment& a
         }
         j["tested"] = {{"0", tested_map}};
 
-        // Timers
+        // Timers & Runtime
         j["timers"] = {
             {"Overall", {{"timer", static_cast<int>(std::isfinite(runtime_seconds) ? runtime_seconds : 0.0)}, {"order", 0}}}
         };
+        j["runtime"] = HYPHY3_VERSION;
 
         return j;
     }
@@ -142,6 +269,8 @@ nlohmann::json ABSRELResult::to_modern_json(const Tree& tree, const Alignment& a
                 nlohmann::json entry;
                 entry["rate_classes"] = bres.rate_classes;
                 entry["baseline_omega"] = finite_or_null(bres.baseline_omega);
+                entry["full_es"] = finite_or_null(bres.full_es);
+                entry["full_en"] = finite_or_null(bres.full_en);
                 entry["is_tested"] = bres.is_tested;
                 entry["is_positive"] = bres.is_positive;
                 const auto& rd = bres.rate_distribution;
@@ -228,6 +357,34 @@ nlohmann::json ABSRELResult::to_modern_json(const Tree& tree, const Alignment& a
         table.add_column("sites_ebf_100", {"integer", "Number of sites with Empirical Bayes Factor (EBF) >= 100 favoring selection"}, col_ebf);
         table.add_column("positive", {"boolean", "Flag indicating episodic diversifying selection at threshold"}, col_pos);
         j["branch_results"] = table.to_json();
+
+        nlohmann::json mr = nlohmann::json::object();
+        if (!unconstrained_site_log_l.empty()) {
+            mr["unconstrained_site_log_likelihood"] = sanitized_doubles(unconstrained_site_log_l);
+        }
+        nlohmann::json tested_sll = nlohmann::json::object();
+        nlohmann::json branch_ebf = nlohmann::json::object();
+        for (const auto& bname : tested_branches) {
+            auto it = branches.find(bname);
+            if (it == branches.end()) continue;
+            const auto& bres = it->second;
+            if (!bres.tested_null_site_log_l.empty()) {
+                tested_sll[bname] = sanitized_doubles(bres.tested_null_site_log_l);
+            }
+            if (!bres.site_ebf.empty() && bres.rate_classes >= 2 &&
+                !bres.rate_distribution.rates.empty() && bres.rate_distribution.rates.back() > 1.0) {
+                branch_ebf[bname] = sanitized_doubles(bres.site_ebf);
+            }
+        }
+        if (!tested_sll.empty()) {
+            mr["tested_site_log_likelihood"] = std::move(tested_sll);
+        }
+        if (!branch_ebf.empty()) {
+            mr["branch_site_ebf"] = std::move(branch_ebf);
+        }
+        if (!mr.empty()) {
+            j["method_results"] = std::move(mr);
+        }
 
         return j;
     }

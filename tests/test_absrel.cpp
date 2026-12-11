@@ -77,15 +77,63 @@ TEST_CASE("aBSREL: Beta-globin Benchmark Parity (17 taxa, 144 codons)") {
     // Parity check: Node15, Node18, and SHEEP are expected positive branches
     CHECK(res.positive_branches.size() > 0);
 
-    // Test Legacy JSON export
-    auto legacy_out = res.to_legacy_json(tree, aln);
+    // Test Legacy JSON export (including HyPhy 2.5.58+ / HyPhy Vision branch-site fields)
+    Alignment aln_no_emb = aln;
+    aln_no_emb.embedded_tree_newick.clear(); // Simulate separate FASTA + --tree CLI run
+    Provenance prov;
+    prov.inputs["alignment"].path = path;
+    prov.inputs["alignment"].format = "NEXUS";
+    auto legacy_out = res.to_legacy_json(tree, aln_no_emb, prov);
     CHECK(legacy_out.contains("fits"));
     CHECK(legacy_out["fits"].contains("Baseline MG94xREV"));
     CHECK(legacy_out["fits"].contains("Full adaptive model"));
     CHECK(legacy_out.contains("branch attributes"));
     CHECK(legacy_out["branch attributes"].contains("0"));
+    CHECK(legacy_out["branch attributes"].contains("attributes"));
+    CHECK(legacy_out["branch attributes"]["attributes"]["Baseline MG94xREV"]["attribute type"] == "branch length");
+    CHECK(legacy_out["branch attributes"]["attributes"]["Full adaptive model"]["attribute type"] == "branch length");
     CHECK(legacy_out.contains("test results"));
     CHECK(legacy_out["test results"]["positive test results"] == res.positive_branches.size());
+    CHECK(legacy_out.contains("data partitions"));
+    CHECK(legacy_out["data partitions"]["0"]["coverage"][0].size() == aln.num_codons);
+    CHECK(!legacy_out["input"]["trees"]["0"].get<std::string>().empty());
+    CHECK(legacy_out["input"]["trees"]["0"].get<std::string>().find('{') == std::string::npos);
+    CHECK(legacy_out["runtime"] == HYPHY3_VERSION);
+
+    REQUIRE(legacy_out.contains("Site Log Likelihood"));
+    REQUIRE(legacy_out["Site Log Likelihood"].contains("unconstrained"));
+    const auto& unc_sll = legacy_out["Site Log Likelihood"]["unconstrained"][0];
+    CHECK(unc_sll.size() == aln.num_codons);
+    double sum_unc_sll = 0.0;
+    for (const auto& v : unc_sll) sum_unc_sll += v.get<double>();
+    CHECK(sum_unc_sll == doctest::Approx(res.full_adaptive_fit.log_likelihood).epsilon(1e-3));
+
+    REQUIRE(legacy_out["Site Log Likelihood"].contains("tested"));
+    CHECK(legacy_out["Site Log Likelihood"]["tested"].size() > 0);
+    for (const auto& [bname, bres] : res.branches) {
+        if (bres.is_tested && !bres.rate_distribution.rates.empty() && bres.rate_distribution.rates.back() > 1.0) {
+            CHECK(legacy_out["Site Log Likelihood"]["tested"].contains(bname));
+            CHECK(legacy_out["Site Log Likelihood"]["tested"][bname][0].size() == aln.num_codons);
+            if (bres.rate_classes >= 2) {
+                REQUIRE(legacy_out["branch attributes"]["0"][bname].contains("posterior"));
+                const auto& post_mat = legacy_out["branch attributes"]["0"][bname]["posterior"];
+                CHECK(post_mat.size() == static_cast<size_t>(bres.rate_classes));
+                CHECK(post_mat[0].size() == aln.num_codons);
+                double psum0 = 0.0;
+                for (size_t k = 0; k < post_mat.size(); ++k) psum0 += post_mat[k][0].get<double>();
+                CHECK(psum0 == doctest::Approx(1.0).epsilon(1e-6));
+            }
+        }
+    }
+
+    REQUIRE(legacy_out.contains("substitutions"));
+    REQUIRE(legacy_out["substitutions"].contains("0"));
+    CHECK(legacy_out["substitutions"]["0"].size() == aln.num_codons);
+    for (size_t s = 0; s < aln.num_codons; ++s) {
+        const auto& site_obj = legacy_out["substitutions"]["0"][std::to_string(s)];
+        CHECK(site_obj.is_object());
+        CHECK(site_obj.contains("root"));
+    }
 
     // Test Modern JSON export
     auto modern_out = res.to_modern_json(tree, aln);
@@ -95,4 +143,6 @@ TEST_CASE("aBSREL: Beta-globin Benchmark Parity (17 taxa, 144 codons)") {
     CHECK(modern_out["model_fits"].contains("full_adaptive"));
     CHECK(modern_out.contains("branch_results"));
     CHECK(modern_out["statistical_tests"]["branch_level_summary"]["positive_branches_count"] == res.positive_branches.size());
+    REQUIRE(modern_out.contains("method_results"));
+    CHECK(modern_out["method_results"]["unconstrained_site_log_likelihood"].size() == aln.num_codons);
 }

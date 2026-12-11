@@ -145,6 +145,7 @@
       }
     },
     "hierarchical": { "type": "object" },
-    "components": { "type": "array" }
+    "components": { "type": "array" },
+    "method_results": { "type": "object" }
   }
 }

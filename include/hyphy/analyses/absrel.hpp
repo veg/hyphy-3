@@ -5,6 +5,7 @@
 #include "hyphy/core/tree.hpp"
 #include "hyphy/core/rate_matrix.hpp"
 #include "hyphy/core/likelihood.hpp"
+#include "hyphy/core/ancestral.hpp"
 #include "hyphy/opt/nelder_mead.hpp"
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/core/progress_bar.hpp"
@@ -57,6 +58,8 @@ struct ABSRELBranchResult {
     bool is_positive = false;
     int sites_ebf_100 = 0;
     std::vector<Scalar> site_ebf;
+    std::vector<Scalar> tested_null_site_log_l;        // Length L when tested with max_omega > 1
+    std::vector<std::vector<Scalar>> class_posteriors; // K x L posteriors when tested with K >= 2 and max_omega > 1
 };
 
 struct ABSRELFitSummary {
@@ -73,6 +76,11 @@ struct ABSRELSettings {
 };
 
 struct ABSRELResult {
+    struct SiteSubstitutionMap {
+        std::string root_codon;
+        std::vector<std::pair<std::string, std::string>> branch_codons; // (branch_name, child_codon)
+    };
+
     ABSRELFitSummary gtr_fit;
     ABSRELFitSummary baseline_fit;
     ABSRELFitSummary full_adaptive_fit;
@@ -82,8 +90,10 @@ struct ABSRELResult {
     std::vector<std::string> positive_branches;
     Scalar p_threshold = 0.05;
     double runtime_seconds = 0.0;
+    std::vector<Scalar> unconstrained_site_log_l;        // Length L under full adaptive model
+    std::vector<SiteSubstitutionMap> site_substitutions; // Length L joint Viterbi ancestral substitutions
 
-nlohmann::json to_legacy_json(const Tree& tree, const Alignment& aln) const;
+nlohmann::json to_legacy_json(const Tree& tree, const Alignment& aln, const Provenance& prov = {}) const;
 
 nlohmann::json to_modern_json(const Tree& tree, const Alignment& aln, const Provenance& prov = {}) const;
     nlohmann::json to_json(
@@ -93,7 +103,7 @@ nlohmann::json to_modern_json(const Tree& tree, const Alignment& aln, const Prov
         const Provenance& prov = {}
     ) const {
         if (format == JSONFormat::Legacy) {
-            return to_legacy_json(tree, aln);
+            return to_legacy_json(tree, aln, prov);
         }
         return to_modern_json(tree, aln, prov);
     }
@@ -527,6 +537,35 @@ public:
         return LikelihoodEngine::compute_tree_log_likelihood_from_P(
             tree, aln, P_branches, codon_freqs, S, &leaf_to_taxon, P_br_ptr
         );
+    }
+
+    // Unweighted per-pattern log-likelihoods (thread-safe when called inside Phase 5 OMP loop)
+    std::vector<Scalar> compute_pattern_unweighted_log_likelihoods(
+        const std::vector<Matrix>& P_br,
+        const std::vector<std::array<Matrix, 3>>* P_bridges_ptr = nullptr
+    ) const {
+        const int S = gcode->num_sense_codons;
+        const size_t num_nodes = tree.num_nodes();
+        const size_t num_patterns = aln.patterns.size();
+        std::vector<Scalar> pat_ll(num_patterns, 0.0);
+        if (num_patterns == 0) return pat_ll;
+
+        const size_t tile_size = std::min<size_t>(64, num_patterns);
+        const size_t num_tiles = (num_patterns + tile_size - 1) / tile_size;
+        LikelihoodEngine::BatchedInsideWorkspace ws;
+        ws.init(num_nodes, S, tile_size);
+
+        for (size_t t = 0; t < num_tiles; ++t) {
+            const size_t p_start = t * tile_size;
+            const size_t p_end = std::min(num_patterns, p_start + tile_size);
+            LikelihoodEngine::compute_inside_batch_in_place(
+                tree, aln, p_start, p_end, leaf_to_taxon, P_br, codon_freqs, S, ws, P_bridges_ptr
+            );
+            for (size_t p = p_start; p < p_end; ++p) {
+                pat_ll[p] = ws.root_log_L(static_cast<Eigen::Index>(p - p_start));
+            }
+        }
+        return pat_ll;
     }
 
     // Compute expected branch length (substitutions per nucleotide site) for branch node_id
@@ -3024,6 +3063,7 @@ public:
             D_full_all[bid_node] = Matrix::Zero(rows_needed, num_patterns);
         }
         Scalar full_log_scale_offset = 0.0;
+        std::vector<Scalar> full_pattern_ll(num_patterns, 0.0);
         auto recompute_full_io_cache = [&]() {
             std::vector<std::array<Matrix, 3>> P_bridges = compute_all_bridge_transition_matrices();
             const auto* P_bridges_ptr = tree.bridges.empty() ? nullptr : &P_bridges;
@@ -3057,6 +3097,7 @@ public:
                     }
                     for (size_t b = 0; b < B; ++b) {
                         size_t p = p_start + b;
+                        full_pattern_ll[p] = ws.log_likelihood(b);
                         if (ws.likelihood(b) > 0.0) {
                             scale_offsets[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * (ws.log_likelihood(b) - std::log(ws.likelihood(b)));
                         }
@@ -3074,6 +3115,7 @@ public:
             std::vector<std::vector<Scalar>> null_omegas;
             std::vector<std::vector<Scalar>> null_weights;
             GTRParameters null_gtr;
+            std::vector<Scalar> null_pattern_ll;
         };
 
         const int max_p5_restarts = std::max<int>(10, static_cast<int>(to_test.size()) + 2);
@@ -3228,6 +3270,16 @@ public:
                             prev_full_null_ll = cur_nll;
                         }
                     }
+
+                    auto P_null_final = compute_all_branch_transition_matrices_with(
+                        tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl
+                    );
+                    auto P_null_br_final = compute_all_bridge_transition_matrices_with(
+                        tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl
+                    );
+                    tr.null_pattern_ll = compute_pattern_unweighted_log_likelihoods(
+                        P_null_final, tree.bridges.empty() ? nullptr : &P_null_br_final
+                    );
                 }
             }
 
@@ -3246,6 +3298,8 @@ public:
                     bres.lrt = 0.0;
                     bres.uncorrected_p_value = 1.0;
                     bres.sites_ebf_100 = 0;
+                    bres.tested_null_site_log_l.clear();
+                    bres.class_posteriors.clear();
                     if (pbar_p5 && p5_restart == 0) {
                         pbar_p5->tick();
                     }
@@ -3254,6 +3308,15 @@ public:
                         progress_cb("Phase 5: Hypothesis Testing (" + bname + ": w_max <= 1)", frac);
                     }
                     continue;
+                }
+
+                if (trials[t_idx].null_pattern_ll.size() == num_patterns) {
+                    bres.tested_null_site_log_l.resize(aln.num_codons);
+                    for (size_t s = 0; s < aln.num_codons; ++s) {
+                        bres.tested_null_site_log_l[s] = trials[t_idx].null_pattern_ll[aln.site_to_pattern[s]];
+                    }
+                } else {
+                    bres.tested_null_site_log_l.clear();
                 }
 
                 Scalar null_ll = trials[t_idx].null_ll;
@@ -3332,8 +3395,14 @@ public:
                 int sites_ebf_count = 0;
                 bres.site_ebf.assign(aln.num_codons, 1.0);
 
-                // Compute pattern EBFs
+                // Compute pattern EBFs and class posteriors
                 std::vector<Scalar> pattern_ebf(num_patterns, 1.0);
+                const bool emit_class_posteriors =
+                    (K >= 2 && !bres.rate_distribution.rates.empty() && bres.rate_distribution.rates.back() > 1.0);
+                std::vector<std::vector<Scalar>> pattern_post;
+                if (emit_class_posteriors) {
+                    pattern_post.assign(K, std::vector<Scalar>(num_patterns, 0.0));
+                }
                 Scalar alpha = branch_alpha[bid];
                 std::vector<Matrix> PD_comps(K);
                 for (size_t k = 0; k < K; ++k) {
@@ -3349,6 +3418,17 @@ public:
                         comp_L[k] = bres.rate_distribution.weights[k] * L_k;
                         denom += comp_L[k];
                     }
+                    if (emit_class_posteriors) {
+                        if (denom > 1e-300) {
+                            for (size_t k = 0; k < K; ++k) {
+                                pattern_post[k][p] = comp_L[k] / denom;
+                            }
+                        } else {
+                            for (size_t k = 0; k < K; ++k) {
+                                pattern_post[k][p] = bres.rate_distribution.weights[k];
+                            }
+                        }
+                    }
                     if (denom > 1e-300 && p_pos < 1.0) {
                         Scalar post_pos = comp_L.back() / denom;
                         Scalar one_minus_post = std::max<Scalar>(1e-300, 1.0 - post_pos);
@@ -3357,7 +3437,7 @@ public:
                     }
                 }
 
-                // Map pattern EBF to site EBF
+                // Map pattern EBF and class posteriors to sites
                 for (size_t s = 0; s < aln.num_codons; ++s) {
                     size_t p = aln.site_to_pattern[s];
                     Scalar ebf = pattern_ebf[p];
@@ -3367,6 +3447,16 @@ public:
                     }
                 }
                 bres.sites_ebf_100 = sites_ebf_count;
+                if (emit_class_posteriors) {
+                    bres.class_posteriors.assign(K, std::vector<Scalar>(aln.num_codons, 0.0));
+                    for (size_t k = 0; k < K; ++k) {
+                        for (size_t s = 0; s < aln.num_codons; ++s) {
+                            bres.class_posteriors[k][s] = pattern_post[k][aln.site_to_pattern[s]];
+                        }
+                    }
+                } else {
+                    bres.class_posteriors.clear();
+                }
 
                 if (bres.uncorrected_p_value <= settings.p_threshold) {
                     cand_pos_count.fetch_add(1, std::memory_order_relaxed);
@@ -3387,6 +3477,45 @@ public:
                 }
             }
             if (!full_model_improved) break;
+        }
+
+        // Map full-model pattern log-likelihoods and Viterbi ancestral substitutions to sites
+        result.unconstrained_site_log_l.resize(aln.num_codons);
+        for (size_t s = 0; s < aln.num_codons; ++s) {
+            result.unconstrained_site_log_l[s] = full_pattern_ll[aln.site_to_pattern[s]];
+        }
+
+        std::vector<ABSRELResult::SiteSubstitutionMap> pat_subs(num_patterns);
+        int anc_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 4);
+        (void)anc_threads;
+        #pragma omp parallel num_threads(anc_threads) if(anc_threads > 1 && num_patterns > 1)
+        {
+            #pragma omp for schedule(dynamic, 4)
+            for (size_t p = 0; p < num_patterns; ++p) {
+                auto vit = hyphy::core::ancestral::reconstruct_viterbi_states(
+                    tree, aln.patterns[p], leaf_to_taxon, P_branches, codon_freqs, S
+                );
+                auto& dst = pat_subs[p];
+                dst.root_codon = (vit.root_state >= 0 && vit.root_state < S)
+                    ? gcode->sense_codons[vit.root_state]
+                    : std::string("---");
+                if (!vit.is_constant) {
+                    for (size_t nid = 0; nid < num_nodes_total; ++nid) {
+                        if (static_cast<int32_t>(nid) == tree.root_id) continue;
+                        const auto& nd = tree.nodes[nid];
+                        if (nd.parent_id < 0 || static_cast<size_t>(nd.parent_id) >= num_nodes_total) continue;
+                        const int8_t pst = vit.node_states[nd.parent_id];
+                        const int8_t cst = vit.node_states[nid];
+                        if (pst != cst && pst >= 0 && cst >= 0 && pst < S && cst < S && !nd.name.empty()) {
+                            dst.branch_codons.emplace_back(nd.name, gcode->sense_codons[cst]);
+                        }
+                    }
+                }
+            }
+        }
+        result.site_substitutions.resize(aln.num_codons);
+        for (size_t s = 0; s < aln.num_codons; ++s) {
+            result.site_substitutions[s] = pat_subs[aln.site_to_pattern[s]];
         }
 
         // Phase 6: Holm-Bonferroni correction

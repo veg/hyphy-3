@@ -97,11 +97,15 @@ TEST_CASE("Report: FEL and MEME reports embed the viewer, stylesheet and data") 
     std::string gard = render_html(R"J({"analysis": {"id": "gard"}})J", "g.json");
     CHECK(gard.find("<hyphy-viewer id=\"hyphy-viewer\"") != std::string::npos);
     CHECK(gard.find("GARD &bull; Recombination Breakpoints") != std::string::npos);
+
+    std::string absrel = render_html(R"J({"analysis": {"id": "absrel"}})J", "a.json");
+    CHECK(absrel.find("<hyphy-viewer id=\"hyphy-viewer\"") != std::string::npos);
+    CHECK(absrel.find("aBSREL &bull; Lineage Episodic Selection") != std::string::npos);
 }
 
 TEST_CASE("Report: the viewer table drives the supported analyses") {
-    CHECK(supported_analyses() == std::vector<std::string>{"fel", "meme", "fubar", "slac", "dfel", "gard", "ohmic"});
-    CHECK(supported_analyses_text() == "FEL, MEME, FUBAR, SLAC, DFEL, GARD, OHMIC");
+    CHECK(supported_analyses() == std::vector<std::string>{"fel", "meme", "fubar", "slac", "dfel", "gard", "absrel", "ohmic"});
+    CHECK(supported_analyses_text() == "FEL, MEME, FUBAR, SLAC, DFEL, GARD, ABSREL, OHMIC");
     REQUIRE(find_viewer("meme") != nullptr);
     CHECK(find_viewer("meme")->tag == "hyphy-meme-viewer");
     REQUIRE(find_viewer("fubar") != nullptr);
@@ -112,6 +116,8 @@ TEST_CASE("Report: the viewer table drives the supported analyses") {
     CHECK(find_viewer("dfel")->tag == "hyphy-viewer");
     REQUIRE(find_viewer("gard") != nullptr);
     CHECK(find_viewer("gard")->tag == "hyphy-viewer");
+    REQUIRE(find_viewer("absrel") != nullptr);
+    CHECK(find_viewer("absrel")->tag == "hyphy-viewer");
     REQUIRE(find_viewer("ohmic") != nullptr);
     CHECK(find_viewer("ohmic")->tag == "hyphy-ohmic-viewer");
     CHECK(find_viewer("busted") == nullptr);

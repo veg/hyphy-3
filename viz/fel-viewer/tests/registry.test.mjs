@@ -30,8 +30,8 @@ test('configs are looked up by method id, case-insensitively', () => {
   assert.equal(methodConfig('constructor'), null);
 });
 
-test('FEL, MEME, FUBAR, SLAC, dFEL and GARD results get their own config, v3 or legacy', { skip: noFixtures }, () => {
-  const files = readdirSync(FIXTURES).filter(f => /^(fel|meme|fubar|slac|dfel|gard)_.*\.json$/.test(f));
+test('FEL, MEME, FUBAR, SLAC, dFEL, GARD and aBSREL results get their own config, v3 or legacy', { skip: noFixtures }, () => {
+  const files = readdirSync(FIXTURES).filter(f => /^(fel|meme|fubar|slac|dfel|gard|absrel)_.*\.json$/.test(f));
   assert.ok(files.length > 0);
   for (const file of files) {
     const json = JSON.parse(readFileSync(new URL(file, FIXTURES), 'utf8'));

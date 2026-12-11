@@ -67,7 +67,17 @@ check_report("${WORK_DIR}/gard.html" hyphy-viewer)
 run("${HYPHY3}" report gard.json --html gard.report.html)
 check_report("${WORK_DIR}/gard.report.html" hyphy-viewer)
 
-# 7. Analyses without a viewer are refused with a clear error rather than mis-rendered
+# 7. aBSREL reports mount the neutral viewer element, from v3 and legacy runs
+run("${HYPHY3}" absrel --alignment "${DATA_DIR}/cd2_reduced.fna" --tree "${DATA_DIR}/cd2_reduced.nwk"
+    --max-rates 2 --threads 2 --no-progress --output absrel.json --html absrel.html)
+check_report("${WORK_DIR}/absrel.html" hyphy-viewer)
+run("${HYPHY3}" report absrel.json --html absrel.report.html)
+check_report("${WORK_DIR}/absrel.report.html" hyphy-viewer)
+run("${HYPHY3}" absrel --alignment "${DATA_DIR}/cd2_reduced.fna" --tree "${DATA_DIR}/cd2_reduced.nwk"
+    --max-rates 2 --threads 2 --no-progress --legacy-json --output absrel.legacy.json --html absrel.legacy.html)
+check_report("${WORK_DIR}/absrel.legacy.html" hyphy-viewer)
+
+# 8. Analyses without a viewer are refused with a clear error rather than mis-rendered
 file(WRITE "${WORK_DIR}/busted.json" "{\"analysis\": {\"id\": \"busted\"}}")
 execute_process(COMMAND "${HYPHY3}" report busted.json --html busted.html WORKING_DIRECTORY "${WORK_DIR}"
                 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)
