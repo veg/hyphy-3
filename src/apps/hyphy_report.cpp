@@ -34,7 +34,7 @@ int run_report(int argc, char* argv[]) {
         } else if (!arg.empty() && arg[0] != '-' && json_file.empty()) {
             json_file = arg;
         } else {
-            std::cerr << Console::danger("Unknown argument: ") << arg << "\n\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n\n";
             print_report_usage(argv[0]);
             return 1;
         }

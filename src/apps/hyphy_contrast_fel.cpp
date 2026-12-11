@@ -109,7 +109,7 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
-        std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
+        std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
         print_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
     }

@@ -137,7 +137,7 @@ static int run_meme_impl(int argc, char* argv[], bool force_esm) {
             print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 0;
         } else {
-            std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_usage(argv[0], invoked_as_esm || opts.use_esm);
             return 1;
         }

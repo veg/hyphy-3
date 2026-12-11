@@ -126,7 +126,7 @@ int run_toggle(int argc, char* argv[]) {
             print_toggle_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << Console::danger("Unknown or incomplete argument: ") << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown or incomplete argument: ") << arg << "\n";
             print_toggle_usage(argv[0]);
             return 1;
         }

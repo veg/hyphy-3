@@ -120,7 +120,7 @@ int run_dfel(int argc, char* argv[]) {
             print_dfel_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << Console::danger("Unknown argument: ") << arg << "\n\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n\n";
             print_dfel_usage(argv[0]);
             return 1;
         }

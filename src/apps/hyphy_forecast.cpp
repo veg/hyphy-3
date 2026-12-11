@@ -124,7 +124,7 @@ int run_forecast(int argc, char* argv[]) {
             print_forecast_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_forecast_usage(argv[0]);
             return 1;
         }

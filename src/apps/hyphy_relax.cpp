@@ -122,7 +122,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             } else if (norm == "shared" || norm == "shared-mixture" || norm == "mixture") {
                 settings.normalization = RELAXNormalization::SharedMixture;
             } else {
-                std::cerr << Console::danger("Error: --relax-normalization must be 'per-class' or 'shared'") << "(got '" << norm << "').\n";
+                std::cerr << Console::danger("Error: --relax-normalization must be 'per-class' or 'shared' ") << "(got '" << norm << "').\n";
                 return 1;
             }
         } else if (arg == "--relax-mixture" && i + 1 < argc) {
@@ -132,21 +132,21 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             } else if (lvl == "branch-site" || lvl == "branchsite") {
                 settings.mixture_level = RELAXMixtureLevel::BranchSite;
             } else {
-                std::cerr << Console::danger("Error: --relax-mixture must be 'site' or 'branch-site'") << "(got '" << lvl << "').\n";
+                std::cerr << Console::danger("Error: --relax-mixture must be 'site' or 'branch-site' ") << "(got '" << lvl << "').\n";
                 return 1;
             }
         } else if (arg == "--mode" && i + 1 < argc) {
             std::string m = argv[++i];
             if (m != "Classic mode" && m != "Classic" && m != "classic") {
-                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 'Classic mode' (2-way Test vs Reference)") << "( got '" << m << "').\n";
+                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 'Classic mode' (2-way Test vs Reference) ") << "(got '" << m << "').\n";
                 return 1;
             }
         } else if (arg == "--rates" && i + 1 < argc) {
             int r = static_cast<int>(
                 parse_nonneg_ull("--rates", argv[++i], std::numeric_limits<int>::max()));
             if (r != 3) {
-                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 3 omega classes (--rates 3)") << "(got --rates )" << r
-                          << ". Use 'hyphy_busted --phenotype --relax --rates " << r << "' for arbitrary K.\n";
+                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 3 omega classes (--rates 3) ") << "(got --rates " << r
+                          << "). Use 'hyphy_busted --phenotype --relax --rates " << r << "' for arbitrary K.\n";
                 return 1;
             }
         } else if (arg == "--srv") {

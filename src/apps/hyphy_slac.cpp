@@ -103,7 +103,7 @@ int run_slac(int argc, char* argv[]) {
             print_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_usage(argv[0]);
             return 1;
         }
