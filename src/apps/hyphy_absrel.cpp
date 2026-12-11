@@ -77,7 +77,7 @@ int run_absrel(int argc, char* argv[]) {
             print_absrel_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_absrel_usage(argv[0]);
             return 1;
         }
@@ -89,7 +89,7 @@ int run_absrel(int argc, char* argv[]) {
     cli.pvalue_threshold = settings.p_threshold;
 
     if (cli.alignment_file.empty()) {
-        std::cerr << "Error: --alignment is required.\n\n";
+        std::cerr << Console::danger("Error: --alignment is required.\n\n");
         print_absrel_usage(argv[0]);
         return 1;
     }

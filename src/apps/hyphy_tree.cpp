@@ -238,7 +238,7 @@ int run_tree(int argc, char* argv[]) {
         } else if (arg == "--quiet" || arg == "-q") {
             quiet = true;
         } else {
-            std::cerr << "Error: Unknown argument '" << arg << "'. Use --help for usage.\n";
+            std::cerr << Console::danger("Error: Unknown argument '") << arg << "'. Use --help for usage.\n";
             return 1;
         }
     }
@@ -316,7 +316,7 @@ int run_tree(int argc, char* argv[]) {
     }
 
     if (aln_path.empty()) {
-        std::cerr << "Error: Missing required argument --alignment <file> (or --tree <in.nwk> for tree utilities).\n\n";
+        std::cerr << Console::danger("Error: Missing required argument --alignment <file> (or --tree <in.nwk> for tree utilities).\n\n");
         print_usage(argv[0]);
         return 1;
     }

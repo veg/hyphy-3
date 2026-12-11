@@ -103,7 +103,7 @@ int run_slac(int argc, char* argv[]) {
             print_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+            std::cerr << Console::danger("Unknown argument: ") << arg << "\n";
             print_usage(argv[0]);
             return 1;
         }
@@ -117,7 +117,7 @@ int run_slac(int argc, char* argv[]) {
     cli.full_model = full_model;
 
     if (cli.alignment_file.empty()) {
-        std::cerr << "Error: --alignment argument is required.\n\n";
+        std::cerr << Console::danger("Error: --alignment argument is required.\n\n");
         print_usage(argv[0]);
         return 1;
     }

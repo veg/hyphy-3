@@ -122,7 +122,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             } else if (norm == "shared" || norm == "shared-mixture" || norm == "mixture") {
                 settings.normalization = RELAXNormalization::SharedMixture;
             } else {
-                std::cerr << "Error: --relax-normalization must be 'per-class' or 'shared' (got '" << norm << "').\n";
+                std::cerr << Console::danger("Error: --relax-normalization must be 'per-class' or 'shared'") << "(got '" << norm << "').\n";
                 return 1;
             }
         } else if (arg == "--relax-mixture" && i + 1 < argc) {
@@ -132,20 +132,20 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             } else if (lvl == "branch-site" || lvl == "branchsite") {
                 settings.mixture_level = RELAXMixtureLevel::BranchSite;
             } else {
-                std::cerr << "Error: --relax-mixture must be 'site' or 'branch-site' (got '" << lvl << "').\n";
+                std::cerr << Console::danger("Error: --relax-mixture must be 'site' or 'branch-site'") << "(got '" << lvl << "').\n";
                 return 1;
             }
         } else if (arg == "--mode" && i + 1 < argc) {
             std::string m = argv[++i];
             if (m != "Classic mode" && m != "Classic" && m != "classic") {
-                std::cerr << "Error: Standalone hyphy_relax implements 'Classic mode' (2-way Test vs Reference); got '" << m << "'.\n";
+                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 'Classic mode' (2-way Test vs Reference)") << "( got '" << m << "').\n";
                 return 1;
             }
         } else if (arg == "--rates" && i + 1 < argc) {
             int r = static_cast<int>(
                 parse_nonneg_ull("--rates", argv[++i], std::numeric_limits<int>::max()));
             if (r != 3) {
-                std::cerr << "Error: Standalone hyphy_relax implements 3 omega classes (--rates 3); got --rates " << r
+                std::cerr << Console::danger("Error: Standalone hyphy_relax implements 3 omega classes (--rates 3)") << "(got --rates )" << r
                           << ". Use 'hyphy_busted --phenotype --relax --rates " << r << "' for arbitrary K.\n";
                 return 1;
             }
@@ -155,7 +155,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
                 val = argv[++i];
             }
             if (val != "No" && val != "no" && val != "false" && val != "0") {
-                std::cerr << "Error: Synonymous rate variation (--srv) is not supported in standalone hyphy_relax. "
+                std::cerr << Console::danger("Error: Synonymous rate variation (--srv) is not supported in standalone hyphy_relax. ")
                           << "Use 'hyphy_busted --phenotype --relax --srv' instead.\n";
                 return 1;
             }
@@ -163,14 +163,14 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             int sr = static_cast<int>(
                 parse_nonneg_ull("--syn-rates", argv[++i], std::numeric_limits<int>::max()));
             if (sr > 1) {
-                std::cerr << "Error: --syn-rates > 1 is not supported in standalone hyphy_relax. "
+                std::cerr << Console::danger("Error: --syn-rates > 1 is not supported in standalone hyphy_relax. ")
                           << "Use 'hyphy_busted --phenotype --relax --srv --syn-rates " << sr << "' instead.\n";
                 return 1;
             }
         } else if (arg == "--multiple-hits" && i + 1 < argc) {
             std::string mh = argv[++i];
             if (mh != "None" && mh != "none" && mh != "No" && mh != "no") {
-                std::cerr << "Error: Multi-hit substitutions (--multiple-hits " << mh << ") are not supported in standalone hyphy_relax. "
+                std::cerr << Console::danger("Error: Multi-hit substitutions (--multiple-hits " + mh + ") are not supported in standalone hyphy_relax. ")
                           << "Use 'hyphy_busted --phenotype --relax --multiple-hits " << mh << "' instead.\n";
                 return 1;
             }
@@ -180,7 +180,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
                 val = argv[++i];
             }
             if (val != "No" && val != "no" && val != "false" && val != "0") {
-                std::cerr << "Error: Error-sink mixture component (--error-sink) is not supported in standalone hyphy_relax. "
+                std::cerr << Console::danger("Error: Error-sink mixture component (--error-sink) is not supported in standalone hyphy_relax. ")
                           << "Use 'hyphy_busted --phenotype --relax --error-sink' instead.\n";
                 return 1;
             }
@@ -194,7 +194,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 1;
         }
@@ -206,7 +206,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
     cli.pvalue_threshold = settings.p_value_threshold;
 
     if (cli.alignment_file.empty()) {
-        std::cerr << "Error: --alignment is required.\n\n";
+        std::cerr << Console::danger("Error: --alignment is required.\n\n");
         print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
     }

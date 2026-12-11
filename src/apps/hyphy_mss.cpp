@@ -129,14 +129,14 @@ int run_mss(int argc, char* argv[]) {
             print_mss_usage(argv[0]);
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_mss_usage(argv[0]);
             return 1;
         }
     }
 
     if (cli.alignment_file.empty() && filelist_path.empty()) {
-        std::cerr << "Error: Either --alignment <file> or --filelist <file> is required.\n\n";
+        std::cerr << Console::danger("Error: Either --alignment <file> or --filelist <file> is required.\n\n");
         print_mss_usage(argv[0]);
         return 1;
     }

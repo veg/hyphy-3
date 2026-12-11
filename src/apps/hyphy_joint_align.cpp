@@ -153,13 +153,13 @@ int run_joint_align(int argc, char* argv[]) {
         } else if (arg == "--quiet" || arg == "-q") {
             settings.quiet = true;
         } else {
-            std::cerr << "Error: Unknown argument '" << arg << "'. Use --help for usage.\n";
+            std::cerr << Console::danger("Error: Unknown argument '") << arg << "'. Use --help for usage.\n";
             return 1;
         }
     }
 
     if (unaligned_path.empty() && aln_path.empty() && score_aln_paths.empty()) {
-        std::cerr << "Error: Specify --unaligned <fasta>, --alignment <msa>, or --score-alignments <f1,f2,...>.\n\n";
+        std::cerr << Console::danger("Error: Specify --unaligned <fasta>, --alignment <msa>, or --score-alignments <f1,f2,...>.\n\n");
         print_usage(argv[0]);
         return 1;
     }
