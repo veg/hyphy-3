@@ -173,7 +173,7 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
             print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+            std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
             return 1;
         }
@@ -186,7 +186,7 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
     cli.pvalue_threshold = settings.p_value_threshold;
 
     if (cli.alignment_file.empty()) {
-        std::cerr << "Error: --alignment is required.\n\n";
+        std::cerr << Console::danger("Error: --alignment is required.\n\n");
         print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
         return 1;
     }

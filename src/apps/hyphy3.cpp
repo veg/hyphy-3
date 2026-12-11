@@ -250,7 +250,7 @@ int main(int argc, char* argv[]) {
     if (auto rc = try_dispatch_subcommand(cmd, sub_argc, sub_argv.data())) {
         return *rc;
     }
-    std::cerr << "Error: Unknown analysis '" << cmd << "'.\n\n";
+    std::cerr << Console::danger("Error: Unknown analysis '") << cmd << "'.\n\n";
     print_hyphy3_usage(argv[0]);
     return 1;
 }
