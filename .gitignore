@@ -42,7 +42,6 @@ generated/
 !examples/**/*.json
 !tests/data/*.json
 tests/data/*.GARD.json
-tests/data/rbp3.nex
 !schemas/**/*.json
 !viz/**/*.json
 !workers/**/*.json

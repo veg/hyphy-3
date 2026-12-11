@@ -28,7 +28,7 @@ RUN cmake -S /src -B /build -G Ninja \
     -DHYPHY3_GIT_COMMIT=docker \
     -DHYPHY3_BUILD_TESTS=OFF \
     -DHYPHY3_ENABLE_SQLITE=OFF \
-    && cmake --build /build --target \
+    && cmake --build /build -j2 --target \
         hyphy3 \
         hyphy3-fel \
         hyphy3-contrast-fel \
