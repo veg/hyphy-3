@@ -77,7 +77,22 @@ run("${HYPHY3}" absrel --alignment "${DATA_DIR}/cd2_reduced.fna" --tree "${DATA_
     --max-rates 2 --threads 2 --no-progress --legacy-json --output absrel.legacy.json --html absrel.legacy.html)
 check_report("${WORK_DIR}/absrel.legacy.html" hyphy-viewer)
 
-# 8. Analyses without a viewer are refused with a clear error rather than mis-rendered
+# 8. WALRUS (characterize) JSON dossiers render via hyphy3 report
+run("${HYPHY3}" walrus --alignment "${DATA_DIR}/cd2_reduced.fna" --tree "${DATA_DIR}/cd2_reduced.nwk"
+    --no-spr --threads 2 --quiet --no-html --output walrus.json)
+run("${HYPHY3}" report walrus.json --html walrus.report.html)
+if(NOT EXISTS "${WORK_DIR}/walrus.report.html")
+    message(FATAL_ERROR "WALRUS report not written: ${WORK_DIR}/walrus.report.html")
+endif()
+file(READ "${WORK_DIR}/walrus.report.html" walrus_html)
+foreach(needle "<!DOCTYPE html>" "WALRUS" "characterize")
+    string(FIND "${walrus_html}" "${needle}" wpos)
+    if(wpos EQUAL -1)
+        message(FATAL_ERROR "walrus.report.html is missing '${needle}'")
+    endif()
+endforeach()
+
+# 9. Analyses without a viewer are refused with a clear error rather than mis-rendered
 file(WRITE "${WORK_DIR}/busted.json" "{\"analysis\": {\"id\": \"busted\"}}")
 execute_process(COMMAND "${HYPHY3}" report busted.json --html busted.html WORKING_DIRECTORY "${WORK_DIR}"
                 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)

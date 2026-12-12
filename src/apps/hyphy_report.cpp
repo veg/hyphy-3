@@ -1,10 +1,51 @@
+#include "hyphy/analyses/characterize.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/report/html_report.hpp"
 
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 
 using namespace hyphy::core;
+
+namespace {
+
+void write_report_from_file(const std::string& json_path, const std::string& html_path) {
+    std::ifstream in(json_path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("Cannot create HTML report: unable to read " + json_path);
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    const std::string json_text = buffer.str();
+
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_text);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("Cannot create HTML report: input is not valid JSON (" + std::string(e.what()) + ")");
+    }
+
+    const std::string method = hyphy::report::detect_analysis(j);
+    const std::string html =
+        (method == "characterize" || method == "walrus")
+            ? hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(
+                  json_text, hyphy::report::detail::basename(json_path))
+            : hyphy::report::render_html(json_text, json_path);
+
+    std::ofstream out(html_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("Cannot create HTML report: unable to write " + html_path);
+    }
+    out << html;
+    if (!out) {
+        throw std::runtime_error("Cannot create HTML report: write failed for " + html_path);
+    }
+}
+
+}  // namespace
 
 static void print_report_usage(const char* prog) {
     std::cout << Console::bold("Usage:") << " " << prog << " " << Console::accent("<result.json>") << " "
@@ -12,7 +53,8 @@ static void print_report_usage(const char* prog) {
               << "Write a self-contained interactive HTML report for an existing result JSON\n"
               << "(hyphy3 v3 or legacy HyPhy 2.5 / Datamonkey format). The report needs no network\n"
               << "access and opens directly from disk in any browser.\n\n"
-              << Console::bold("Supported analyses:") << " " << hyphy::report::supported_analyses_text() << "\n\n"
+              << Console::bold("Supported analyses:") << " " << hyphy::report::supported_analyses_text()
+              << ", WALRUS\n\n"
               << Console::bold("Options:") << "\n"
               << "  " << Console::brand("--html") << " <file>   Output HTML file (default: <result.json> with .html extension)\n"
               << "  " << Console::brand("--help, -h") << "      Show this help message\n";
@@ -51,7 +93,7 @@ int run_report(int argc, char* argv[]) {
     }
 
     try {
-        hyphy::report::write_html_report(json_file, html_file);
+        write_report_from_file(json_file, html_file);
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: ") << e.what() << "\n";
         return 1;

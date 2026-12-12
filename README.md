@@ -46,6 +46,11 @@
   hyphy3 walrus --input data.nex --branches "Primate_Clade" --html primate_dossier.html
   ```
 
+#### Viewing JSON Results & HyPhy Vision Compatibility
+
+- **Unified WALRUS JSON files (`.walrus.json` / `characterize` v3 schema):** Open the self-contained `--html` report directly, re-render an existing `.walrus.json` offline with `hyphy3 report result.walrus.json`, or drag-and-drop the `.json` file onto **[https://veg.github.io/hyphy-3/](https://veg.github.io/hyphy-3/)**.
+- **HyPhy Vision (`https://vision.hyphy.org/`):** Classic HyPhy Vision reads single-method HyPhy 2.5 JSON schemas and does not parse unified 4-stage WALRUS dossiers. To inspect an individual method in HyPhy Vision, run that standalone analysis with `--legacy-json` (e.g., `hyphy3-absrel --legacy-json`, `hyphy3-busted --legacy-json`, `hyphy3-fel --legacy-json`, `hyphy3-meme --legacy-json`, or `hyphy3-relax --legacy-json`) and load the resulting JSON into the matching method page on `vision.hyphy.org`.
+
 ---
 
 ## 🏗️ Main Architectural Components
