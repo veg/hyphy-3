@@ -246,6 +246,24 @@ int main() {
             }
         }
         assert(json_fg_count == expected_fg);
+        auto j_fg = nlohmann::json::parse(CharacterizeEngine::to_json(res_fg));
+        assert(j_fg["branch_profiles"].size() == res_fg.branch_profiles.size());
+        for (size_t i = 0; i < res_fg.branch_profiles.size(); ++i) {
+            const auto& bp = res_fg.branch_profiles[i];
+            const auto& jb = j_fg["branch_profiles"][i];
+            assert(jb.contains("synonymous_subs_per_site"));
+            assert(jb.contains("nonsynonymous_subs_per_site"));
+            double ds = jb["synonymous_subs_per_site"].get<double>();
+            double dn = jb["nonsynonymous_subs_per_site"].get<double>();
+            assert(std::isfinite(ds) && ds >= 0.0);
+            assert(std::isfinite(dn) && dn >= 0.0);
+            assert(std::abs(ds - bp.synonymous_subs_per_site) < 1e-12);
+            assert(std::abs(dn - bp.nonsynonymous_subs_per_site) < 1e-12);
+            assert(std::abs((ds + dn) - bp.branch_length_subs) < 1e-9);
+            if (bp.branch_length_subs > 1e-6) {
+                assert(ds > 0.0);
+            }
+        }
         std::cout << "[PASS] User-Specified Branch Tag (-b Foreground) Partition & model_tag Preservation (#33)\n";
     }
 

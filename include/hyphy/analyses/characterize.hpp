@@ -158,6 +158,8 @@ struct BranchEvolutionaryProfile {
     std::string model_tag;
     bool is_leaf = false;
     Scalar branch_length_subs = 0.0;
+    Scalar synonymous_subs_per_site = 0.0;
+    Scalar nonsynonymous_subs_per_site = 0.0;
     std::string compositional_regime = "Neutral";
     std::array<Scalar, 3> directional_weights = {0.0, 1.0, 0.0}; // Decision 4: Softmax weights [w_AT, w_Neu, w_GC]
     Scalar gc_cp3 = 0.50;
@@ -785,6 +787,8 @@ public:
                 {"model_tag", bp.model_tag},
                 {"is_leaf", bp.is_leaf},
                 {"branch_length_subs", finite_or_null(bp.branch_length_subs)},
+                {"synonymous_subs_per_site", finite_or_null(bp.synonymous_subs_per_site)},
+                {"nonsynonymous_subs_per_site", finite_or_null(bp.nonsynonymous_subs_per_site)},
                 {"compositional_regime", bp.compositional_regime},
                 {"directional_weights", finite_vec(bp.directional_weights)},
                 {"gc_cp3", finite_or_null(bp.gc_cp3)},
@@ -2716,7 +2720,7 @@ function hoverBranch(evt, brName) {
   }
   const html = `
     <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Branch: ${escHtml(bp.branch_name)} ${bp.is_leaf ? '(Leaf)' : '(Internal)'}</div>
-    <div>Length: <b>${fmtNum(bp.branch_length_subs, 4)} subs/codon</b> &bull; Macro-Regime: <b>${escHtml(bp.macro_regime)}</b></div>
+    <div>Length: <b>${fmtNum(bp.branch_length_subs, 4)} subs/site</b>${bp.synonymous_subs_per_site != null && bp.nonsynonymous_subs_per_site != null ? ` (syn: <b>${fmtNum(bp.synonymous_subs_per_site, 4)}</b>, nonsyn: <b>${fmtNum(bp.nonsynonymous_subs_per_site, 4)}</b>)` : ''} &bull; Macro-Regime: <b>${escHtml(bp.macro_regime)}</b></div>
     <div>GC3 Drift Regime: <b>${escHtml(bp.compositional_regime)}</b> (CP3 GC = <b>${fmtNum((bp.gc_cp3 || 0) * 100, 1)}%</b>)</div>
     <div>aBSREL: <b>&omega;<sup>+</sup> = ${fmtNum(bp.omega_plus, 2)}</b> (${fmtNum((bp.weight_plus || 0) * 100, 1)}%), p = <b>${fmtP(bp.absrel_p_value)}</b> (Holm p = ${fmtP(bp.absrel_holm_p)})</div>
     <div>RELAX: <b>K<sub>b</sub> = ${fmtNum(bp.relax_k, 2)}</b>, p = <b>${fmtP(bp.relax_p_value)}</b> (<b>${escHtml(bp.relax_call)}</b>)</div>
@@ -6316,6 +6320,37 @@ private:
             bp.omega_plus = w_pl_opt;
             bp.weight_plus = wb_opt;
             bp.absrel_lrt = std::max<Scalar>(0.0, 2.0 * (alt_br_ll - null_br_ll));
+            {
+                Scalar syn_codon_rate = 0.0;
+                Scalar nonsyn_codon_rate = 0.0;
+                if (num_k_regimes == 3) {
+                    for (size_t k_reg = 0; k_reg < 3; ++k_reg) {
+                        syn_codon_rate += bp.directional_weights[k_reg] * m_syn_reg[k_reg].scale_factor;
+                        nonsyn_codon_rate += bp.directional_weights[k_reg] * m_non_reg[k_reg].scale_factor;
+                    }
+                } else {
+                    syn_codon_rate = m_syn_reg[0].scale_factor;
+                    nonsyn_codon_rate = m_non_reg[0].scale_factor;
+                }
+                const Scalar null_branch_omega =
+                    (1.0 - best_wb2) * omega_grid[best_gb1] + best_wb2 * omega_grid[best_gb2];
+                const Scalar alt_branch_omega =
+                    (1.0 - bp.weight_plus) * bp.omega_bg + bp.weight_plus * bp.omega_plus;
+                const size_t n_aicc = std::max<size_t>(4, N * C);
+                const Scalar aicc_penalty = 4.0 + 12.0 / static_cast<Scalar>(n_aicc - 3);
+                const Scalar eff_branch_omega = (bp.absrel_lrt > aicc_penalty) ? alt_branch_omega : null_branch_omega;
+                const Scalar syn_flux = std::max<Scalar>(0.0, syn_codon_rate);
+                const Scalar nonsyn_flux = std::max<Scalar>(0.0, eff_branch_omega * nonsyn_codon_rate);
+                const Scalar total_flux = syn_flux + nonsyn_flux;
+                const Scalar total_bl = std::max<Scalar>(0.0, bp.branch_length_subs);
+                if (total_flux > 1e-15) {
+                    bp.synonymous_subs_per_site = total_bl * (syn_flux / total_flux);
+                    bp.nonsynonymous_subs_per_site = total_bl * (nonsyn_flux / total_flux);
+                } else {
+                    bp.synonymous_subs_per_site = 0.0;
+                    bp.nonsynonymous_subs_per_site = 0.0;
+                }
+            }
             bp.absrel_p_value = (bp.absrel_lrt <= 1e-6)
                 ? 1.0 : (0.40 * stats::chi2_p_value(bp.absrel_lrt, 1.0) +
                          0.60 * stats::chi2_p_value(bp.absrel_lrt, 2.0));

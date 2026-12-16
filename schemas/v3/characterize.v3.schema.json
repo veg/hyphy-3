@@ -430,6 +430,8 @@
           "model_tag": { "type": "string" },
           "is_leaf": { "type": "boolean" },
           "branch_length_subs": { "type": "number", "minimum": 0 },
+          "synonymous_subs_per_site": { "type": "number", "minimum": 0 },
+          "nonsynonymous_subs_per_site": { "type": "number", "minimum": 0 },
           "compositional_regime": { "type": "string" },
           "directional_weights": {
             "type": "array",
@@ -464,6 +466,8 @@
           "model_tag",
           "is_leaf",
           "branch_length_subs",
+          "synonymous_subs_per_site",
+          "nonsynonymous_subs_per_site",
           "compositional_regime",
           "directional_weights",
           "gc_cp3",
