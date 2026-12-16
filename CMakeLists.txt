@@ -553,24 +553,29 @@ if(NOT HYPHY3_STANDALONE_SYMLINKS)
 endif()
 
 include(GNUInstallDirs)
-install(TARGETS ${_hyphy3_cli_targets}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-if(HYPHY3_STANDALONE_SYMLINKS)
-    # Same names the standalone executables would have installed. Created
-    # relative so the links keep working if the install tree is relocated
-    # (conda prefix relocation, moved DESTDIR staging, etc.). Declared after
-    # install(TARGETS) so the driver and bindir already exist; install()
-    # commands run in declaration order.
-    foreach(_alias IN LISTS _hyphy3_subcommand_aliases)
-        install(CODE "
-            file(MAKE_DIRECTORY
-                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
-            execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
-                hyphy3
-                \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/hyphy3-${_alias}\")
-        ")
-    endforeach()
+# Wheel builds (scikit-build-core) install only the nanobind module via the
+# _hyphy3 rule below; the CLI driver + alias symlinks are packaged separately
+# (e.g. the conda `hyphy3` package).
+if(NOT DEFINED SKBUILD)
+    install(TARGETS ${_hyphy3_cli_targets}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    if(HYPHY3_STANDALONE_SYMLINKS)
+        # Same names the standalone executables would have installed. Created
+        # relative so the links keep working if the install tree is relocated
+        # (conda prefix relocation, moved DESTDIR staging, etc.). Declared after
+        # install(TARGETS) so the driver and bindir already exist; install()
+        # commands run in declaration order.
+        foreach(_alias IN LISTS _hyphy3_subcommand_aliases)
+            install(CODE "
+                file(MAKE_DIRECTORY
+                    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+                execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+                    hyphy3
+                    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/hyphy3-${_alias}\")
+            ")
+        endforeach()
+    endif()
 endif()
 
 if(HYPHY3_BUILD_TESTS)

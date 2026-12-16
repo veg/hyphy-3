@@ -1,6 +1,8 @@
 """
 HyPhy 3: Next-Generation High-Performance Molecular Evolution & Phylogenetics
 """
+from importlib.metadata import PackageNotFoundError, version as _dist_version
+
 from _hyphy3 import (
     # Core data types
     GeneticCode,
@@ -93,7 +95,12 @@ from _hyphy3 import (
 
 from . import autograd
 
-__version__ = "3.0.0"
+try:
+    __version__ = _dist_version("hyphy3")
+except PackageNotFoundError:
+    # Fallback for imports without installed dist metadata (e.g. PYTHONPATH).
+    # Keep in sync with [project] version in pyproject.toml.
+    __version__ = "0.2.0"
 __all__ = [
     "GeneticCode",
     "Tree",
