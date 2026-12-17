@@ -28,7 +28,19 @@ class TestHyPhy3Python(unittest.TestCase):
         cls.assertTrue(os.path.exists(cls.adh_path), f"Test data not found at {cls.adh_path}")
 
     def test_version_and_imports(self):
-        self.assertEqual(hyphy3.__version__, "3.0.0")
+        pyproject_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "pyproject.toml"))
+        with open(pyproject_path, encoding="utf-8") as f:
+            text = f.read()
+        try:
+            import tomllib
+            expected_version = tomllib.loads(text)["project"]["version"]
+        except ImportError:
+            import re
+            match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+            self.assertIsNotNone(match, f"Version not found in {pyproject_path}")
+            expected_version = match.group(1)
+        self.assertEqual(expected_version, "0.2.0")
+        self.assertEqual(hyphy3.__version__, expected_version)
         code = hyphy3.GeneticCode.universal()
         self.assertEqual(code.name, "Universal")
         self.assertEqual(code.num_sense_codons, 61)

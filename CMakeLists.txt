@@ -628,9 +628,11 @@ if(Python_FOUND)
                 src/python/bindings.cpp
             )
             target_link_libraries(_hyphy3 PRIVATE hyphy3_core hyphy3_emitters)
-            set_target_properties(_hyphy3 PROPERTIES
-                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python"
-            )
+            if(NOT DEFINED SKBUILD)
+                set_target_properties(_hyphy3 PROPERTIES
+                    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python"
+                )
+            endif()
             # Wheel/sdist installs (scikit-build-core): extension lands at the
             # wheel root so `import _hyphy3` works after `pip install .`.
             if(DEFINED SKBUILD)
