@@ -8,6 +8,7 @@
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/eigen/dense.h>
 
 #include "hyphy/core/types.hpp"
@@ -36,6 +37,9 @@
 #include "hyphy/core/preferences.hpp"
 #include "hyphy/core/esm_bridge.hpp"
 #include "hyphy/analyses/esm_selection.hpp"
+#include "hyphy/analyses/epistatic_landscape.hpp"
+#include "hyphy/analyses/code_scan.hpp"
+#include "hyphy/analyses/dual_frame.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -56,6 +60,7 @@ NB_MODULE(_hyphy3, m) {
     nb::class_<TreeNode>(m, "TreeNode")
         .def_ro("id", &TreeNode::id)
         .def_ro("name", &TreeNode::name)
+        .def_ro("support_label", &TreeNode::support_label)
         .def_ro("parent_id", &TreeNode::parent_id)
         .def_ro("children", &TreeNode::children)
         .def_rw("branch_length", &TreeNode::branch_length)
@@ -189,6 +194,10 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("total_branch_length", &SiteResult::total_branch_length)
         .def_ro("log_l_alt", &SiteResult::log_l_alt)
         .def_ro("log_l_null", &SiteResult::log_l_null)
+        .def_ro("expected_neutral_nonsyn", &SiteResult::expected_neutral_nonsyn)
+        .def_ro("invariant_aa_zero_ds", &SiteResult::invariant_aa_zero_ds)
+        .def_ro("in_synonymous_island", &SiteResult::in_synonymous_island)
+        .def_ro("invariant_diagnostic", &SiteResult::invariant_diagnostic)
         .def_ro("subs", &SiteResult::subs);
 
     nb::class_<FELAnalyzer>(m, "FELAnalyzer")
@@ -423,6 +432,45 @@ NB_MODULE(_hyphy3, m) {
         }, "show_progress"_a = false, "force_progress"_a = false, nb::call_guard<nb::gil_scoped_release>());
 
     // RELAX Results & Analyzer
+    nb::enum_<RELAXDomainOmegaMode>(m, "RELAXDomainOmegaMode")
+        .value("Auto", RELAXDomainOmegaMode::Auto)
+        .value("SharedSupport", RELAXDomainOmegaMode::SharedSupport)
+        .value("Independent", RELAXDomainOmegaMode::Independent);
+
+    nb::class_<RELAXDomainFitRow>(m, "RELAXDomainFitRow")
+        .def(nb::init<>())
+        .def_ro("name", &RELAXDomainFitRow::name)
+        .def_ro("range_1based", &RELAXDomainFitRow::range_1based)
+        .def_ro("num_codons", &RELAXDomainFitRow::num_codons)
+        .def_ro("k", &RELAXDomainFitRow::k)
+        .def_ro("log_l_null", &RELAXDomainFitRow::log_l_null)
+        .def_ro("log_l_alt", &RELAXDomainFitRow::log_l_alt)
+        .def_ro("lrt", &RELAXDomainFitRow::lrt)
+        .def_ro("p_value", &RELAXDomainFitRow::p_value)
+        .def_ro("holm_p_value", &RELAXDomainFitRow::holm_p_value)
+        .def_ro("call", &RELAXDomainFitRow::call)
+        .def_ro("mean_test_coverage", &RELAXDomainFitRow::mean_test_coverage)
+        .def_ro("mean_reference_coverage", &RELAXDomainFitRow::mean_reference_coverage)
+        .def_ro("test_to_ref_coverage_ratio", &RELAXDomainFitRow::test_to_ref_coverage_ratio)
+        .def_ro("truncation_flag", &RELAXDomainFitRow::truncation_flag);
+
+    nb::class_<RELAXDomainAnalysis>(m, "RELAXDomainAnalysis")
+        .def(nb::init<>())
+        .def_ro("enabled", &RELAXDomainAnalysis::enabled)
+        .def_ro("omega_mode", &RELAXDomainAnalysis::omega_mode)
+        .def_ro("num_domains", &RELAXDomainAnalysis::num_domains)
+        .def_ro("log_l_h0_all_k1", &RELAXDomainAnalysis::log_l_h0_all_k1)
+        .def_ro("log_l_h1_shared_k", &RELAXDomainAnalysis::log_l_h1_shared_k)
+        .def_ro("shared_k", &RELAXDomainAnalysis::shared_k)
+        .def_ro("log_l_h2_domain_k", &RELAXDomainAnalysis::log_l_h2_domain_k)
+        .def_ro("shared_vs_null_lrt", &RELAXDomainAnalysis::shared_vs_null_lrt)
+        .def_ro("shared_vs_null_p_value", &RELAXDomainAnalysis::shared_vs_null_p_value)
+        .def_ro("heterogeneity_lrt", &RELAXDomainAnalysis::heterogeneity_lrt)
+        .def_ro("heterogeneity_df", &RELAXDomainAnalysis::heterogeneity_df)
+        .def_ro("heterogeneity_p_value", &RELAXDomainAnalysis::heterogeneity_p_value)
+        .def_ro("domains_decoupled", &RELAXDomainAnalysis::domains_decoupled)
+        .def_ro("domains", &RELAXDomainAnalysis::domains);
+
     nb::class_<RELAXSettings>(m, "RELAXSettings")
         .def(nb::init<>())
         .def_rw("p_value_threshold", &RELAXSettings::p_value_threshold)
@@ -433,7 +481,22 @@ NB_MODULE(_hyphy3, m) {
         .def_rw("refine_branch_lengths", &RELAXSettings::refine_branch_lengths)
         .def_rw("max_joint_cycles", &RELAXSettings::max_joint_cycles)
         .def_rw("joint_tolerance", &RELAXSettings::joint_tolerance)
+        .def_rw("min_taxon_coverage", &RELAXSettings::min_taxon_coverage)
+        .def_rw("domains_spec", &RELAXSettings::domains_spec)
+        .def_rw("domains_only", &RELAXSettings::domains_only)
+        .def_rw("domain_omega_mode", &RELAXSettings::domain_omega_mode)
         .def_rw("verbose", &RELAXSettings::verbose);
+
+    nb::class_<RELAXQualityAudit>(m, "RELAXQualityAudit")
+        .def(nb::init<>())
+        .def_ro("min_test_coverage", &RELAXQualityAudit::min_test_coverage)
+        .def_ro("min_reference_coverage", &RELAXQualityAudit::min_reference_coverage)
+        .def_ro("low_coverage_test_taxa", &RELAXQualityAudit::low_coverage_test_taxa)
+        .def_ro("low_coverage_reference_taxa", &RELAXQualityAudit::low_coverage_reference_taxa)
+        .def_ro("internal_stop_taxa", &RELAXQualityAudit::internal_stop_taxa)
+        .def_ro("suspect_frameshift_test_taxa", &RELAXQualityAudit::suspect_frameshift_test_taxa)
+        .def_ro("mirage_risk", &RELAXQualityAudit::mirage_risk)
+        .def_ro("warnings", &RELAXQualityAudit::warnings);
 
     nb::class_<RELAXRateDistribution>(m, "RELAXRateDistribution")
         .def(nb::init<>())
@@ -477,6 +540,8 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("test_branches", &RELAXResult::test_branches)
         .def_ro("reference_branches", &RELAXResult::reference_branches)
         .def_ro("branch_class", &RELAXResult::branch_class)
+        .def_ro("quality_audit", &RELAXResult::quality_audit)
+        .def_ro("domain_analysis", &RELAXResult::domain_analysis)
         .def_ro("runtime_seconds", &RELAXResult::runtime_seconds)
         .def("to_json", [](const RELAXResult& res, const Tree& tree, const Alignment& aln, const std::string& fmt) {
             auto format = (fmt == "legacy") ? JSONFormat::Legacy : JSONFormat::ModernV3;
@@ -671,7 +736,9 @@ NB_MODULE(_hyphy3, m) {
         .def_rw("compress_identical_tips", &ForecastSettings::compress_identical_tips)
         .def_rw("mode", &ForecastSettings::mode)
         .def_rw("reference_taxon", &ForecastSettings::reference_taxon)
-        .def_rw("p_value_threshold", &ForecastSettings::p_value_threshold);
+        .def_rw("p_value_threshold", &ForecastSettings::p_value_threshold)
+        .def_rw("landscape_priors", &ForecastSettings::landscape_priors)
+        .def_rw("landscape_field", &ForecastSettings::landscape_field);
 
     nb::class_<ForecastSiteResult>(m, "ForecastSiteResult")
         .def_ro("site_index", &ForecastSiteResult::site_index)
@@ -1225,9 +1292,9 @@ NB_MODULE(_hyphy3, m) {
     nb::class_<Preferences>(m, "Preferences")
         .def(nb::init<>())
         .def_static("from_csv", &Preferences::from_csv, "filepath"_a, "minpref"_a = 0.002)
-        .def_static("from_site_priors_json", &Preferences::from_site_priors_json, "filepath"_a)
-        .def_static("from_site_priors_json_str", &Preferences::from_site_priors_json_str, "json_str"_a)
-        .def_static("load_auto", &Preferences::load_auto, "filepath"_a, "minpref"_a = 0.002)
+        .def_static("from_site_priors_json", &Preferences::from_site_priors_json, "filepath"_a, "use_medoid_coupled_field"_a = false)
+        .def_static("from_site_priors_json_str", &Preferences::from_site_priors_json_str, "json_str"_a, "use_medoid_coupled_field"_a = false)
+        .def_static("load_auto", &Preferences::load_auto, "filepath"_a, "minpref"_a = 0.002, "use_medoid_coupled_field"_a = false)
         .def_static("uniform", &Preferences::uniform, "num_sites"_a)
         .def_static("from_log_potentials", [](const Matrix& H, const SitePriorsMetadata& meta) {
             if (H.cols() != 20) {
@@ -1396,4 +1463,571 @@ NB_MODULE(_hyphy3, m) {
                     [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMMemeResult& r) {
                         return ESMSelectionAnalyzer::to_modern_json("esm_meme", t, a, b, s, Provenance{}, "", nullptr, nullptr, &r).dump(2);
                     }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a);
+
+    // HyphAeon-Gen Epistatic Landscape (v0.4.0, v4 Sparse-J)
+    nb::class_<LandscapeCalib>(m, "LandscapeCalib")
+        .def(nb::init<>())
+        .def_rw("kappa_0", &LandscapeCalib::kappa_0)
+        .def_rw("delta_2h", &LandscapeCalib::delta_2h)
+        .def_rw("delta_3h", &LandscapeCalib::delta_3h)
+        .def_rw("c_0", &LandscapeCalib::c_0)
+        .def_rw("omega_0", &LandscapeCalib::omega_0)
+        .def_rw("beta_0", &LandscapeCalib::beta_0)
+        .def_rw("c_tree", &LandscapeCalib::c_tree)
+        .def_rw("turnover_ratio_val", &LandscapeCalib::turnover_ratio_val);
+
+    nb::class_<LandscapeEdge>(m, "LandscapeEdge")
+        .def(nb::init<>())
+        .def_ro("i", &LandscapeEdge::i)
+        .def_ro("j", &LandscapeEdge::j)
+        .def_ro("codon_i_1based", &LandscapeEdge::codon_i_1based)
+        .def_ro("codon_j_1based", &LandscapeEdge::codon_j_1based)
+        .def_ro("frobenius", &LandscapeEdge::frobenius)
+        .def_ro("esm2_contact", &LandscapeEdge::esm2_contact)
+        .def_ro("aeon_coevo_z", &LandscapeEdge::aeon_coevo_z)
+        .def_ro("phylo_coevo_z", &LandscapeEdge::phylo_coevo_z)
+        .def_ro("alpha_sym", &LandscapeEdge::alpha_sym)
+        .def_prop_ro("J_ij", [](const LandscapeEdge& e) -> Matrix { return Matrix(e.J_ij); });
+
+    nb::class_<LandscapePriors>(m, "LandscapePriors")
+        .def(nb::init<>())
+        .def_static("is_landscape_json_str", &LandscapePriors::is_landscape_json_str, "json_str"_a)
+        .def_static("is_landscape_json_file", &LandscapePriors::is_landscape_json_file, "filepath"_a)
+        .def_static("from_json_file", &LandscapePriors::from_json_file, "filepath"_a)
+        .def_static("from_json_str", &LandscapePriors::from_json_str, "json_str"_a)
+        .def("to_preferences",
+             [](const LandscapePriors& l, const std::string& field) { return l.to_preferences(field); },
+             "field"_a = "w_r3")
+        .def("slice_by_col_map", &LandscapePriors::slice_by_col_map,
+             "col_map"_a, "expected_full_cols"_a = 0)
+        .def("slice_for_alignment",
+             [](const LandscapePriors& l, const Alignment& aln) { return l.slice_for_alignment(aln); },
+             "alignment"_a)
+        .def("apply_depth_pair_gate", &LandscapePriors::apply_depth_pair_gate, "mode"_a = "auto")
+        .def_ro("schema", &LandscapePriors::schema)
+        .def_ro("model_name", &LandscapePriors::model_name)
+        .def_ro("gene_id", &LandscapePriors::gene_id)
+        .def_ro("reference_taxon", &LandscapePriors::reference_taxon)
+        .def_ro("reference_sequence_aa", &LandscapePriors::reference_sequence_aa)
+        .def_ro("num_sites", &LandscapePriors::num_sites)
+        .def_ro("num_taxa", &LandscapePriors::num_taxa)
+        .def_ro("rank", &LandscapePriors::rank)
+        .def_ro("orig_codon_pos_1based", &LandscapePriors::orig_codon_pos_1based)
+        .def_ro("reference_imputed_positions_1based", &LandscapePriors::reference_imputed_positions_1based)
+        .def_ro("calib", &LandscapePriors::calib)
+        .def_ro("m_max", &LandscapePriors::m_max)
+        .def_ro("c_tree_r3", &LandscapePriors::c_tree_r3)
+        .def_ro("c_tree_r4", &LandscapePriors::c_tree_r4)
+        .def_ro("c_tree_bridge_eval", &LandscapePriors::c_tree_bridge_eval)
+        .def_ro("c_tree_r4_role", &LandscapePriors::c_tree_r4_role)
+        .def_ro("depth_gate_pairs_active", &LandscapePriors::depth_gate_pairs_active)
+        .def_prop_ro("pi_pos_tcag", [](const LandscapePriors& l) -> Matrix { return Matrix(l.pi_pos_tcag); })
+        .def_ro("pi_cf_tcag", &LandscapePriors::pi_cf_tcag)
+        .def_prop_ro("log_potentials", [](const LandscapePriors& l) -> Matrix { return Matrix(l.log_potentials); })
+        .def_prop_ro("w_esm", [](const LandscapePriors& l) -> Matrix { return Matrix(l.w_esm); })
+        .def_prop_ro("w_r3", [](const LandscapePriors& l) -> Matrix { return Matrix(l.w_r3); })
+        .def_prop_ro("w_r4_unary", [](const LandscapePriors& l) -> Matrix { return Matrix(l.w_r4_unary); })
+        .def_prop_ro("w_eff_medoid", [](const LandscapePriors& l) -> Matrix { return Matrix(l.w_eff_medoid); })
+        .def_prop_ro("pi_site_20", [](const LandscapePriors& l) -> Matrix { return Matrix(l.pi_site_20); })
+        .def_ro("rho_i", &LandscapePriors::rho_i)
+        .def_ro("alpha_r3", &LandscapePriors::alpha_r3)
+        .def_ro("omega_r3", &LandscapePriors::omega_r3)
+        .def_ro("gamma_prior_weight", &LandscapePriors::gamma_prior_weight)
+        .def_ro("eta_evidence_gate", &LandscapePriors::eta_evidence_gate)
+        .def_ro("num_active_undir_edges", &LandscapePriors::num_active_undir_edges)
+        .def_ro("active_edges", &LandscapePriors::active_edges);
+
+    nb::class_<EpistaticConfig>(m, "EpistaticConfig")
+        .def(nb::init<>())
+        .def_rw("run_fel", &EpistaticConfig::run_fel)
+        .def_rw("include_eb_baseline", &EpistaticConfig::include_eb_baseline)
+        .def_rw("n_bridges", &EpistaticConfig::n_bridges)
+        .def_rw("simulate_replicates", &EpistaticConfig::simulate_replicates)
+        .def_rw("sample_denovo", &EpistaticConfig::sample_denovo)
+        .def_rw("mh_steps_per_site", &EpistaticConfig::mh_steps_per_site)
+        .def_rw("allow_imputed_ref", &EpistaticConfig::allow_imputed_ref)
+        .def_rw("allow_unconverged", &EpistaticConfig::allow_unconverged)
+        .def_rw("use_landscape_cf3x4", &EpistaticConfig::use_landscape_cf3x4)
+        .def_rw("run_asr", &EpistaticConfig::run_asr)
+        .def_rw("asr_gibbs_sweeps", &EpistaticConfig::asr_gibbs_sweeps)
+        .def_rw("asr_order_bridges", &EpistaticConfig::asr_order_bridges)
+        .def_rw("seed", &EpistaticConfig::seed)
+        .def_rw("field_for_downstream", &EpistaticConfig::field_for_downstream)
+        .def_rw("mutation_specs", &EpistaticConfig::mutation_specs);
+
+    nb::class_<HobolthStoneStratumDiag>(m, "HobolthStoneStratumDiag")
+        .def_ro("n_pairs", &HobolthStoneStratumDiag::n_pairs)
+        .def_ro("mean_ess", &HobolthStoneStratumDiag::mean_ess)
+        .def_ro("min_ess", &HobolthStoneStratumDiag::min_ess)
+        .def_ro("delta_nats", &HobolthStoneStratumDiag::delta_nats)
+        .def_ro("pure_dynamic_delta_nats", &HobolthStoneStratumDiag::pure_dynamic_delta_nats);
+
+    nb::class_<HobolthStoneResult>(m, "HobolthStoneResult")
+        .def_ro("status", &HobolthStoneResult::status)
+        .def_ro("sampling_protocol", &HobolthStoneResult::sampling_protocol)
+        .def_ro("n_cherries", &HobolthStoneResult::n_cherries)
+        .def_ro("n_pairs_selected", &HobolthStoneResult::n_pairs_selected)
+        .def_ro("n_pairs_contributing", &HobolthStoneResult::n_pairs_contributing)
+        .def_ro("n_unique_tips", &HobolthStoneResult::n_unique_tips)
+        .def_ro("n_true_sister_pairs", &HobolthStoneResult::n_true_sister_pairs)
+        .def_ro("n_bridges", &HobolthStoneResult::n_bridges)
+        .def_ro("n_cherry_codon_obs", &HobolthStoneResult::n_cherry_codon_obs)
+        .def_ro("r3_cherry_cond_ll_per_codon", &HobolthStoneResult::r3_cherry_cond_ll_per_codon)
+        .def_ro("r4_hobolth_stone_delta_total_nats", &HobolthStoneResult::r4_hobolth_stone_delta_total_nats)
+        .def_ro("r4_hobolth_stone_delta_se_nats", &HobolthStoneResult::r4_hobolth_stone_delta_se_nats)
+        .def_ro("r4_hobolth_stone_delta_per_codon", &HobolthStoneResult::r4_hobolth_stone_delta_per_codon)
+        .def_ro("r4_cherry_cond_ll_per_codon", &HobolthStoneResult::r4_cherry_cond_ll_per_codon)
+        .def_ro("mean_ESS", &HobolthStoneResult::mean_ESS)
+        .def_ro("min_ESS", &HobolthStoneResult::min_ESS)
+        .def_ro("median_ESS", &HobolthStoneResult::median_ESS)
+        .def_ro("max_dlam_drift", &HobolthStoneResult::max_dlam_drift)
+        .def_ro("onebody_mf_rho_delta_nats", &HobolthStoneResult::onebody_mf_rho_delta_nats)
+        .def_ro("onebody_medoid_delta_nats", &HobolthStoneResult::onebody_medoid_delta_nats)
+        .def_ro("pure_dynamic_epistasis_delta_nats", &HobolthStoneResult::pure_dynamic_epistasis_delta_nats)
+        .def_ro("pure_dynamic_over_medoid_delta_nats", &HobolthStoneResult::pure_dynamic_over_medoid_delta_nats)
+        .def_ro("shallow", &HobolthStoneResult::shallow)
+        .def_ro("medium", &HobolthStoneResult::medium)
+        .def_ro("deep", &HobolthStoneResult::deep)
+        .def_ro("n_double_var_coupled_cherry_events", &HobolthStoneResult::n_double_var_coupled_cherry_events)
+        .def_ro("mean_cherry_chimera_work_W", &HobolthStoneResult::mean_cherry_chimera_work_W)
+        .def_ro("n_true_sister_double_var_events", &HobolthStoneResult::n_true_sister_double_var_events)
+        .def_ro("true_sister_cherry_chimera_work_W", &HobolthStoneResult::true_sister_cherry_chimera_work_W);
+
+    nb::class_<FELSitewiseResult>(m, "FELSitewiseResult")
+        .def_ro("alpha", &FELSitewiseResult::alpha)
+        .def_ro("omega", &FELSitewiseResult::omega)
+        .def_ro("lls", &FELSitewiseResult::lls)
+        .def_ro("pvals", &FELSitewiseResult::pvals)
+        .def_ro("total_ll", &FELSitewiseResult::total_ll)
+        .def_ro("n_diversifying_p010", &FELSitewiseResult::n_diversifying_p010)
+        .def_ro("n_purifying_p010", &FELSitewiseResult::n_purifying_p010);
+
+    nb::class_<LadderResult>(m, "LadderResult")
+        .def_ro("L", &LadderResult::L)
+        .def_ro("N", &LadderResult::N)
+        .def_ro("n_obs", &LadderResult::n_obs)
+        .def_ro("r0_status", &LadderResult::r0_status)
+        .def_ro("c_r0", &LadderResult::c_r0)
+        .def_ro("omega_r0", &LadderResult::omega_r0)
+        .def_ro("ll_r0", &LadderResult::ll_r0)
+        .def_ro("has_fel", &LadderResult::has_fel)
+        .def_ro("fel", &LadderResult::fel)
+        .def_ro("r2a_status", &LadderResult::r2a_status)
+        .def_ro("c_r2a", &LadderResult::c_r2a)
+        .def_ro("beta_r2a", &LadderResult::beta_r2a)
+        .def_ro("omega_r2a", &LadderResult::omega_r2a)
+        .def_ro("ll_r2a", &LadderResult::ll_r2a)
+        .def_ro("has_efel", &LadderResult::has_efel)
+        .def_ro("efel", &LadderResult::efel)
+        .def_ro("has_eb_dirichlet", &LadderResult::has_eb_dirichlet)
+        .def_ro("r2c_status", &LadderResult::r2c_status)
+        .def_ro("r2c_at_bounds", &LadderResult::r2c_at_bounds)
+        .def_ro("c_r2c", &LadderResult::c_r2c)
+        .def_ro("ll_r2c", &LadderResult::ll_r2c)
+        .def_ro("r3_status", &LadderResult::r3_status)
+        .def_ro("c_r3", &LadderResult::c_r3)
+        .def_ro("ll_r3", &LadderResult::ll_r3)
+        .def_ro("site_lls_r3", &LadderResult::site_lls_r3)
+        .def_ro("n_sites_omega_e_gt_1_05", &LadderResult::n_sites_omega_e_gt_1_05)
+        .def_ro("r4_proxy_status", &LadderResult::r4_proxy_status)
+        .def_ro("c_r4", &LadderResult::c_r4)
+        .def_ro("hobolth_stone", &LadderResult::hobolth_stone);
+
+    nb::class_<EpistaticPairRow>(m, "EpistaticPairRow")
+        .def_ro("rank", &EpistaticPairRow::rank)
+        .def_ro("idx_i_0based", &EpistaticPairRow::idx_i_0based)
+        .def_ro("idx_j_0based", &EpistaticPairRow::idx_j_0based)
+        .def_ro("codon_i_1based", &EpistaticPairRow::codon_i_1based)
+        .def_ro("codon_j_1based", &EpistaticPairRow::codon_j_1based)
+        .def_prop_ro("ref_aa_i", [](const EpistaticPairRow& r) { return std::string(1, r.ref_aa_i); })
+        .def_prop_ro("ref_aa_j", [](const EpistaticPairRow& r) { return std::string(1, r.ref_aa_j); })
+        .def_ro("seq_sep", &EpistaticPairRow::seq_sep)
+        .def_ro("idx_sep_compact", &EpistaticPairRow::idx_sep_compact)
+        .def_ro("J_frobenius", &EpistaticPairRow::J_frobenius)
+        .def_ro("J_ref_pair", &EpistaticPairRow::J_ref_pair)
+        .def_ro("esm2_contact_prob", &EpistaticPairRow::esm2_contact_prob)
+        .def_ro("aeon_coevo_z", &EpistaticPairRow::aeon_coevo_z)
+        .def_ro("phylo_coevo_z", &EpistaticPairRow::phylo_coevo_z)
+        .def_ro("n_branches_total", &EpistaticPairRow::n_branches_total)
+        .def_ro("n_branches_mut_i", &EpistaticPairRow::n_branches_mut_i)
+        .def_ro("n_branches_mut_j", &EpistaticPairRow::n_branches_mut_j)
+        .def_ro("n_same_branch_co_mut", &EpistaticPairRow::n_same_branch_co_mut)
+        .def_ro("n_same_or_parent_child_co_mut", &EpistaticPairRow::n_same_or_parent_child_co_mut)
+        .def_ro("branch_co_mut_fisher_p", &EpistaticPairRow::branch_co_mut_fisher_p)
+        .def_ro("top_favorable_pairs", &EpistaticPairRow::top_favorable_pairs)
+        .def_ro("top_clash_pairs", &EpistaticPairRow::top_clash_pairs)
+        .def_ro("n_cherry_events", &EpistaticPairRow::n_cherry_events)
+        .def_ro("mean_cherry_chimera_work_W", &EpistaticPairRow::mean_cherry_chimera_work_W);
+
+    nb::class_<ScoredVariantRow>(m, "ScoredVariantRow")
+        .def_ro("mutation", &ScoredVariantRow::mutation)
+        .def_ro("depth", &ScoredVariantRow::depth)
+        .def_ro("delta_E_rung3", &ScoredVariantRow::delta_E_rung3)
+        .def_ro("delta_E_rung4_sparsej", &ScoredVariantRow::delta_E_rung4_sparsej)
+        .def_ro("sum_single_delta_E_rung4", &ScoredVariantRow::sum_single_delta_E_rung4)
+        .def_ro("epistatic_ddE_rung4", &ScoredVariantRow::epistatic_ddE_rung4)
+        .def_ro("predicted_damage_score", &ScoredVariantRow::predicted_damage_score)
+        .def_ro("ref_sites_imputed", &ScoredVariantRow::ref_sites_imputed);
+
+    nb::class_<CoupledTreeSimResult>(m, "CoupledTreeSimResult")
+        .def_ro("jsd_status", &CoupledTreeSimResult::jsd_status)
+        .def_ro("n_jsd_eligible_sites", &CoupledTreeSimResult::n_jsd_eligible_sites)
+        .def_ro("mean_site_jsd", &CoupledTreeSimResult::mean_site_jsd)
+        .def_ro("median_site_jsd", &CoupledTreeSimResult::median_site_jsd)
+        .def_ro("n_synonymous_jumps", &CoupledTreeSimResult::n_synonymous_jumps)
+        .def_ro("n_nonsynonymous_jumps", &CoupledTreeSimResult::n_nonsynonymous_jumps)
+        .def_ro("nsyn_to_syn_jump_ratio", &CoupledTreeSimResult::nsyn_to_syn_jump_ratio)
+        .def_ro("root_mh_acc_rate", &CoupledTreeSimResult::root_mh_acc_rate);
+
+    nb::class_<DeNovoSampleRow>(m, "DeNovoSampleRow")
+        .def_ro("sample_id", &DeNovoSampleRow::sample_id)
+        .def_ro("nt_seq", &DeNovoSampleRow::nt_seq)
+        .def_ro("aa_seq", &DeNovoSampleRow::aa_seq)
+        .def_ro("aa_identity_vs_ref", &DeNovoSampleRow::aa_identity_vs_ref)
+        .def_ro("n_steps", &DeNovoSampleRow::n_steps)
+        .def_ro("acc_rate", &DeNovoSampleRow::acc_rate)
+        .def_ro("e_init", &DeNovoSampleRow::e_init)
+        .def_ro("e_final", &DeNovoSampleRow::e_final)
+        .def_ro("delta_e_relaxation", &DeNovoSampleRow::delta_e_relaxation)
+        .def_ro("incremental_energy_drift", &DeNovoSampleRow::incremental_energy_drift);
+
+    nb::class_<EpistaticASRNodeRow>(m, "EpistaticASRNodeRow")
+        .def_ro("node_id", &EpistaticASRNodeRow::node_id)
+        .def_ro("node_name", &EpistaticASRNodeRow::node_name)
+        .def_ro("mean_aa_entropy_r3", &EpistaticASRNodeRow::mean_aa_entropy_r3)
+        .def_ro("n_r4_icm_diffs_vs_r3_marg", &EpistaticASRNodeRow::n_r4_icm_diffs_vs_r3_marg)
+        .def_ro("r3_marg_nt_seq", &EpistaticASRNodeRow::r3_marg_nt_seq)
+        .def_ro("r3_marg_aa_seq", &EpistaticASRNodeRow::r3_marg_aa_seq)
+        .def_ro("r3_joint_nt_seq", &EpistaticASRNodeRow::r3_joint_nt_seq)
+        .def_ro("r3_joint_aa_seq", &EpistaticASRNodeRow::r3_joint_aa_seq)
+        .def_ro("r4_map_nt_seq", &EpistaticASRNodeRow::r4_map_nt_seq)
+        .def_ro("r4_map_aa_seq", &EpistaticASRNodeRow::r4_map_aa_seq)
+        .def_ro("p_r3_aa", &EpistaticASRNodeRow::p_r3_aa)
+        .def_ro("p_r4_aa", &EpistaticASRNodeRow::p_r4_aa)
+        .def_ro("max_r3_codon_norm_err", &EpistaticASRNodeRow::max_r3_codon_norm_err);
+
+    nb::class_<EpistaticClashRow>(m, "EpistaticClashRow")
+        .def_ro("node_id", &EpistaticClashRow::node_id)
+        .def_ro("node_name", &EpistaticClashRow::node_name)
+        .def_ro("idx_i_0based", &EpistaticClashRow::idx_i_0based)
+        .def_ro("idx_j_0based", &EpistaticClashRow::idx_j_0based)
+        .def_ro("codon_i_1based", &EpistaticClashRow::codon_i_1based)
+        .def_ro("codon_j_1based", &EpistaticClashRow::codon_j_1based)
+        .def_ro("r3_marg_pair_aa", &EpistaticClashRow::r3_marg_pair_aa)
+        .def_ro("alt_pair_aa", &EpistaticClashRow::alt_pair_aa)
+        .def_ro("h_i", &EpistaticClashRow::h_i)
+        .def_ro("h_j", &EpistaticClashRow::h_j)
+        .def_ro("min_alt_p_r3", &EpistaticClashRow::min_alt_p_r3)
+        .def_ro("delta_surrogate_nats", &EpistaticClashRow::delta_surrogate_nats);
+
+    nb::class_<BranchMutationOrderRow>(m, "BranchMutationOrderRow")
+        .def_ro("parent_node_id", &BranchMutationOrderRow::parent_node_id)
+        .def_ro("child_node_id", &BranchMutationOrderRow::child_node_id)
+        .def_ro("parent_name", &BranchMutationOrderRow::parent_name)
+        .def_ro("child_name", &BranchMutationOrderRow::child_name)
+        .def_ro("branch_length_r3", &BranchMutationOrderRow::branch_length_r3)
+        .def_ro("idx_i_0based", &BranchMutationOrderRow::idx_i_0based)
+        .def_ro("idx_j_0based", &BranchMutationOrderRow::idx_j_0based)
+        .def_ro("codon_i_1based", &BranchMutationOrderRow::codon_i_1based)
+        .def_ro("codon_j_1based", &BranchMutationOrderRow::codon_j_1based)
+        .def_prop_ro("parent_aa_i", [](const BranchMutationOrderRow& r) { return std::string(1, r.parent_aa_i); })
+        .def_prop_ro("child_aa_i", [](const BranchMutationOrderRow& r) { return std::string(1, r.child_aa_i); })
+        .def_prop_ro("parent_aa_j", [](const BranchMutationOrderRow& r) { return std::string(1, r.parent_aa_j); })
+        .def_prop_ro("child_aa_j", [](const BranchMutationOrderRow& r) { return std::string(1, r.child_aa_j); })
+        .def_ro("n_bridges", &BranchMutationOrderRow::n_bridges)
+        .def_ro("prob_i_before_j_r4", &BranchMutationOrderRow::prob_i_before_j_r4)
+        .def_ro("prob_j_before_i_r4", &BranchMutationOrderRow::prob_j_before_i_r4)
+        .def_ro("prob_tie_r4", &BranchMutationOrderRow::prob_tie_r4)
+        .def_ro("prob_i_before_j_r3_proposal", &BranchMutationOrderRow::prob_i_before_j_r3_proposal)
+        .def_ro("branch_ess", &BranchMutationOrderRow::branch_ess)
+        .def_ro("delta_E_int_i_first_minus_j_first", &BranchMutationOrderRow::delta_E_int_i_first_minus_j_first);
+
+    nb::class_<EpistaticASRResult>(m, "EpistaticASRResult")
+        .def_ro("L", &EpistaticASRResult::L)
+        .def_ro("N", &EpistaticASRResult::N)
+        .def_ro("c_tree_used", &EpistaticASRResult::c_tree_used)
+        .def_ro("gibbs_sweeps", &EpistaticASRResult::gibbs_sweeps)
+        .def_ro("n_order_bridges", &EpistaticASRResult::n_order_bridges)
+        .def_ro("max_r3_codon_norm_err", &EpistaticASRResult::max_r3_codon_norm_err)
+        .def_ro("n_total_icm_codon_diffs", &EpistaticASRResult::n_total_icm_codon_diffs)
+        .def_ro("nodes", &EpistaticASRResult::nodes)
+        .def_ro("clash_sites", &EpistaticASRResult::clash_sites)
+        .def_ro("branch_orders", &EpistaticASRResult::branch_orders)
+        .def_ro("orig_codon_pos_1based", &EpistaticASRResult::orig_codon_pos_1based)
+        .def("to_json_str", [](const EpistaticASRResult& r) { return r.to_json().dump(2); })
+        .def("to_fasta", static_cast<std::string (EpistaticASRResult::*)() const>(&EpistaticASRResult::to_fasta));
+
+    nb::class_<EpistaticAnalysisResult>(m, "EpistaticAnalysisResult")
+        .def_ro("gene_id", &EpistaticAnalysisResult::gene_id)
+        .def_ro("L", &EpistaticAnalysisResult::L)
+        .def_ro("N", &EpistaticAnalysisResult::N)
+        .def_ro("n_obs", &EpistaticAnalysisResult::n_obs)
+        .def_ro("db_61L_max_error", &EpistaticAnalysisResult::db_61L_max_error)
+        .def_ro("e_wt_ref", &EpistaticAnalysisResult::e_wt_ref)
+        .def_ro("n_active_undir_edges", &EpistaticAnalysisResult::n_active_undir_edges)
+        .def_ro("active_partners_per_site", &EpistaticAnalysisResult::active_partners_per_site)
+        .def_ro("mean_rho_all", &EpistaticAnalysisResult::mean_rho_all)
+        .def_ro("mean_rho_coupled", &EpistaticAnalysisResult::mean_rho_coupled)
+        .def_ro("global_k4_acl_weights", &EpistaticAnalysisResult::global_k4_acl_weights)
+        .def_ro("medoid_taxon_names", &EpistaticAnalysisResult::medoid_taxon_names)
+        .def_ro("ladder", &EpistaticAnalysisResult::ladder)
+        .def_ro("epistatic_pairs", &EpistaticAnalysisResult::epistatic_pairs)
+        .def_ro("scored_variants", &EpistaticAnalysisResult::scored_variants)
+        .def_ro("simulations", &EpistaticAnalysisResult::simulations)
+        .def_ro("denovo_samples", &EpistaticAnalysisResult::denovo_samples)
+        .def_ro("asr_result", &EpistaticAnalysisResult::asr_result);
+
+    m.def("run_hyphaeon_gen",
+          [](const Tree& tree, const Alignment& alignment, const LandscapePriors& landscape, const EpistaticConfig& config) {
+              const LandscapePriors sliced = landscape.slice_for_alignment(alignment);
+              const EpistaticBundle bundle = EpistaticBundle::prepare(alignment, tree, &sliced);
+              return EpistaticLandscape::run(bundle, sliced, config);
+          },
+          "tree"_a, "alignment"_a, "landscape"_a, "config"_a = EpistaticConfig{},
+          nb::call_guard<nb::gil_scoped_release>());
+
+    m.def("run_hyphaeon_asr",
+          [](const Tree& tree, const Alignment& alignment, const LandscapePriors& landscape,
+             Scalar c_tree, int gibbs_sweeps, int n_order_bridges, bool use_landscape_cf3x4, uint64_t seed) {
+              const LandscapePriors sliced = landscape.slice_for_alignment(alignment);
+              const EpistaticBundle bundle = EpistaticBundle::prepare(alignment, tree, &sliced);
+              const Scalar use_c = (c_tree > 0.0)
+                  ? c_tree
+                  : ((sliced.c_tree_bridge_eval > 0.0) ? sliced.c_tree_bridge_eval : sliced.c_tree_r3);
+              return EpistaticLandscape::run_epistatic_asr(
+                  bundle, sliced, use_c, gibbs_sweeps, n_order_bridges, use_landscape_cf3x4, seed
+              );
+          },
+          "tree"_a, "alignment"_a, "landscape"_a,
+          "c_tree"_a = 0.0, "gibbs_sweeps"_a = 12, "n_order_bridges"_a = 128,
+          "use_landscape_cf3x4"_a = false, "seed"_a = 42ULL,
+          nb::call_guard<nb::gil_scoped_release>());
+
+    m.def("score_hyphaeon_mutations",
+          [](const Tree& tree, const Alignment& alignment, const LandscapePriors& landscape,
+             const std::vector<std::string>& mutation_specs, bool allow_imputed_ref) {
+              const LandscapePriors sliced = landscape.slice_for_alignment(alignment);
+              const EpistaticBundle bundle = EpistaticBundle::prepare(alignment, tree, &sliced);
+              const EpistaticAdjacency adj = build_epistatic_adjacency(sliced);
+              const std::vector<int8_t> ref_aa = EpistaticLandscape::resolve_reference_aa_indices(bundle, sliced);
+              return EpistaticLandscape::score_mutation_specs(
+                  bundle, sliced, adj, ref_aa, mutation_specs, allow_imputed_ref
+              );
+          },
+          "tree"_a, "alignment"_a, "landscape"_a, "mutation_specs"_a, "allow_imputed_ref"_a = false,
+          nb::call_guard<nb::gil_scoped_release>());
+
+    m.def("epistatic_result_to_json",
+          [](const EpistaticAnalysisResult& result, const LandscapePriors& landscape,
+             const Tree& tree, const Alignment& alignment) {
+              const LandscapePriors sliced = landscape.slice_for_alignment(alignment);
+              const EpistaticBundle bundle = EpistaticBundle::prepare(alignment, tree, &sliced);
+              return result.to_v3_json(sliced, bundle).dump(2);
+          },
+          "result"_a, "landscape"_a, "tree"_a, "alignment"_a,
+          nb::call_guard<nb::gil_scoped_release>());
+
+    // Branch-heterogeneous 64-codon code-scan engine
+    nb::class_<CodeScanTerminalBoundaryAudit>(m, "CodeScanTerminalBoundaryAudit")
+        .def(nb::init<>())
+        .def_ro("enabled", &CodeScanTerminalBoundaryAudit::enabled)
+        .def_ro("spec", &CodeScanTerminalBoundaryAudit::spec)
+        .def_ro("boundary_start_1based", &CodeScanTerminalBoundaryAudit::boundary_start_1based)
+        .def_ro("boundary_end_1based", &CodeScanTerminalBoundaryAudit::boundary_end_1based)
+        .def_ro("core_codons", &CodeScanTerminalBoundaryAudit::core_codons)
+        .def_ro("boundary_codons", &CodeScanTerminalBoundaryAudit::boundary_codons)
+        .def_ro("post_tail_codons", &CodeScanTerminalBoundaryAudit::post_tail_codons)
+        .def_ro("fg_terminal_candidate_fraction", &CodeScanTerminalBoundaryAudit::fg_terminal_candidate_fraction)
+        .def_ro("bg_canonical_stop_fraction", &CodeScanTerminalBoundaryAudit::bg_canonical_stop_fraction)
+        .def_ro("plus1_atg_overlap_count", &CodeScanTerminalBoundaryAudit::plus1_atg_overlap_count)
+        .def_ro("plus2_atg_overlap_count", &CodeScanTerminalBoundaryAudit::plus2_atg_overlap_count)
+        .def_ro("fg_evaluated_termini", &CodeScanTerminalBoundaryAudit::fg_evaluated_termini)
+        .def_ro("atg_overlap_fraction", &CodeScanTerminalBoundaryAudit::atg_overlap_fraction)
+        .def_ro("atg_overlap_confounder_warning", &CodeScanTerminalBoundaryAudit::atg_overlap_confounder_warning)
+        .def_ro("post_tail_gap_or_stop_fraction_fg", &CodeScanTerminalBoundaryAudit::post_tail_gap_or_stop_fraction_fg)
+        .def_ro("post_tail_gap_or_stop_fraction_bg", &CodeScanTerminalBoundaryAudit::post_tail_gap_or_stop_fraction_bg);
+
+    nb::class_<GeneticCodeStage0Audit>(m, "GeneticCodeStage0Audit")
+        .def(nb::init<>())
+        .def_ro("evaluated", &GeneticCodeStage0Audit::evaluated)
+        .def_ro("conflict_detected", &GeneticCodeStage0Audit::conflict_detected)
+        .def_ro("auto_switched", &GeneticCodeStage0Audit::auto_switched)
+        .def_ro("requested_code", &GeneticCodeStage0Audit::requested_code)
+        .def_ro("active_code", &GeneticCodeStage0Audit::active_code)
+        .def_ro("recommended_code", &GeneticCodeStage0Audit::recommended_code)
+        .def_ro("internal_base_stops", &GeneticCodeStage0Audit::internal_base_stops)
+        .def_ro("taxa_with_internal_base_stops", &GeneticCodeStage0Audit::taxa_with_internal_base_stops)
+        .def_ro("base_m0_log_l", &GeneticCodeStage0Audit::base_m0_log_l)
+        .def_ro("best_m0_log_l", &GeneticCodeStage0Audit::best_m0_log_l)
+        .def_ro("delta_log_l", &GeneticCodeStage0Audit::delta_log_l)
+        .def_ro("delta_bic", &GeneticCodeStage0Audit::delta_bic)
+        .def_ro("warning", &GeneticCodeStage0Audit::warning);
+
+    nb::class_<CodeScanSettings>(m, "CodeScanSettings")
+        .def(nb::init<>())
+        .def_rw("base_code", &CodeScanSettings::base_code)
+        .def_rw("branches_spec", &CodeScanSettings::branches_spec)
+        .def_rw("branch_code_spec", &CodeScanSettings::branch_code_spec)
+        .def_rw("scan_mode", &CodeScanSettings::scan_mode)
+        .def_rw("focal_codons_csv", &CodeScanSettings::focal_codons_csv)
+        .def_rw("terminal_boundary_spec", &CodeScanSettings::terminal_boundary_spec)
+        .def_rw("internal_nodes_mode", &CodeScanSettings::internal_nodes_mode)
+        .def_rw("multi_hit", &CodeScanSettings::multi_hit)
+        .def_rw("auto_promote_m3", &CodeScanSettings::auto_promote_m3)
+        .def_rw("stop_penalty", &CodeScanSettings::stop_penalty)
+        .def_rw("null_controls", &CodeScanSettings::null_controls)
+        .def_rw("quiet", &CodeScanSettings::quiet);
+
+    nb::class_<CodeScanCandidateAA>(m, "CodeScanCandidateAA")
+        .def_prop_ro("aa", [](const CodeScanCandidateAA& r) { return std::string(1, r.aa); })
+        .def_ro("log_l", &CodeScanCandidateAA::log_l)
+        .def_ro("delta_ll_vs_base", &CodeScanCandidateAA::delta_ll_vs_base)
+        .def_ro("akaike_weight", &CodeScanCandidateAA::akaike_weight)
+        .def_ro("delta_ll_multihit", &CodeScanCandidateAA::delta_ll_multihit);
+
+    nb::class_<CodeScanFocalCodonResult>(m, "CodeScanFocalCodonResult")
+        .def_ro("codon", &CodeScanFocalCodonResult::codon)
+        .def_prop_ro("base_aa", [](const CodeScanFocalCodonResult& r) { return std::string(1, r.base_aa); })
+        .def_prop_ro("best_aa", [](const CodeScanFocalCodonResult& r) { return std::string(1, r.best_aa); })
+        .def_ro("best_delta_ll_vs_base", &CodeScanFocalCodonResult::best_delta_ll_vs_base)
+        .def_ro("best_delta_ll_multihit", &CodeScanFocalCodonResult::best_delta_ll_multihit)
+        .def_prop_ro("best_aa_multihit", [](const CodeScanFocalCodonResult& r) { return std::string(1, r.best_aa_multihit); })
+        .def_ro("best_akaike_weight", &CodeScanFocalCodonResult::best_akaike_weight)
+        .def_ro("foreground_count", &CodeScanFocalCodonResult::foreground_count)
+        .def_ro("background_count", &CodeScanFocalCodonResult::background_count)
+        .def_ro("min_hamming_to_bg_consensus", &CodeScanFocalCodonResult::min_hamming_to_bg_consensus)
+        .def_prop_ro("consensus_bg_aa", [](const CodeScanFocalCodonResult& r) { return std::string(1, r.consensus_bg_aa); })
+        .def_ro("consensus_bg_frac", &CodeScanFocalCodonResult::consensus_bg_frac)
+        .def_ro("mean_blosum62_vs_bg", &CodeScanFocalCodonResult::mean_blosum62_vs_bg)
+        .def_ro("binomial_p_value", &CodeScanFocalCodonResult::binomial_p_value)
+        .def_ro("two_step_or_contamination_warning", &CodeScanFocalCodonResult::two_step_or_contamination_warning)
+        .def_ro("warning_reason", &CodeScanFocalCodonResult::warning_reason)
+        .def_ro("candidates", &CodeScanFocalCodonResult::candidates);
+
+    nb::class_<CodeScanModelRow>(m, "CodeScanModelRow")
+        .def_ro("name", &CodeScanModelRow::name)
+        .def_ro("log_l", &CodeScanModelRow::log_l)
+        .def_ro("parameters", &CodeScanModelRow::parameters)
+        .def_ro("aicc", &CodeScanModelRow::aicc)
+        .def_ro("delta_ll_vs_m1", &CodeScanModelRow::delta_ll_vs_m1);
+
+    nb::class_<CodeScanNullControlRow>(m, "CodeScanNullControlRow")
+        .def_ro("codon", &CodeScanNullControlRow::codon)
+        .def_prop_ro("original_aa", [](const CodeScanNullControlRow& r) { return std::string(1, r.original_aa); })
+        .def_ro("foreground_count", &CodeScanNullControlRow::foreground_count)
+        .def_ro("log_l_broken", &CodeScanNullControlRow::log_l_broken)
+        .def_ro("delta_ll_vs_base", &CodeScanNullControlRow::delta_ll_vs_base);
+
+    nb::class_<CodeScanSiteAuditRow>(m, "CodeScanSiteAuditRow")
+        .def_ro("site_1based", &CodeScanSiteAuditRow::site_1based)
+        .def_ro("codon", &CodeScanSiteAuditRow::codon)
+        .def_ro("node_name", &CodeScanSiteAuditRow::node_name)
+        .def_ro("is_foreground_mrca", &CodeScanSiteAuditRow::is_foreground_mrca)
+        .def_ro("map_codon", &CodeScanSiteAuditRow::map_codon)
+        .def_prop_ro("map_aa_base", [](const CodeScanSiteAuditRow& r) { return std::string(1, r.map_aa_base); })
+        .def_prop_ro("map_aa_alt", [](const CodeScanSiteAuditRow& r) { return std::string(1, r.map_aa_alt); })
+        .def_ro("posterior", &CodeScanSiteAuditRow::posterior);
+
+    nb::class_<CodeScanResult>(m, "CodeScanResult")
+        .def_ro("num_taxa", &CodeScanResult::num_taxa)
+        .def_ro("num_codons", &CodeScanResult::num_codons)
+        .def_ro("num_patterns", &CodeScanResult::num_patterns)
+        .def_ro("foreground_branches", &CodeScanResult::foreground_branches)
+        .def_ro("background_branches", &CodeScanResult::background_branches)
+        .def_ro("dll_m3_minus_m1", &CodeScanResult::dll_m3_minus_m1)
+        .def_ro("dll_m3_minus_m2", &CodeScanResult::dll_m3_minus_m2)
+        .def_ro("m3_vs_m1_p_value", &CodeScanResult::m3_vs_m1_p_value)
+        .def_ro("exceeds_all_null_controls", &CodeScanResult::exceeds_all_null_controls)
+        .def_ro("any_two_step_warning", &CodeScanResult::any_two_step_warning)
+        .def_ro("auto_promoted_m3", &CodeScanResult::auto_promoted_m3)
+        .def_ro("promoted_branch_code", &CodeScanResult::promoted_branch_code)
+        .def_ro("model_ladder", &CodeScanResult::model_ladder)
+        .def_ro("focal_codons", &CodeScanResult::focal_codons)
+        .def_ro("null_controls", &CodeScanResult::null_controls)
+        .def_ro("site_audits", &CodeScanResult::site_audits)
+        .def_ro("terminal_boundary_audit", &CodeScanResult::terminal_boundary_audit)
+        .def("to_v3_json_str", [](const CodeScanResult& r) { return r.to_v3_json().dump(2); });
+
+    m.def("run_code_scan",
+          [](const std::string& alignment_path, const Tree& tree, const CodeScanSettings& settings) {
+              auto aln = Codon64Alignment::from_file(alignment_path);
+              return CodeScanAnalyzer::run(aln, tree, settings, alignment_path);
+          },
+          "alignment_path"_a, "tree"_a, "settings"_a = CodeScanSettings{},
+          nb::call_guard<nb::gil_scoped_release>());
+
+    // Dual-Frame vs Cis-RNA 64-codon adjudicator
+    nb::class_<DualFrameSettings>(m, "DualFrameSettings")
+        .def(nb::init<>())
+        .def_rw("base_code", &DualFrameSettings::base_code)
+        .def_rw("window_spec", &DualFrameSettings::window_spec)
+        .def_rw("frames", &DualFrameSettings::frames)
+        .def_rw("include_antisense", &DualFrameSettings::include_antisense)
+        .def_rw("min_orf_codons", &DualFrameSettings::min_orf_codons)
+        .def_rw("min_island_codons", &DualFrameSettings::min_island_codons)
+        .def_rw("stop_penalty", &DualFrameSettings::stop_penalty)
+        .def_rw("auto_discover_windows", &DualFrameSettings::auto_discover_windows)
+        .def_rw("quiet", &DualFrameSettings::quiet);
+
+    nb::class_<DualFrameFrameFit>(m, "DualFrameFrameFit")
+        .def(nb::init<>())
+        .def_ro("frame", &DualFrameFrameFit::frame)
+        .def_ro("alt_stop_free_fraction", &DualFrameFrameFit::alt_stop_free_fraction)
+        .def_ro("ll_stopfree", &DualFrameFrameFit::ll_stopfree)
+        .def_ro("ll_dual", &DualFrameFrameFit::ll_dual)
+        .def_ro("omega_alt", &DualFrameFrameFit::omega_alt)
+        .def_ro("lrt_dual_vs_stopfree", &DualFrameFrameFit::lrt_dual_vs_stopfree)
+        .def_ro("p_dual_vs_stopfree", &DualFrameFrameFit::p_dual_vs_stopfree)
+        .def_ro("lrt_dual_vs_f0", &DualFrameFrameFit::lrt_dual_vs_f0)
+        .def_ro("delta_ll_dual_minus_rna", &DualFrameFrameFit::delta_ll_dual_minus_rna)
+        .def_ro("delta_aicc_rna_minus_dual", &DualFrameFrameFit::delta_aicc_rna_minus_dual)
+        .def_ro("dll_odd_dual_minus_rna", &DualFrameFrameFit::dll_odd_dual_minus_rna)
+        .def_ro("dll_even_dual_minus_rna", &DualFrameFrameFit::dll_even_dual_minus_rna)
+        .def_ro("db_max_error", &DualFrameFrameFit::db_max_error);
+
+    nb::class_<DualFrameWindowResult>(m, "DualFrameWindowResult")
+        .def(nb::init<>())
+        .def_ro("start_codon_1based", &DualFrameWindowResult::start_codon_1based)
+        .def_ro("end_codon_1based", &DualFrameWindowResult::end_codon_1based)
+        .def_ro("num_codons", &DualFrameWindowResult::num_codons)
+        .def_ro("source", &DualFrameWindowResult::source)
+        .def_ro("ll_f0", &DualFrameWindowResult::ll_f0)
+        .def_ro("ll_rna", &DualFrameWindowResult::ll_rna)
+        .def_ro("rho_rna", &DualFrameWindowResult::rho_rna)
+        .def_ro("lrt_rna_vs_f0", &DualFrameWindowResult::lrt_rna_vs_f0)
+        .def_ro("p_rna_vs_f0", &DualFrameWindowResult::p_rna_vs_f0)
+        .def_ro("best_alt_frame", &DualFrameWindowResult::best_alt_frame)
+        .def_ro("omega_alt", &DualFrameWindowResult::omega_alt)
+        .def_ro("alt_stop_free_fraction", &DualFrameWindowResult::alt_stop_free_fraction)
+        .def_ro("ll_stopfree", &DualFrameWindowResult::ll_stopfree)
+        .def_ro("ll_dual", &DualFrameWindowResult::ll_dual)
+        .def_ro("lrt_dual_vs_stopfree", &DualFrameWindowResult::lrt_dual_vs_stopfree)
+        .def_ro("p_dual_vs_stopfree", &DualFrameWindowResult::p_dual_vs_stopfree)
+        .def_ro("dll_dual_minus_rna", &DualFrameWindowResult::dll_dual_minus_rna)
+        .def_ro("delta_aicc_rna_minus_dual", &DualFrameWindowResult::delta_aicc_rna_minus_dual)
+        .def_ro("dll_odd_dual_minus_rna", &DualFrameWindowResult::dll_odd_dual_minus_rna)
+        .def_ro("dll_even_dual_minus_rna", &DualFrameWindowResult::dll_even_dual_minus_rna)
+        .def_ro("call", &DualFrameWindowResult::call)
+        .def_ro("frame_fits", &DualFrameWindowResult::frame_fits);
+
+    nb::class_<DualFrameResult>(m, "DualFrameResult")
+        .def(nb::init<>())
+        .def_ro("num_taxa", &DualFrameResult::num_taxa)
+        .def_ro("num_codons", &DualFrameResult::num_codons)
+        .def_ro("frame0_global_omega", &DualFrameResult::frame0_global_omega)
+        .def_ro("frame0_omega_classes", &DualFrameResult::frame0_omega_classes)
+        .def_ro("frame0_omega_weights", &DualFrameResult::frame0_omega_weights)
+        .def_ro("mu_mut_scale", &DualFrameResult::mu_mut_scale)
+        .def_ro("max_db_error", &DualFrameResult::max_db_error)
+        .def_ro("frames_tested", &DualFrameResult::frames_tested)
+        .def_ro("windows", &DualFrameResult::windows)
+        .def_ro("runtime_seconds", &DualFrameResult::runtime_seconds)
+        .def("to_v3_json_str", [](const DualFrameResult& r) { return r.to_v3_json().dump(2); });
+
+    m.def("run_dual_frame",
+          [](const Alignment& aln, const Tree& tree, const DualFrameSettings& settings) {
+              return DualFrameAnalyzer::run_from_alignment(aln, tree, settings);
+          },
+          "alignment"_a, "tree"_a, "settings"_a = DualFrameSettings{},
+          nb::call_guard<nb::gil_scoped_release>());
 }

@@ -84,7 +84,7 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if ((arg == "--branches" || arg == "--branch-set" || arg == "--branch-sets") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--branch-set" || arg == "--branch-sets") && i + 1 < argc) {
             branch_specs = argv[++i];
             continue;
         } else if (arg == "--shrinkage" && i + 1 < argc) {
@@ -181,15 +181,15 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
             branch_sets[cf_part.testable_groups[g].name] = std::move(mask);
         }
 
-        Preferences priors = ESMBridge::resolve_site_priors(
-            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
-        );
         ESMSelectionSettings es;
         es.p_value_threshold = pvalue_threshold;
         es.fdr_threshold = qvalue_threshold;
         es.refine_branch_lengths = cli.full_model;
         es.weight_homology = cli.weight_homology;
         es.quiet = cli.quiet;
+        Preferences priors = resolve_cli_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, cli, es.beta_fixed
+        );
 
         ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
         auto base = an.fit_baseline();

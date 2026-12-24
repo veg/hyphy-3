@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -51,7 +52,67 @@ public:
     std::vector<std::string> taxon_names;
     std::unordered_map<std::string, size_t> taxon_to_index;
     std::unordered_map<std::string, size_t> lower_taxon_to_index;
+    std::unordered_map<std::string, std::string> header_branch_tags;
     std::vector<Sequence> sequences;
+
+    // Parse trailing "{TAG}" or "_{TAG}" branch annotation from a FASTA sequence identifier.
+    // Strips one trailing '_' before "{TAG}" when present and returns true iff a valid tag was found.
+    static bool split_trailing_branch_tag(const std::string& raw_name, std::string& clean_name, std::string& tag) {
+        if (raw_name.size() < 4 || raw_name.back() != '}') return false;
+        size_t open = raw_name.rfind('{');
+        if (open == std::string::npos || open == 0 || open + 2 >= raw_name.size()) return false;
+        std::string cand_tag = raw_name.substr(open + 1, raw_name.size() - open - 2);
+        for (char ch : cand_tag) {
+            unsigned char uc = static_cast<unsigned char>(ch);
+            if (!std::isalnum(uc) && ch != '_' && ch != '.' && ch != '-') return false;
+        }
+        std::string cand_clean = raw_name.substr(0, open);
+        if (cand_clean.size() >= 2 && cand_clean.back() == '_') {
+            cand_clean.pop_back();
+        }
+        if (cand_clean.empty()) return false;
+        clean_name = std::move(cand_clean);
+        tag = std::move(cand_tag);
+        return true;
+    }
+
+    // Collision-safe normalization of trailing branch tags across a sequence vector.
+    template <typename SeqVec>
+    static bool normalize_trailing_branch_tags(
+        SeqVec& seqs,
+        std::unordered_map<std::string, std::string>& out_tags
+    ) {
+        bool any_tag = false;
+        std::vector<std::string> new_names(seqs.size());
+        std::vector<std::string> tags(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            std::string clean, tg;
+            if (split_trailing_branch_tag(seqs[i].name, clean, tg)) {
+                new_names[i] = std::move(clean);
+                tags[i] = std::move(tg);
+                any_tag = true;
+            } else {
+                new_names[i] = seqs[i].name;
+            }
+        }
+        if (!any_tag) return false;
+        std::unordered_set<std::string> seen;
+        seen.reserve(seqs.size() * 2);
+        for (const auto& nm : new_names) {
+            if (!seen.insert(nm).second) return false;
+        }
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            if (!tags[i].empty()) {
+                seqs[i].name = new_names[i];
+                out_tags[new_names[i]] = tags[i];
+                std::string low = new_names[i];
+                std::transform(low.begin(), low.end(), low.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                out_tags[low] = tags[i];
+            }
+        }
+        return true;
+    }
     size_t num_taxa = 0;
     size_t num_codons = 0;
     size_t num_nucleotides = 0;
@@ -78,9 +139,36 @@ public:
 
     // Optional alignment quality & Partial Order Alignment (POA) metadata from JointAlignEngine / SQUINT
     std::vector<Scalar> site_homology_posteriors; // Posterior column confidence in [0, 1] per codon site
+    std::vector<std::vector<Scalar>> taxon_site_posteriors; // [num_taxa][num_codons] per-residue homology posterior
     std::vector<size_t> site_partition_ids;       // Optional partition tag per site (empty => single partition)
     std::shared_ptr<const HierarchicalComponentMeta> hierarchical_meta;
     std::string poa_gfa;                          // GFAv1 Partial Order Alignment codon DAG representation
+
+    bool has_soft_leaves_at_site(size_t c, Scalar thresh = 0.999999) const {
+        if (taxon_site_posteriors.size() != num_taxa) return false;
+        const int S_dim = code ? code->num_sense_codons : 61;
+        const uint64_t all_sense = (S_dim >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S_dim) - 1);
+        for (size_t t = 0; t < num_taxa; ++t) {
+            if (c >= taxon_site_posteriors[t].size() || c >= sequences[t].codons.size()) continue;
+            const bool is_obs = (sequences[t].codons[c] >= 0) ||
+                                (c < sequences[t].codon_masks.size() &&
+                                 sequences[t].codon_masks[c] != 0 &&
+                                 (sequences[t].codon_masks[c] & all_sense) != all_sense);
+            if (is_obs && taxon_site_posteriors[t][c] < thresh) return true;
+        }
+        return false;
+    }
+
+    void extract_site_leaf_posteriors(size_t c, std::vector<Scalar>& out_pp) const {
+        out_pp.assign(num_taxa, 1.0);
+        if (taxon_site_posteriors.size() != num_taxa) return;
+        for (size_t t = 0; t < num_taxa; ++t) {
+            if (c < taxon_site_posteriors[t].size()) {
+                Scalar p = taxon_site_posteriors[t][c];
+                out_pp[t] = std::isfinite(p) ? std::clamp<Scalar>(p, 0.0, 1.0) : Scalar(1.0);
+            }
+        }
+    }
 
     void apply_homology_weights(bool enabled) {
         if (!enabled || site_homology_posteriors.empty()) {
@@ -806,6 +894,11 @@ public:
         num_taxa = sequences.size();
         num_nucleotides = sequences[0].raw_seq.size();
 
+        if (normalize_trailing_branch_tags(sequences, header_branch_tags)) {
+            taxon_to_index.clear();
+            lower_taxon_to_index.clear();
+            taxon_names.clear();
+        }
         if (taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
             taxon_names.resize(num_taxa);
             taxon_to_index.clear();
@@ -822,12 +915,18 @@ public:
 
         for (const auto& s : sequences) {
             if (s.raw_seq.size() != num_nucleotides) {
-                throw std::runtime_error("Sequences have unequal lengths in alignment");
+                throw std::runtime_error(
+                    "Sequences have unequal lengths in alignment ('" + sequences[0].name + "' has " +
+                    std::to_string(num_nucleotides) + " sites vs '" + s.name + "' with " +
+                    std::to_string(s.raw_seq.size()) + " sites)");
             }
         }
 
         if (num_nucleotides % 3 != 0) {
-            throw std::runtime_error("Nucleotide alignment length is not a multiple of 3 (in-frame codons required)");
+            throw std::runtime_error(
+                "Nucleotide alignment length (" + std::to_string(num_nucleotides) +
+                " nt; remainder " + std::to_string(num_nucleotides % 3) +
+                " mod 3) is not a multiple of 3 (in-frame codons required)");
         }
         num_codons = num_nucleotides / 3;
 
@@ -860,6 +959,11 @@ public:
         num_taxa = sequences.size();
         num_nucleotides = sequences[0].raw_seq.size();
 
+        if (normalize_trailing_branch_tags(sequences, header_branch_tags)) {
+            taxon_to_index.clear();
+            lower_taxon_to_index.clear();
+            taxon_names.clear();
+        }
         if (taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
             taxon_names.resize(num_taxa);
             taxon_to_index.clear();
@@ -876,7 +980,10 @@ public:
 
         for (const auto& s : sequences) {
             if (s.raw_seq.size() != num_nucleotides) {
-                throw std::runtime_error("Sequences have unequal lengths in alignment");
+                throw std::runtime_error(
+                    "Sequences have unequal lengths in alignment ('" + sequences[0].name + "' has " +
+                    std::to_string(num_nucleotides) + " sites vs '" + s.name + "' with " +
+                    std::to_string(s.raw_seq.size()) + " sites)");
             }
         }
         num_codons = 0;

@@ -60,7 +60,7 @@ int run_absrel(int argc, char* argv[]) {
 
         // aBSREL-specific spellings that the shared parser would otherwise
         // consume into cli.* fields this tool does not read.
-        if ((arg == "--branches" || arg == "--test-branches") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--test-branches") && i + 1 < argc) {
             settings.test_branches = argv[++i];
             continue;
         }

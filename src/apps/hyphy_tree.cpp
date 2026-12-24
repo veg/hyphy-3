@@ -195,6 +195,8 @@ int run_tree(int argc, char* argv[]) {
             internal_nodes_mode = "None";
         } else if (arg == "--clear-tags") {
             clear_tags = true;
+        } else if (arg == "--no-html") {
+            // HTML is not emitted by tree utility; accepted for CLI parity.
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             output_nwk_path = argv[++i];
         } else if (arg == "--json" && i + 1 < argc) {

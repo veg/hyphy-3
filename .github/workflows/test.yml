@@ -125,7 +125,8 @@ jobs:
           cmake --install build --prefix "$PWD/stage"
           for name in walrus characterize fel contrast-fel meme busted busted-ph absrel relax \
                       fubar prime toggle forecast gard slac dfel mss ohmic tree joint-align \
-                      expcm esm-busted esm-fel esm-meme esm-relax esm-contrast-fel report; do
+                      expcm esm-busted esm-fel esm-meme esm-relax esm-contrast-fel \
+                      hyphaeon-gen code-scan dual-frame report; do
             link="stage/bin/hyphy3-$name"
             test -L "$link" || { echo "FAIL: $link is not a symlink"; exit 1; }
             test "$(readlink "$link")" = "hyphy3" || { echo "FAIL: $link -> $(readlink "$link")"; exit 1; }

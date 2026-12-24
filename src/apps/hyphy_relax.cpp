@@ -53,6 +53,8 @@ static void print_relax_usage(const char* prog, bool esm_mode = false) {
               << "  " << Console::brand("--output") << " <file>      Path to output JSON file (default: <alignment>.RELAX.json)\n"
               << "  " << Console::brand("--html") << " <file>        Also write a self-contained interactive HTML report\n"
               << "  " << Console::brand("--no-branch-opt") << "      Disable individual branch length refinement (use proportional scaling)\n"
+              << "  " << Console::brand("--branch-lengths") << " <m> Branch length optimization: auto, joint, scaled, or fixed (default: auto; scaled for N>=120)\n"
+              << "  " << Console::brand("--fast") << "               Alias for --branch-lengths scaled\n"
               << "  " << Console::brand("--joint-cycles") << " <N>   Max alternating (distribution <-> branch length) cycles (default: 15)\n"
               << "  " << Console::brand("--relax-normalization") << " <shared|per-class>  Omega-class rate normalization (default: shared =\n"
               << "                       one synonymous rate per branch, branch length = mixture expectation, as in HyPhy 2.5;\n"
@@ -66,6 +68,10 @@ static void print_relax_usage(const char* prog, bool esm_mode = false) {
               << "  " << Console::brand("--error-sink") << " <Yes|No> Error-sink class (supported: No in standalone hyphy_relax; use hyphy_busted --phenotype --relax)\n"
               << "  " << Console::brand("--grid-size") << " <N>       Number of initial candidate points evaluated for RELAX fits (default: 8 null / 12 alt)\n"
               << "  " << Console::brand("--starting-points") << " <N> Number of top-ranked initial seeds refined via Nelder-Mead (default: 1)\n"
+              << "  " << Console::brand("--min-taxon-coverage") << " <f> Abort if any Test/Ref leaf has sense-codon coverage below <f> in [0,1] (default: 0 = warn only)\n"
+              << "  " << Console::brand("--domains") << " <spec|file>  Domain-partitioned RELAX (e.g. 'RING:1-110,Core:111-300' or BED/TSV file)\n"
+              << "  " << Console::brand("--domains-only") << "       Exclude unannotated remainder codons from domain-partitioned RELAX\n"
+              << "  " << Console::brand("--domain-omegas") << " <m>  Domain reference omega support: auto, shared, or independent (default: auto)\n"
               << "  " << Console::brand("--progress") << "           Force interactive progress bar\n"
               << "  " << Console::brand("--no-progress") << "        Disable progress bar\n"
               << "  " << Console::brand("--help, -h") << "           Show this help message\n\n"
@@ -86,7 +92,7 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
 
         // RELAX-specific spellings that the shared parser would otherwise
         // consume into cli.* fields this tool does not read.
-        if ((arg == "--test" || arg == "--branches" || arg == "--test-branches") && i + 1 < argc) {
+        if ((arg == "--test" || arg == "--branches" || arg == "-b" || arg == "--test-branches") && i + 1 < argc) {
             settings.test_branch_regex = argv[++i];
             continue;
         }
@@ -104,6 +110,31 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             settings.reference_branch_regex = argv[++i];
         } else if (arg == "--no-branch-opt" || arg == "--no-refine-branches") {
             settings.refine_branch_lengths = false;
+            settings.branch_length_mode = RELAXBranchLengthMode::Fixed;
+        } else if (arg == "--fast") {
+            settings.refine_branch_lengths = true;
+            settings.branch_length_mode = RELAXBranchLengthMode::Scaled;
+        } else if (arg == "--branch-lengths" && i + 1 < argc) {
+            std::string blm = argv[++i];
+            std::transform(blm.begin(), blm.end(), blm.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (blm == "auto") {
+                settings.refine_branch_lengths = true;
+                settings.branch_length_mode = RELAXBranchLengthMode::Auto;
+            } else if (blm == "joint") {
+                settings.refine_branch_lengths = true;
+                settings.branch_length_mode = RELAXBranchLengthMode::Joint;
+            } else if (blm == "scaled" || blm == "fast") {
+                settings.refine_branch_lengths = true;
+                settings.branch_length_mode = RELAXBranchLengthMode::Scaled;
+            } else if (blm == "fixed") {
+                settings.refine_branch_lengths = false;
+                settings.branch_length_mode = RELAXBranchLengthMode::Fixed;
+            } else {
+                std::cerr << Console::danger("Error: --branch-lengths must be 'auto', 'joint', 'scaled', or 'fixed' ")
+                          << "(got '" << blm << "').\n";
+                return 1;
+            }
         } else if (arg == "--joint-cycles" && i + 1 < argc) {
             // Must be >= 1: silently clamping "-5" -> 1 cycle would run an
             // unoptimized fit and report success (worse than rejecting it).
@@ -190,6 +221,26 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
         } else if (arg == "--starting-points" && i + 1 < argc) {
             settings.starting_points = static_cast<int>(parse_nonneg_ull(
                 "--starting-points", argv[++i], std::numeric_limits<int>::max(), 1));
+        } else if (arg == "--min-taxon-coverage" && i + 1 < argc) {
+            settings.min_taxon_coverage = parse_probability("--min-taxon-coverage", argv[++i]);
+        } else if (arg == "--domains" && i + 1 < argc) {
+            settings.domains_spec = argv[++i];
+        } else if (arg == "--domains-only") {
+            settings.domains_only = true;
+        } else if (arg == "--domain-omegas" && i + 1 < argc) {
+            std::string dm = argv[++i];
+            std::transform(dm.begin(), dm.end(), dm.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (dm == "auto") {
+                settings.domain_omega_mode = RELAXDomainOmegaMode::Auto;
+            } else if (dm == "shared") {
+                settings.domain_omega_mode = RELAXDomainOmegaMode::SharedSupport;
+            } else if (dm == "independent" || dm == "free") {
+                settings.domain_omega_mode = RELAXDomainOmegaMode::Independent;
+            } else {
+                std::cerr << Console::danger("Error: --domain-omegas must be 'auto', 'shared', or 'independent' ") << "(got '" << dm << "').\n";
+                return 1;
+            }
         } else if (arg == "--help" || arg == "-h") {
             print_relax_usage(argv[0], invoked_as_esm || cli.use_esm);
             return 0;
@@ -259,15 +310,15 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
             if (relax_part.branch_partition[nid] == 0) is_ref[nid] = true;
         }
 
-        Preferences priors = ESMBridge::resolve_site_priors(
-            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
-        );
         ESMSelectionSettings es;
         es.p_value_threshold = settings.p_value_threshold;
         es.refine_branch_lengths = settings.refine_branch_lengths && cli.full_model;
         es.weight_homology = cli.weight_homology;
         es.test_branches = settings.test_branch_regex;
         es.quiet = cli.quiet;
+        Preferences priors = resolve_cli_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, cli, es.beta_fixed
+        );
 
         ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
         auto base = an.fit_baseline();
@@ -447,6 +498,44 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
     std::cout << "\n";
 
     Panel::print_summary_card("RELAX Selection Relaxation Analysis Summary", sum_items, conclusion, res.is_significant);
+    if (res.domain_analysis.enabled) {
+        std::cout << "\n" << Console::bold("  Domain-Partitioned RELAX (omega_mode=" + res.domain_analysis.omega_mode + "):") << "\n\n";
+        Table dom_tbl;
+        dom_tbl.add_column("Domain", Table::Align::Left);
+        dom_tbl.add_column("Codons", Table::Align::Left);
+        dom_tbl.add_column("N", Table::Align::Right);
+        dom_tbl.add_column("K_d", Table::Align::Right);
+        dom_tbl.add_column("LRT", Table::Align::Right);
+        dom_tbl.add_column("p-val", Table::Align::Right);
+        dom_tbl.add_column("Holm p", Table::Align::Right);
+        dom_tbl.add_column("Cov(T/R)", Table::Align::Right);
+        dom_tbl.add_column("Call", Table::Align::Left);
+        for (const auto& d : res.domain_analysis.domains) {
+            std::ostringstream ks, ls, ps, hps, cs;
+            ks << std::fixed << std::setprecision(3) << d.k;
+            ls << std::fixed << std::setprecision(2) << d.lrt;
+            ps << std::scientific << std::setprecision(2) << d.p_value;
+            hps << std::scientific << std::setprecision(2) << d.holm_p_value;
+            cs << std::fixed << std::setprecision(2) << d.test_to_ref_coverage_ratio
+               << (d.truncation_flag ? " [TRUNC]" : "");
+            dom_tbl.add_row({d.name, d.range_1based, std::to_string(d.num_codons),
+                             ks.str(), ls.str(), ps.str(), hps.str(), cs.str(), d.call});
+        }
+        dom_tbl.print();
+        std::ostringstream hs;
+        hs << std::fixed << std::setprecision(2)
+           << "  Heterogeneity LRT (H2 vs H1, df=" << res.domain_analysis.heterogeneity_df
+           << "): " << res.domain_analysis.heterogeneity_lrt
+           << "  |  p = " << std::scientific << std::setprecision(3) << res.domain_analysis.heterogeneity_p_value
+           << (res.domain_analysis.domains_decoupled ? "  [DOMAINS DECOUPLED]" : "  [Shared K adequate]") << "\n";
+        std::cout << hs.str();
+    }
+    for (const auto& w : res.quality_audit.warnings) {
+        std::cout << Console::warning("Warning: " + w + "\n");
+    }
+    if (res.quality_audit.mirage_risk) {
+        std::cout << Console::warning("Warning: Significant relaxation (K < 1) coincides with coverage/frameshift/stop flags — verify alignment quality before interpreting.\n");
+    }
     return 0;
 }
 

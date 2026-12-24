@@ -32,6 +32,9 @@ int run_joint_align(int argc, char* argv[]);
 int run_characterize(int argc, char* argv[]);
 int run_mss(int argc, char* argv[]);
 int run_expcm(int argc, char* argv[]);
+int run_hyphaeon_gen(int argc, char* argv[]);
+int run_code_scan(int argc, char* argv[]);
+int run_dual_frame(int argc, char* argv[]);
 int run_forecast(int argc, char* argv[]);
 int run_toggle(int argc, char* argv[]);
 int run_report(int argc, char* argv[]);
@@ -73,13 +76,16 @@ void print_hyphy3_usage(const char* prog) {
               << "  " << Console::brand("ohmic        ") << "  Ohmic Phylogenetic Networks & Wheatstone Pruning\n"
               << "  " << Console::brand("tree         ") << "  ML/Ohmic Tree Engine (spectral scaffold & native polytomies)\n"
               << "  " << Console::brand("joint-align  ") << "  Ohmic Co-Inference of Codon Alignment, Phylogeny & Selection\n"
+              << "  " << Console::brand("code-scan    ") << "  Branch-heterogeneous 64-codon genetic code reassignment scan\n"
+              << "  " << Console::brand("dual-frame   ") << "  Branch-context-conditioned 64-codon dual-frame vs cis-RNA adjudicator\n"
               << "  " << Console::brand("expcm        ") << "  Experimentally-informed Codon Model (site-specific dN/dS analysis)\n\n"
               << Console::bold("ESM-2 Informed Selection Suite:") << "\n"
               << "  " << Console::brand("esm-busted   ") << "  ESM-BUSTED-E / ESM-BUSTED (gene-wide adaptive escape vs. landscape constraints)\n"
               << "  " << Console::brand("esm-fel      ") << "  ESM-FEL (site-by-site excess diversifying & hyper-purifying selection)\n"
               << "  " << Console::brand("esm-meme     ") << "  Matched-Landscape ESM-MEME (episodic selection preserving ESM stationary pi)\n"
               << "  " << Console::brand("esm-relax    ") << "  ESM-RELAX (landscape-stringency & rate relaxation/intensification)\n"
-              << "  " << Console::brand("esm-contrast-fel") << "  ESM-Contrast-FEL (differential excess omega across branch sets)\n\n";
+              << "  " << Console::brand("esm-contrast-fel") << "  ESM-Contrast-FEL (differential excess omega across branch sets)\n"
+              << "  " << Console::brand("hyphaeon-gen ") << "  Full-Sequence Coupled Epistatic Landscape, 6-Rung Ladder & Path Integral\n\n";
 
     std::cout << Console::bold("Reports:") << "\n"
               << "  " << Console::brand("report       ") << "  Write a self-contained HTML report for an existing result JSON\n\n";
@@ -166,6 +172,12 @@ static std::optional<int> try_dispatch_subcommand(const std::string& cmd, int ar
             return run_joint_align(argc, argv);
         } else if (cmd == "expcm" || cmd == "ExpCM" || cmd == "EXPCM") {
             return run_expcm(argc, argv);
+        } else if (cmd == "hyphaeon-gen" || cmd == "hyphaeon_gen" || cmd == "HYPHAEON-GEN") {
+            return run_hyphaeon_gen(argc, argv);
+        } else if (cmd == "code-scan" || cmd == "code_scan" || cmd == "CODE-SCAN") {
+            return run_code_scan(argc, argv);
+        } else if (cmd == "dual-frame" || cmd == "dual_frame" || cmd == "DUAL-FRAME") {
+            return run_dual_frame(argc, argv);
         } else if (cmd == "report") {
             return run_report(argc, argv);
         } else {

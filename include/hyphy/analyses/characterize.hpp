@@ -1,12 +1,17 @@
 #pragma once
 
 #include "hyphy/analyses/joint_align.hpp"
+#include "hyphy/analyses/code_scan.hpp"
 #include "hyphy/analyses/directional_fel.hpp"
+#include "hyphy/analyses/dual_frame.hpp"
 #include "hyphy/analyses/prime.hpp"
+#include "hyphy/analyses/relax.hpp"
 #include "hyphy/analyses/toggle.hpp"
 #include "hyphy/analyses/horizon_bubbles.hpp"
 #include "hyphy/analyses/esm_selection.hpp"
+#include "hyphy/analyses/epistatic_landscape.hpp"
 #include "hyphy/core/esm_bridge.hpp"
+#include "hyphy/core/hyphaeon_gen_bridge.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/stats.hpp"
 #include "hyphy/core/json_output.hpp"
@@ -52,13 +57,22 @@ struct CharacterizeSettings {
     Scalar active_set_screen_p = 0.25; // Decision 1: Two-stage active-set continuous polish gate
     bool from_unaligned = false;
     bool enable_coupled_spr = true;
+    bool force_spr_on_tagged_tree = false;
     bool enable_segment_routing = true;
     bool enable_coevolution = false;   // Tier 3 (Opt-in): Epistatic co-substitution pairs (--coevolution)
+    size_t max_coev_pairs = 25;        // Max coevolution pairs emitted to JSON (0 = uncapped)
     bool keep_pseudogenes = false;     // Admit foreground/background pseudogenes (repair frameshifts & mask premature stops to NNN)
     Scalar max_msa_expansion_ratio = 2.0; // Gate 4 maximum allowed assembled_columns / median_input_codons (--max-expansion)
+    Scalar min_homology_z = 3.5;          // Gate 3 minimum pairwise Z-score (--min-homology-z)
+    Scalar min_cohort_median_z = 4.5;     // Gate 3 minimum cohort median Z-score (--min-cohort-z)
+    Scalar min_edge_aa_identity = 0.18;   // Gate 3 edge AA identity floor
+    bool divergent_homology_mode = false; // Deep homolog preset (--divergent)
     bool emit_legacy_jsons = false;    // Decision 7: Optional Vision/Datamonkey legacy JSON bundle
     bool quiet = false;
     std::string genetic_code_name = "Universal";
+    bool auto_genetic_code = false;        // Stage-0 64-codon genetic-code pre-gate auto-switch (--auto-code)
+    std::string domains_spec = "";         // Optional explicit domain partition for Clade RELAX (--domains)
+    bool include_antisense_frames = false; // Include -0/-1/-2 antisense frames in Stage 4C dual-frame adjudication (--antisense)
     std::string foreground_tag = "";   // Decision 5: Optional user foreground tag or tip list (auto-discovered if empty)
     std::string label_map_file = "";   // Optional 2-column CSV/TSV branch label map (--labels)
     std::string internal_nodes_mode = "All"; // Internal branch propagation: All, Parsimony, MRCA, Paraphyletic, Only, None
@@ -67,6 +81,11 @@ struct CharacterizeSettings {
     bool enable_esm = false;
     core::ESMBridgeOptions esm_options;
     std::optional<core::Preferences> preloaded_site_priors;
+
+    // Optional HyphAeon-Gen Coupled Landscape Enrichment (--hyphaeon-gen / --landscape)
+    bool enable_hyphaeon_gen = false;
+    core::hyphaeon_gen::BridgeOptions hyphaeon_gen_options;
+    std::optional<core::LandscapePriors> preloaded_landscape;
 };
 
 struct SpatialDomainSegment {
@@ -88,6 +107,14 @@ struct SynonymousConstraintIsland {
     Scalar suppression_ratio = 0.1;
     Scalar z_score = 0.0;
     Scalar p_value = 1.0;
+    std::string mechanism_call = "Unadjudicated";
+    std::string best_alt_frame = "none";
+    Scalar rho_rna = 1.0;
+    Scalar omega_alt = 1.0;
+    Scalar alt_stop_free_fraction = 0.0;
+    Scalar dll_rna_vs_f0 = 0.0;
+    Scalar dll_dual_vs_rna = 0.0;
+    Scalar dll_dual_vs_stopfree = 0.0;
 };
 
 struct MutationalContextAlert {
@@ -111,6 +138,11 @@ struct CoevolutionSitePair {
     Scalar p_value = 1.0;
     Scalar bh_q_value = 1.0;
     std::string top_co_mutating_branches;
+    std::optional<Scalar> j_frobenius;
+    std::optional<Scalar> j_ref_pair;
+    std::optional<Scalar> esm2_contact_prob;
+    std::string top_favorable_pairs;
+    std::string top_clash_pairs;
 };
 
 struct RecombinationBridgeSegment {
@@ -122,6 +154,11 @@ struct RecombinationBridgeSegment {
     size_t peak_start_codon = 0;
     size_t peak_end_codon = 0;
     Scalar segment_delta_log_l = 0.0;
+    size_t network_bridges_total = 0;
+    size_t proposals_tested_bonferroni_m = 1;
+    size_t permutation_replicates_b = 2000;
+    size_t permutation_exceedances = 0;
+    Scalar raw_p_value = 1.0;
     Scalar p_value = 1.0;
     bool routed_to_spr_tree = false; // Decision 3: True if segment p <= 0.01 routed to local SPR tree T_{u->v}
 };
@@ -150,6 +187,12 @@ struct CladeMacroRegimeSummary {
     std::string clade_relax_call = "Baseline"; // "Intensified", "Relaxed", or "Baseline"
     size_t contrast_fel_differing_sites = 0;
     std::vector<RegimeGroupSummary> regime_groups;
+    bool domain_relax_enabled = false;
+    std::string domain_omega_mode = "none";
+    Scalar domain_heterogeneity_lrt = 0.0;
+    Scalar domain_heterogeneity_p_value = 1.0;
+    bool domains_decoupled = false;
+    std::vector<RELAXDomainFitRow> domain_fits;
 };
 
 struct BranchEvolutionaryProfile {
@@ -187,6 +230,11 @@ struct BranchEvolutionaryProfile {
     Scalar lof_bayes_factor = 0.0;
     Scalar lof_p_value = 1.0;
     bool lof_flagged = false;
+    bool has_frame_or_stop_disruption = false;
+    size_t repaired_frameshifts = 0;
+    size_t masked_internal_stops = 0;
+    bool all_descendants_frame_disrupted = false;
+    std::string constraint_anomaly_tier = "None"; // "None", "Verified_Pseudogene", "Dispersed_Core_Relaxation", "Localized_Core_Cluster_Suspect"
     std::vector<size_t> core_invaded_sites; // 1-indexed core sites mutated on this branch
 
     size_t episodic_site_count = 0; // Sites with Empirical Bayes EBF >= 10 on this branch
@@ -201,6 +249,8 @@ struct UnifiedSiteAtlasEntry {
     std::string active_topology_label = "Backbone"; // Decision 3: "Backbone" or "SPR(u->v)"
     std::string spatial_domain = "Purifying Core";  // Tier 1 (#3): 1D spatial segment label
     bool in_synonymous_island = false;              // Tier 1 (#3): Inside a synonymous constraint island
+    bool invariant_aa_zero_ds = false;
+    Scalar expected_neutral_nonsyn = 0.0;
 
     // Pervasive selection (Alignment-Marginalized FEL & Compositional-Drift-Adjusted dFEL)
     Scalar alpha = 1.0;
@@ -242,6 +292,7 @@ struct UnifiedSiteAtlasEntry {
     size_t max_convergent_transitions = 0;   // Max independent branches transitioning into the same target AA
     char dominant_target_aa = '-';
     Scalar exchangeability_stat = 0.0;       // Concentration / convergence surprise statistic
+    Scalar exchangeability_raw_p_value = 1.0; // Legacy uncalibrated 1-df chi2 p-value
     Scalar exchangeability_p_value = 1.0;
     Scalar exchangeability_bh_q = 1.0;
     std::string exchangeability_mode = "Baseline"; // "Toggle (A<->B)", "Convergent (->A)", "Focused Exchange", "Broadly Diversifying"
@@ -268,6 +319,9 @@ struct UnifiedSiteAtlasEntry {
     bool apobec_motif_context = false;
 
     // Decision 6: Hierarchical Simes-adjusted omnibus p-value & BH q-value + conflict-free label
+    Scalar rate_simes_bh_q = 1.0;
+    Scalar simes_omnibus_div_p = 1.0;
+    Scalar simes_omnibus_div_q = 1.0;
     Scalar simes_omnibus_p = 1.0;
     Scalar simes_omnibus_q = 1.0;
     std::string classification = "Neutral";
@@ -344,6 +398,7 @@ struct CharacterizeResult {
     std::vector<RecombinationBridgeSegment> recombination_segments;
 
     // Stage II: Compositional Drift & Auto-Rooting Audit
+    GeneticCodeStage0Audit genetic_code_audit;
     CompositionTestResult composition_test;
     bool directional_drift_active = false;
     std::string chosen_root_branch;
@@ -374,6 +429,11 @@ struct CharacterizeResult {
     size_t branches_intensified = 0;
     size_t branches_relaxed = 0;
     size_t branches_loss_of_constraint = 0;
+    size_t branches_verified_pseudogene = 0;
+    size_t branches_dispersed_core_relaxation = 0;
+    size_t branches_localized_assembly_alert = 0;
+    size_t coevolution_pairs_total_q10 = 0;
+    size_t coevolution_pairs_total_q20 = 0;
 
     std::shared_ptr<const core::HierarchicalComponentMeta> hierarchical_meta;
     nlohmann::json horizon_bubbles_json = nlohmann::json::array();
@@ -443,6 +503,114 @@ public:
         return run_from_unaligned(seqs, gcode);
     }
 
+    static bool tree_has_model_tags(const Tree& t) {
+        for (const auto& nd : t.nodes) {
+            if (nd.id != t.root_id && !nd.model_tag.empty()) return true;
+        }
+        return false;
+    }
+
+    static void transfer_model_tags(const Tree& src, Tree& dst, const Alignment& aln) {
+        if (src.nodes.empty() || dst.nodes.empty()) return;
+        bool direct_match = (dst.nodes.size() == src.nodes.size() && dst.root_id == src.root_id);
+        if (direct_match) {
+            for (size_t i = 0; i < src.nodes.size(); ++i) {
+                if (dst.nodes[i].name != src.nodes[i].name ||
+                    dst.nodes[i].is_leaf != src.nodes[i].is_leaf) {
+                    direct_match = false;
+                    break;
+                }
+            }
+        }
+        if (direct_match) {
+            for (size_t i = 0; i < src.nodes.size(); ++i) {
+                dst.nodes[i].model_tag = src.nodes[i].model_tag;
+            }
+            return;
+        }
+        const size_t N = aln.num_taxa;
+        if (N == 0) return;
+        std::vector<uint64_t> z_tax(N, 0ULL);
+        uint64_t all_xor = 0ULL;
+        for (size_t t = 0; t < N; ++t) {
+            uint64_t z = static_cast<uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z_tax[t] = z ^ (z >> 31);
+            all_xor ^= z_tax[t];
+        }
+        auto build_hashes = [&](const Tree& t_in,
+                                std::vector<uint64_t>& out_h,
+                                std::vector<size_t>& out_sz) {
+            Tree t_tmp = t_in;
+            t_tmp.compute_post_order();
+            auto l2t = LikelihoodEngine::build_leaf_to_taxon_map(t_tmp, aln);
+            out_h.assign(t_tmp.num_nodes(), 0ULL);
+            out_sz.assign(t_tmp.num_nodes(), 0);
+            for (int32_t nid : t_tmp.post_order) {
+                if (nid < 0 || static_cast<size_t>(nid) >= t_tmp.num_nodes()) continue;
+                if (t_tmp.nodes[nid].is_leaf) {
+                    if (static_cast<size_t>(nid) < l2t.size() && l2t[nid] < N) {
+                        out_h[nid] = z_tax[l2t[nid]];
+                        out_sz[nid] = 1;
+                    }
+                } else {
+                    for (int32_t ch : t_tmp.nodes[nid].children) {
+                        if (ch >= 0 && static_cast<size_t>(ch) < out_h.size()) {
+                            out_h[nid] ^= out_h[ch];
+                            out_sz[nid] += out_sz[ch];
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<uint64_t> src_h, dst_h;
+        std::vector<size_t> src_sz, dst_sz;
+        build_hashes(src, src_h, src_sz);
+        build_hashes(dst, dst_h, dst_sz);
+
+        std::unordered_map<uint64_t, std::vector<size_t>> src_by_h;
+        src_by_h.reserve(src.num_nodes() * 2);
+        for (size_t sid = 0; sid < src.num_nodes(); ++sid) {
+            if (static_cast<int32_t>(sid) == src.root_id || src_sz[sid] == 0) continue;
+            src_by_h[src_h[sid]].push_back(sid);
+        }
+        for (size_t did = 0; did < dst.num_nodes(); ++did) {
+            if (static_cast<int32_t>(did) == dst.root_id || dst_sz[did] == 0) continue;
+            const bool dst_is_leaf = dst.nodes[did].is_leaf;
+            const uint64_t h_dir = dst_h[did];
+            const uint64_t h_cmp = all_xor ^ h_dir;
+            const size_t sz_dir = dst_sz[did];
+            const size_t sz_cmp = (N >= sz_dir) ? (N - sz_dir) : 0;
+            size_t best_sid = src.num_nodes();
+            bool best_has_tag = false;
+            auto check_key = [&](uint64_t hk, size_t req_sz, bool require_internal) {
+                auto it = src_by_h.find(hk);
+                if (it == src_by_h.end()) return;
+                for (size_t sid : it->second) {
+                    if (src_sz[sid] != req_sz) continue;
+                    if (dst_is_leaf) {
+                        if (!src.nodes[sid].is_leaf || src.nodes[sid].name != dst.nodes[did].name) continue;
+                    } else if (require_internal && src.nodes[sid].is_leaf) {
+                        continue;
+                    }
+                    const bool has_tag = !src.nodes[sid].model_tag.empty();
+                    if (best_sid == src.num_nodes() ||
+                        (has_tag && !best_has_tag) ||
+                        (has_tag == best_has_tag && sid < best_sid)) {
+                        best_sid = sid;
+                        best_has_tag = has_tag;
+                    }
+                }
+            };
+            check_key(h_dir, sz_dir, !dst_is_leaf);
+            if (!dst_is_leaf) check_key(h_cmp, sz_cmp, true);
+            if (best_sid < src.num_nodes() && best_has_tag) {
+                dst.nodes[did].model_tag = src.nodes[best_sid].model_tag;
+            }
+        }
+    }
+
     CharacterizeResult run_from_unaligned(
         const std::vector<Sequence>& unaligned_seqs,
         std::shared_ptr<const GeneticCode> gcode = nullptr,
@@ -455,18 +623,44 @@ public:
             (void)Tree::parse_label_map_file(settings.label_map_file);
         }
 
+        std::optional<Tree> original_tagged_tree;
+        bool has_user_partition = (!settings.foreground_tag.empty() || !settings.label_map_file.empty());
+        if (input_tree.has_value() && tree_has_model_tags(*input_tree)) {
+            has_user_partition = true;
+            original_tagged_tree = *input_tree;
+        }
+
+        std::vector<std::pair<std::string, std::string>> gc_raw_pairs;
+        gc_raw_pairs.reserve(unaligned_seqs.size());
+        for (const auto& sq : unaligned_seqs) gc_raw_pairs.emplace_back(sq.name, sq.raw_seq);
+        auto gc_audit = CodeScanAnalyzer::run_stage0_genetic_code_audit(
+            gc_raw_pairs, gcode, input_tree, settings.auto_genetic_code);
+        if (gc_audit.auto_switched) {
+            gcode = GeneticCode::from_name(gc_audit.active_code);
+            settings.genetic_code_name = gcode->name;
+        }
+
         JointAlignSettings jas;
         jas.p_value_threshold = settings.p_value_threshold;
-        jas.enable_coupled_topology_search = settings.enable_coupled_spr;
+        jas.enable_coupled_topology_search = settings.enable_coupled_spr &&
+            (!has_user_partition || settings.force_spr_on_tagged_tree);
         jas.keep_pseudogenes = settings.keep_pseudogenes;
         jas.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
+        jas.min_homology_z = settings.min_homology_z;
+        jas.min_cohort_median_z = settings.min_cohort_median_z;
+        jas.min_edge_aa_identity = settings.min_edge_aa_identity;
+        jas.divergent_homology_mode = settings.divergent_homology_mode;
         jas.run_marginalized_fel = true;
         jas.quiet = settings.quiet;
 
         JointAlignEngine jae(jas);
         auto ja_res = jae.run_from_unaligned(unaligned_seqs, gcode, input_tree);
+        if (original_tagged_tree.has_value()) {
+            transfer_model_tags(*original_tagged_tree, ja_res.optimized_tree, ja_res.map_alignment);
+        }
 
         auto res = run_unified_tensor_characterization(std::move(ja_res));
+        res.genetic_code_audit = std::move(gc_audit);
         res.input_mode = "unaligned";
         res.tree_source = input_tree.has_value() ? "user_supplied" : "de_novo_inferred";
         res.genetic_code_name = gcode->name.empty() ? settings.genetic_code_name : gcode->name;
@@ -488,48 +682,85 @@ public:
             (void)Tree::parse_label_map_file(settings.label_map_file);
         }
 
+        std::optional<Tree> original_tagged_tree;
+        bool has_user_partition = (!settings.foreground_tag.empty() || !settings.label_map_file.empty());
+        if (input_tree.has_value()) {
+            if (tree_has_model_tags(*input_tree)) {
+                has_user_partition = true;
+                original_tagged_tree = *input_tree;
+            }
+        } else if (!input_aln.embedded_tree_newick.empty()) {
+            try {
+                Tree emb = Tree::from_newick(input_aln.embedded_tree_newick);
+                if (tree_has_model_tags(emb)) {
+                    has_user_partition = true;
+                    original_tagged_tree = std::move(emb);
+                }
+            } catch (...) {}
+        }
+
         JointAlignSettings jas;
         jas.p_value_threshold = settings.p_value_threshold;
-        jas.enable_coupled_topology_search = settings.enable_coupled_spr;
+        jas.enable_coupled_topology_search = settings.enable_coupled_spr &&
+            (!has_user_partition || settings.force_spr_on_tagged_tree);
         jas.keep_pseudogenes = settings.keep_pseudogenes;
         jas.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
+        jas.min_homology_z = settings.min_homology_z;
+        jas.min_cohort_median_z = settings.min_cohort_median_z;
+        jas.min_edge_aa_identity = settings.min_edge_aa_identity;
+        jas.divergent_homology_mode = settings.divergent_homology_mode;
         if (input_aln.hierarchical_meta != nullptr) {
             jas.skip_window_realignment = true;
             jas.enable_coupled_topology_search = false;
         }
-        if (input_tree.has_value() && !settings.enable_coupled_spr) {
+        if (input_tree.has_value() && !jas.enable_coupled_topology_search) {
             jas.em_iterations = 1;
         }
         jas.run_marginalized_fel = true;
         jas.quiet = settings.quiet;
 
-        const Alignment* jae_aln_ptr = &input_aln;
+        std::vector<std::pair<std::string, std::string>> gc_raw_pairs;
+        gc_raw_pairs.reserve(input_aln.sequences.size());
+        for (const auto& sq : input_aln.sequences) gc_raw_pairs.emplace_back(sq.name, sq.raw_seq);
+        auto base_gc = input_aln.code ? input_aln.code : GeneticCode::from_name(settings.genetic_code_name);
+        auto gc_audit = CodeScanAnalyzer::run_stage0_genetic_code_audit(
+            gc_raw_pairs, base_gc, input_tree, settings.auto_genetic_code);
+        Alignment switched_aln;
+        if (gc_audit.auto_switched) {
+            auto active_gc = GeneticCode::from_name(gc_audit.active_code);
+            switched_aln = input_aln;
+            switched_aln.finalize(active_gc);
+            settings.genetic_code_name = active_gc->name;
+        }
+        const Alignment& active_aln = gc_audit.auto_switched ? switched_aln : input_aln;
+
+        const Alignment* jae_aln_ptr = &active_aln;
         Alignment sliced_core_aln;
-        if (input_aln.hierarchical_meta != nullptr &&
-            input_aln.hierarchical_meta->site_scales.size() == input_aln.num_codons) {
-            const auto& hm = *input_aln.hierarchical_meta;
+        if (active_aln.hierarchical_meta != nullptr &&
+            active_aln.hierarchical_meta->site_scales.size() == active_aln.num_codons) {
+            const auto& hm = *active_aln.hierarchical_meta;
             std::vector<size_t> core_sites;
-            core_sites.reserve(input_aln.num_codons);
-            for (size_t s = 0; s < input_aln.num_codons; ++s) {
+            core_sites.reserve(active_aln.num_codons);
+            for (size_t s = 0; s < active_aln.num_codons; ++s) {
                 if (hm.site_scales[s] == core::ColumnScale::GlobalFine) {
                     core_sites.push_back(s);
                 }
             }
-            if (core_sites.size() >= 20 && core_sites.size() < input_aln.num_codons) {
+            if (core_sites.size() >= 20 && core_sites.size() < active_aln.num_codons) {
                 auto core_meta = std::make_shared<core::HierarchicalComponentMeta>(hm);
                 core_meta->orig_col_map.clear();
                 core_meta->site_scales.clear();
                 core_meta->site_owner_nodes.clear();
                 core_meta->site_owner_labels.clear();
                 core_meta->site_owner_leaves.clear();
-                std::vector<std::string> rows(input_aln.num_taxa);
+                std::vector<std::string> rows(active_aln.num_taxa);
                 for (auto& r : rows) r.reserve(core_sites.size() * 3);
                 std::vector<Scalar> core_pp;
                 core_pp.reserve(core_sites.size());
 
                 for (size_t s : core_sites) {
-                    for (size_t t = 0; t < input_aln.num_taxa; ++t) {
-                        const auto& rs = input_aln.sequences[t].raw_seq;
+                    for (size_t t = 0; t < active_aln.num_taxa; ++t) {
+                        const auto& rs = active_aln.sequences[t].raw_seq;
                         if (3 * s + 3 <= rs.size()) {
                             rows[t].append(rs, 3 * s, 3);
                         } else {
@@ -537,45 +768,49 @@ public:
                         }
                     }
                     core_pp.push_back(
-                        (s < input_aln.site_homology_posteriors.size())
-                            ? input_aln.site_homology_posteriors[s] : 1.0);
+                        (s < active_aln.site_homology_posteriors.size())
+                            ? active_aln.site_homology_posteriors[s] : 1.0);
                     if (s < hm.orig_col_map.size()) core_meta->orig_col_map.push_back(hm.orig_col_map[s]);
                     core_meta->site_scales.push_back(hm.site_scales[s]);
                     if (s < hm.site_owner_nodes.size()) core_meta->site_owner_nodes.push_back(hm.site_owner_nodes[s]);
                     if (s < hm.site_owner_labels.size()) core_meta->site_owner_labels.push_back(hm.site_owner_labels[s]);
                     if (s < hm.site_owner_leaves.size()) core_meta->site_owner_leaves.push_back(hm.site_owner_leaves[s]);
                 }
-                for (size_t t = 0; t < input_aln.num_taxa; ++t) {
-                    sliced_core_aln.add_sequence(input_aln.sequences[t].name, std::move(rows[t]));
+                for (size_t t = 0; t < active_aln.num_taxa; ++t) {
+                    sliced_core_aln.add_sequence(active_aln.sequences[t].name, std::move(rows[t]));
                 }
-                sliced_core_aln.embedded_tree_newick = input_aln.embedded_tree_newick;
+                sliced_core_aln.embedded_tree_newick = active_aln.embedded_tree_newick;
                 sliced_core_aln.site_homology_posteriors = std::move(core_pp);
                 sliced_core_aln.hierarchical_meta = std::move(core_meta);
-                sliced_core_aln.finalize(input_aln.code);
+                sliced_core_aln.finalize(active_aln.code);
                 jae_aln_ptr = &sliced_core_aln;
             }
         }
 
         JointAlignEngine jae(jas);
         auto ja_res = jae.run(*jae_aln_ptr, input_tree);
+        if (original_tagged_tree.has_value()) {
+            transfer_model_tags(*original_tagged_tree, ja_res.optimized_tree, ja_res.map_alignment);
+        }
 
         auto res = run_unified_tensor_characterization(std::move(ja_res));
-        if (input_aln.hierarchical_meta != nullptr) {
-            res.hierarchical_meta = input_aln.hierarchical_meta;
+        res.genetic_code_audit = std::move(gc_audit);
+        if (active_aln.hierarchical_meta != nullptr) {
+            res.hierarchical_meta = active_aln.hierarchical_meta;
             auto bres = HorizonBubbleAnalyzer::analyze(
-                *input_aln.hierarchical_meta, input_aln.code.get());
+                *active_aln.hierarchical_meta, active_aln.code.get());
             res.horizon_bubbles_json = HorizonBubbleAnalyzer::to_json(bres);
         }
         res.input_mode = "aligned";
         if (input_tree.has_value()) {
             res.tree_source = "user_supplied";
-        } else if (!input_aln.embedded_tree_newick.empty()) {
+        } else if (!active_aln.embedded_tree_newick.empty()) {
             res.tree_source = "embedded_in_alignment";
         } else {
             res.tree_source = "de_novo_inferred";
         }
-        res.genetic_code_name = (input_aln.code && !input_aln.code->name.empty())
-                              ? input_aln.code->name : settings.genetic_code_name;
+        res.genetic_code_name = (active_aln.code && !active_aln.code->name.empty())
+                              ? active_aln.code->name : settings.genetic_code_name;
         settings.genetic_code_name = res.genetic_code_name;
         res.p_value_threshold = settings.p_value_threshold;
         res.fdr_threshold = settings.fdr_threshold;
@@ -623,6 +858,8 @@ public:
                 {"raw_nt_length", e.raw_nt_length},
                 {"codon_length", e.codon_length},
                 {"internal_stops_frame0", e.internal_stops_frame0},
+                {"repaired_frameshifts", e.repaired_frameshifts},
+                {"masked_internal_stops", e.masked_internal_stops},
                 {"max_homology_z", finite_or_null(e.max_homology_z)},
                 {"max_aa_identity", finite_or_null(e.max_aa_identity)}
             });
@@ -668,11 +905,32 @@ public:
                 {"peak_start_codon", br.peak_start_codon + 1},
                 {"peak_end_codon", br.peak_end_codon + 1},
                 {"segment_delta_log_l", finite_or_null(br.segment_delta_log_l)},
+                {"network_bridges_total", br.network_bridges_total},
+                {"proposals_tested_bonferroni_m", br.proposals_tested_bonferroni_m},
+                {"permutation_replicates_b", br.permutation_replicates_b},
+                {"permutation_exceedances", br.permutation_exceedances},
+                {"p_value_raw", finite_or_null(br.raw_p_value)},
                 {"p_value", finite_or_null(br.p_value)},
                 {"routed_to_spr_tree", br.routed_to_spr_tree}
             });
         }
         j["recombination_bridges"] = bridges_arr;
+
+        j["genetic_code_audit"] = {
+            {"evaluated", res.genetic_code_audit.evaluated},
+            {"conflict_detected", res.genetic_code_audit.conflict_detected},
+            {"auto_switched", res.genetic_code_audit.auto_switched},
+            {"requested_code", res.genetic_code_audit.requested_code},
+            {"active_code", res.genetic_code_audit.active_code},
+            {"recommended_code", res.genetic_code_audit.recommended_code},
+            {"internal_base_stops", res.genetic_code_audit.internal_base_stops},
+            {"taxa_with_internal_base_stops", res.genetic_code_audit.taxa_with_internal_base_stops},
+            {"base_m0_log_l", finite_or_null(res.genetic_code_audit.base_m0_log_l)},
+            {"best_m0_log_l", finite_or_null(res.genetic_code_audit.best_m0_log_l)},
+            {"delta_log_l", finite_or_null(res.genetic_code_audit.delta_log_l)},
+            {"delta_bic", finite_or_null(res.genetic_code_audit.delta_bic)},
+            {"warning", res.genetic_code_audit.warning}
+        };
 
         j["compositional_audit"] = {
             {"is_heterogeneous", res.composition_test.is_heterogeneous},
@@ -708,6 +966,25 @@ public:
                 {"relax_call", rg.relax_call}
             });
         }
+        json dfits_arr = json::array();
+        for (const auto& df : res.clade_macro_regime.domain_fits) {
+            dfits_arr.push_back({
+                {"name", df.name},
+                {"range_1based", df.range_1based},
+                {"num_codons", df.num_codons},
+                {"k", finite_or_null(df.k)},
+                {"log_l_null", finite_or_null(df.log_l_null)},
+                {"log_l_alt", finite_or_null(df.log_l_alt)},
+                {"lrt", finite_or_null(df.lrt)},
+                {"p_value", finite_or_null(df.p_value)},
+                {"holm_p_value", finite_or_null(df.holm_p_value)},
+                {"call", df.call},
+                {"mean_test_coverage", finite_or_null(df.mean_test_coverage)},
+                {"mean_reference_coverage", finite_or_null(df.mean_reference_coverage)},
+                {"test_to_ref_coverage_ratio", finite_or_null(df.test_to_ref_coverage_ratio)},
+                {"truncation_flag", df.truncation_flag}
+            });
+        }
         j["clade_macro_regime"] = {
             {"triggered", res.clade_macro_regime.triggered},
             {"partition_source", res.clade_macro_regime.partition_source},
@@ -721,7 +998,13 @@ public:
             {"clade_relax_p_value", finite_or_null(res.clade_macro_regime.clade_relax_p_value)},
             {"clade_relax_call", res.clade_macro_regime.clade_relax_call},
             {"contrast_fel_differing_sites", res.clade_macro_regime.contrast_fel_differing_sites},
-            {"regime_groups", rg_arr}
+            {"regime_groups", rg_arr},
+            {"domain_relax_enabled", res.clade_macro_regime.domain_relax_enabled},
+            {"domain_omega_mode", res.clade_macro_regime.domain_omega_mode},
+            {"domain_heterogeneity_lrt", finite_or_null(res.clade_macro_regime.domain_heterogeneity_lrt)},
+            {"domain_heterogeneity_p_value", finite_or_null(res.clade_macro_regime.domain_heterogeneity_p_value)},
+            {"domains_decoupled", res.clade_macro_regime.domains_decoupled},
+            {"domain_fits", dfits_arr}
         };
 
         json dom_arr = json::array();
@@ -748,7 +1031,15 @@ public:
                 {"gene_mean_alpha", finite_or_null(isl.gene_mean_alpha)},
                 {"suppression_ratio", finite_or_null(isl.suppression_ratio)},
                 {"z_score", finite_or_null(isl.z_score)},
-                {"p_value", finite_or_null(isl.p_value)}
+                {"p_value", finite_or_null(isl.p_value)},
+                {"mechanism_call", isl.mechanism_call},
+                {"best_alt_frame", isl.best_alt_frame},
+                {"rho_rna", finite_or_null(isl.rho_rna)},
+                {"omega_alt", finite_or_null(isl.omega_alt)},
+                {"alt_stop_free_fraction", finite_or_null(isl.alt_stop_free_fraction)},
+                {"dll_rna_vs_f0", finite_or_null(isl.dll_rna_vs_f0)},
+                {"dll_dual_vs_rna", finite_or_null(isl.dll_dual_vs_rna)},
+                {"dll_dual_vs_stopfree", finite_or_null(isl.dll_dual_vs_stopfree)}
             });
         }
         j["synonymous_constraint_islands"] = isl_arr;
@@ -767,7 +1058,7 @@ public:
 
         json coev_arr = json::array();
         for (const auto& cp : res.coevolution_pairs) {
-            coev_arr.push_back({
+            json cj = {
                 {"site_i", cp.site_i + 1},
                 {"site_j", cp.site_j + 1},
                 {"shared_branches", finite_or_null(cp.shared_branches)},
@@ -776,7 +1067,15 @@ public:
                 {"p_value", finite_or_null(cp.p_value)},
                 {"bh_q_value", finite_or_null(cp.bh_q_value)},
                 {"top_co_mutating_branches", cp.top_co_mutating_branches}
-            });
+            };
+            if (cp.j_frobenius.has_value()) {
+                cj["j_frobenius"] = finite_or_null(*cp.j_frobenius);
+                cj["j_ref_pair"] = finite_or_null(cp.j_ref_pair.value_or(0.0));
+                cj["esm2_contact_prob"] = finite_or_null(cp.esm2_contact_prob.value_or(0.0));
+                cj["top_favorable_pairs"] = cp.top_favorable_pairs;
+                cj["top_clash_pairs"] = cp.top_clash_pairs;
+            }
+            coev_arr.push_back(std::move(cj));
         }
         j["coevolution_pairs"] = coev_arr;
 
@@ -810,6 +1109,11 @@ public:
                 {"lof_bayes_factor", finite_or_null(bp.lof_bayes_factor)},
                 {"lof_p_value", finite_or_null(bp.lof_p_value)},
                 {"lof_flagged", bp.lof_flagged},
+                {"has_frame_or_stop_disruption", bp.has_frame_or_stop_disruption},
+                {"repaired_frameshifts", bp.repaired_frameshifts},
+                {"masked_internal_stops", bp.masked_internal_stops},
+                {"all_descendants_frame_disrupted", bp.all_descendants_frame_disrupted},
+                {"constraint_anomaly_tier", bp.constraint_anomaly_tier},
                 {"core_invaded_sites", bp.core_invaded_sites},
                 {"episodic_site_count", bp.episodic_site_count}
             });
@@ -831,6 +1135,8 @@ public:
                 {"active_topology_label", s.active_topology_label},
                 {"spatial_domain", s.spatial_domain},
                 {"in_synonymous_island", s.in_synonymous_island},
+                {"invariant_aa_zero_ds", s.invariant_aa_zero_ds},
+                {"expected_neutral_nonsyn", finite_or_null(s.expected_neutral_nonsyn)},
                 {"alpha", finite_or_null(s.alpha)},
                 {"beta_pervasive", finite_or_null(s.beta_pervasive)},
                 {"fel_lrt", finite_or_null(s.fel_lrt)},
@@ -863,6 +1169,7 @@ public:
                 {"max_convergent_transitions", finite_or_null(s.max_convergent_transitions)},
                 {"dominant_target_aa", std::string(1, s.dominant_target_aa)},
                 {"exchangeability_stat", finite_or_null(s.exchangeability_stat)},
+                {"exchangeability_raw_p_value", finite_or_null(s.exchangeability_raw_p_value)},
                 {"exchangeability_p_value", finite_or_null(s.exchangeability_p_value)},
                 {"exchangeability_bh_q", finite_or_null(s.exchangeability_bh_q)},
                 {"exchangeability_mode", s.exchangeability_mode},
@@ -883,6 +1190,9 @@ public:
                 {"toggle_regime", s.toggle_regime},
                 {"cpg_hypermutable_context", s.cpg_hypermutable_context},
                 {"apobec_motif_context", s.apobec_motif_context},
+                {"rate_simes_bh_q", finite_or_null(s.rate_simes_bh_q)},
+                {"simes_omnibus_div_p", finite_or_null(s.simes_omnibus_div_p)},
+                {"simes_omnibus_div_q", finite_or_null(s.simes_omnibus_div_q)},
                 {"simes_omnibus_p", finite_or_null(s.simes_omnibus_p)},
                 {"simes_omnibus_q", finite_or_null(s.simes_omnibus_q)},
                 {"classification", s.classification},
@@ -929,6 +1239,11 @@ public:
             {"branches_intensified", res.branches_intensified},
             {"branches_relaxed", res.branches_relaxed},
             {"branches_loss_of_constraint", res.branches_loss_of_constraint},
+            {"branches_verified_pseudogene", res.branches_verified_pseudogene},
+            {"branches_dispersed_core_relaxation", res.branches_dispersed_core_relaxation},
+            {"branches_localized_assembly_alert", res.branches_localized_assembly_alert},
+            {"coevolution_pairs_total_q10", res.coevolution_pairs_total_q10},
+            {"coevolution_pairs_total_q20", res.coevolution_pairs_total_q20},
             {"false_positive_sites_eliminated", res.joint_align.false_positive_sites_eliminated},
             {"true_positive_sites_rescued", res.joint_align.true_positive_sites_rescued}
         };
@@ -2575,7 +2890,7 @@ function renderPhylogram() {
   } else if (mode === 'relax') {
     leg.innerHTML = `<b>RELAX Selection Intensity K<sub>b</sub>:</b> <span style="color:#dc2626;font-weight:700;">&#9644; Intensified (K &gt; 1, p &le; 0.05)</span> <span style="color:#2563eb;font-weight:700;">&#9644; Relaxed (K &lt; 1, p &le; 0.05)</span> <span style="color:#94a3b8;font-weight:700;">&#9644; Neutral / Unchanged</span>`;
   } else if (mode === 'lof') {
-    leg.innerHTML = `<b>Core-Invasion / Loss-of-Constraint Audit:</b> <span style="color:#dc2626;font-weight:700;">&#9644; LoF Alert (BF &ge; 25 &amp; Bonferroni p &le; 0.05)</span> <span style="color:#f59e0b;font-weight:700;">&#9644; Elevated Core Subs (BF &ge; 10)</span> <span style="color:#94a3b8;font-weight:700;">&#9644; Intact Core Constraint</span>`;
+    leg.innerHTML = `<b>Core-Invasion / Loss-of-Constraint Audit:</b> <span style="color:#dc2626;font-weight:700;">&#9644; Verified Pseudogene / Dispersed LoF</span> <span style="color:#f59e0b;font-weight:700;">&#9644; Localized Stop-Free Cluster (Assembly / Exon Alert)</span> <span style="color:#94a3b8;font-weight:700;">&#9644; Intact Core Constraint</span>`;
   } else {
     const groups = (DATA.clade_macro_regime || {}).regime_groups || [];
     if (groups.length > 2) {
@@ -2640,7 +2955,7 @@ function renderPhylogram() {
       return { col: '#cbd5e1', w: 1.5 };
     } else if (mode === 'lof') {
       if (bp.lof_flagged) return { col: '#dc2626', w: 3.6 };
-      if ((bp.lof_bayes_factor || 0) >= 10) return { col: '#f59e0b', w: 2.6 };
+      if (bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect' || (bp.lof_bayes_factor || 0) >= 10) return { col: '#f59e0b', w: 2.8 };
       return { col: '#cbd5e1', w: 1.5 };
     } else {
       const groups = (DATA.clade_macro_regime || {}).regime_groups || [];
@@ -2684,7 +2999,8 @@ function renderPhylogram() {
         if (mode === 'gc3') badge = ` (${fmtNum((bp.gc_cp3 || 0) * 100, 0)}% GC3)`;
         else if (mode === 'absrel' && bp.absrel_p_value <= 0.05) badge = ` [ω+=${fmtNum(bp.omega_plus, 1)}, p=${fmtP(bp.absrel_p_value)}]`;
         else if (mode === 'relax' && bp.relax_p_value <= 0.05) badge = ` [K=${fmtNum(bp.relax_k, 2)}]`;
-        else if (mode === 'lof' && bp.lof_flagged) badge = ` [LoF Alert!]`;
+        else if (mode === 'lof' && bp.lof_flagged) badge = ` [LoF / Pseudogene]`;
+        else if (mode === 'lof' && bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect') badge = ` [Assembly Alert]`;
       }
       const fontW = (isSel || isMatch) ? '800' : '500';
       const fillCol = isMatch ? '#c2410c' : '#0f172a';
@@ -2724,7 +3040,7 @@ function hoverBranch(evt, brName) {
     <div>GC3 Drift Regime: <b>${escHtml(bp.compositional_regime)}</b> (CP3 GC = <b>${fmtNum((bp.gc_cp3 || 0) * 100, 1)}%</b>)</div>
     <div>aBSREL: <b>&omega;<sup>+</sup> = ${fmtNum(bp.omega_plus, 2)}</b> (${fmtNum((bp.weight_plus || 0) * 100, 1)}%), p = <b>${fmtP(bp.absrel_p_value)}</b> (Holm p = ${fmtP(bp.absrel_holm_p)})</div>
     <div>RELAX: <b>K<sub>b</sub> = ${fmtNum(bp.relax_k, 2)}</b>, p = <b>${fmtP(bp.relax_p_value)}</b> (<b>${escHtml(bp.relax_call)}</b>)</div>
-    <div>Core Subs: Obs = <b>${fmtNum(bp.core_nonsyn_observed, 1)}</b> vs Exp = <b>${fmtNum(bp.core_nonsyn_expected, 2)}</b>, LoF BF = <b>${fmtNum(bp.lof_bayes_factor, 1)}</b> ${bp.lof_flagged ? '<b style="color:#f87171;">[LoF ALERT]</b>' : ''}</div>
+    <div>Core Subs: Obs = <b>${fmtNum(bp.core_nonsyn_observed, 1)}</b> vs Exp = <b>${fmtNum(bp.core_nonsyn_expected, 2)}</b>, LoF BF = <b>${fmtNum(bp.lof_bayes_factor, 1)}</b> ${bp.lof_flagged ? `<b style="color:#f87171;">[${escHtml(bp.constraint_anomaly_tier || 'LoF ALERT')}]</b>` : (bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect' ? '<b style="color:#fbbf24;">[Assembly / Exon Alert (Stop-Free)]</b>' : '')}</div>
   `;
   showTooltip(evt, html);
 }
@@ -2748,7 +3064,7 @@ function renderBranchTable() {
   const flt = document.getElementById('branchFilter')?.value || 'ALL';
   let list = (DATA.branch_profiles || []).filter(bp => {
     if (flt === 'ABSREL_SIG' && bp.absrel_p_value > 0.05) return false;
-    if (flt === 'LOF_ALERT' && !bp.lof_flagged && (bp.lof_bayes_factor || 0) < 10) return false;
+    if (flt === 'LOF_ALERT' && !bp.lof_flagged && bp.constraint_anomaly_tier !== 'Localized_Core_Cluster_Suspect' && (bp.lof_bayes_factor || 0) < 10) return false;
     if (flt === 'RELAX_SHIFT' && bp.relax_p_value > 0.05) return false;
     if (flt === 'LEAVES' && !bp.is_leaf) return false;
     if (flt === 'INTERNAL' && bp.is_leaf) return false;
@@ -2765,9 +3081,14 @@ function renderBranchTable() {
   document.getElementById('branchTableBody').innerHTML = list.map(bp => {
     const inv = (bp.core_invaded_sites || []).map(c => `<span class="site-chip" onclick="event.stopPropagation(); openSiteDrawer(${c})">${c}</span>`).join('');
     const isSel = selectedBranchName === bp.branch_name;
+    let tierPill = '';
+    if (bp.constraint_anomaly_tier === 'Verified_Pseudogene') tierPill = '<span class="pill pill-pos">Verified Pseudogene</span>';
+    else if (bp.constraint_anomaly_tier === 'Dispersed_Core_Relaxation') tierPill = '<span class="pill pill-pos">Dispersed LoF</span>';
+    else if (bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect') tierPill = '<span class="pill pill-warn">Assembly / Exon Alert (Stop-Free)</span>';
+    else if (bp.lof_flagged) tierPill = '<span class="pill pill-pos">LoF Alert</span>';
     return `
       <tr id="br-row-${escHtml(bp.branch_name)}" class="${isSel ? 'row-selected' : ''}" onclick="selectBranch('${escHtml(bp.branch_name)}')">
-        <td><b>${escHtml(bp.branch_name)}</b> ${bp.lof_flagged ? '<span class="pill pill-pos">LoF Alert</span>' : ''}</td>
+        <td><b>${escHtml(bp.branch_name)}</b> ${tierPill}</td>
         <td>${escHtml(bp.macro_regime)}</td>
         <td class="num">${fmtNum(bp.branch_length_subs, 4)}</td>
         <td class="num">${fmtNum((bp.gc_cp3 || 0) * 100, 1)}% <span class="pill pill-neu">${escHtml(bp.compositional_regime)}</span></td>
@@ -3059,7 +3380,7 @@ function stepSiteDrawer(delta) {
 
 function exportSiteCSV() {
   const list = getFilteredSortedSites();
-  const cols = ['site','classification','spatial_domain','column_homology_posterior','gap_fraction','simes_omnibus_p','simes_omnibus_q','alpha','beta_pervasive','fel_lrt','fel_p_value','dfel_lrt','dfel_p_value','beta_plus','weight_plus','meme_lrt','meme_p_value','effective_aa_alphabet','expected_neutral_n_eff','max_convergent_transitions','dominant_target_aa','exchangeability_p_value','artifact_eliminated'];
+  const cols = ['site','classification','spatial_domain','column_homology_posterior','gap_fraction','simes_omnibus_div_p','simes_omnibus_div_q','rate_simes_bh_q','simes_omnibus_p','simes_omnibus_q','alpha','beta_pervasive','fel_lrt','fel_p_value','dfel_lrt','dfel_p_value','beta_plus','weight_plus','meme_lrt','meme_p_value','effective_aa_alphabet','expected_neutral_n_eff','max_convergent_transitions','dominant_target_aa','exchangeability_raw_p_value','exchangeability_p_value','artifact_eliminated'];
   const rows = [cols.join(',')];
   list.forEach(s => {
     rows.push(cols.map(k => JSON.stringify(s[k] ?? '')).join(','));
@@ -3885,6 +4206,11 @@ private:
                     seg.peak_start_codon = best_s;
                     seg.peak_end_codon = best_e;
                     seg.segment_delta_log_l = best_sum;
+                    seg.network_bridges_total = res.joint_align.ohmic_network.bridges.size();
+                    seg.proposals_tested_bonferroni_m = proposals.size();
+                    seg.permutation_replicates_b = static_cast<size_t>(kNumPerms);
+                    seg.permutation_exceedances = static_cast<size_t>(exceed_count);
+                    seg.raw_p_value = p_perm;
                     seg.p_value = p_corr;
                     if (settings.enable_segment_routing && seg.p_value <= 0.01 && (2.0 * best_sum > bic_thresh)) {
                         // Check if an overlapping segment with higher delta_log_l already covers >50% of [best_s, best_e]
@@ -4593,8 +4919,22 @@ private:
                     if (nd.is_leaf) {
                         size_t tid = (nid < static_cast<int32_t>(active_l2t.size())) ? active_l2t[nid] : INVALID_INDEX;
                         if (tid < N && realiz.codons[tid] >= 0) {
-                            realiz.loc_in[nid].setZero();
-                            realiz.loc_in[nid](realiz.codons[tid]) = 1.0;
+                            Scalar p_hom = 1.0;
+                            if (m == 0 && num_real == 1 &&
+                                aln.taxon_site_posteriors.size() == N &&
+                                c < aln.taxon_site_posteriors[tid].size()) {
+                                Scalar raw_p = aln.taxon_site_posteriors[tid][c];
+                                if (std::isfinite(raw_p)) {
+                                    p_hom = std::clamp<Scalar>(raw_p, 0.0, 1.0);
+                                }
+                            }
+                            if (p_hom < 0.999999) {
+                                realiz.loc_in[nid].setConstant((1.0 - p_hom) * root_pi(realiz.codons[tid]));
+                                realiz.loc_in[nid](realiz.codons[tid]) += p_hom;
+                            } else {
+                                realiz.loc_in[nid].setZero();
+                                realiz.loc_in[nid](realiz.codons[tid]) = 1.0;
+                            }
                         } else {
                             realiz.loc_in[nid].setOnes();
                         }
@@ -5360,7 +5700,7 @@ private:
                     if (l1 > l2) { w_hi = m2; if (l1 > df_alt_ll) { df_alt_ll = l1; best_df_w = m1; } }
                     else { w_lo = m1; if (l2 > df_alt_ll) { df_alt_ll = l2; best_df_w = m2; } }
                 }
-                entry.dfel_lrt = std::max<Scalar>(0.0, 2.0 * (df_alt_ll - df_null_ll)) * entry.column_homology_posterior;
+                entry.dfel_lrt = std::max<Scalar>(0.0, 2.0 * (df_alt_ll - df_null_ll));
                 entry.dfel_p_value = std::erfc(std::sqrt(entry.dfel_lrt / 2.0));
                 if (site_routed_tree_idx[c] < 0) {
                     entry.beta_pervasive = best_df_w * std::max<Scalar>(0.05, entry.alpha);
@@ -5557,6 +5897,15 @@ private:
                     entry.beta_plus = w_minus_opt * eff_alpha;
                     entry.weight_plus = 0.0;
                 } else {
+                    std::vector<Scalar> site_leaf_pp;
+                    if (aln.has_soft_leaves_at_site(c)) {
+                        aln.extract_site_leaf_posteriors(c, site_leaf_pp);
+                        for (size_t t = 0; t < N; ++t) {
+                            if (taxon_masked[t] || pat.states[t] < 0) site_leaf_pp[t] = 1.0;
+                        }
+                    }
+                    const std::vector<Scalar>* site_leaf_pp_ptr = site_leaf_pp.empty() ? nullptr : &site_leaf_pp;
+
                     std::vector<Vector> t_node_L(active_tree.num_nodes(), Vector::Zero(S));
                     std::vector<double> t_node_sc(active_tree.num_nodes(), 0.0);
                     std::vector<int8_t> t_exact_st(active_tree.num_nodes(), -1);
@@ -5683,7 +6032,7 @@ private:
 
                             return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
                                 active_tree, pat, active_l2t, root_mg.pi, apply_br,
-                                t_node_L, t_node_sc, t_exact_st, sp_msg
+                                t_node_L, t_node_sc, t_exact_st, sp_msg, site_leaf_pp_ptr
                             );
                         }
 
@@ -5714,7 +6063,7 @@ private:
                             }
                         }
                         return FELAnalyzer::compute_pattern_log_likelihood(
-                            active_tree, pat, active_l2t, root_mg, P_br, t_node_L, t_node_sc
+                            active_tree, pat, active_l2t, root_mg, P_br, t_node_L, t_node_sc, nullptr, site_leaf_pp_ptr
                         );
                     };
 
@@ -5774,7 +6123,7 @@ private:
                 entry.weight_plus = wp_opt;
             }
 
-            entry.meme_lrt = raw_meme_lrt * entry.column_homology_posterior;
+            entry.meme_lrt = raw_meme_lrt;
             if (entry.meme_lrt <= 1e-6) {
                 entry.meme_p_value = 1.0;
             } else {
@@ -6761,17 +7110,27 @@ private:
                 std::string cand_regime_label = "None (Homogeneous Tree-Wide Regime)";
 
                 if (!resolved_fg_spec.empty()) {
-                    std::string fg_low = to_low(resolved_fg_spec);
+                    std::vector<std::string> fg_tokens_low;
+                    for (const auto& tok : fg_tokens) {
+                        std::string tl = to_low(tok);
+                        if (!tl.empty()) fg_tokens_low.push_back(std::move(tl));
+                    }
                     std::string matched_tag_display;
                     bool uniform_tag = true;
                     for (size_t bi = 0; bi < B; ++bi) {
                         int32_t bid = active_branches[bi];
                         const std::string& nm = res.branch_profiles[bi].branch_name;
+                        const std::string nm_low = to_low(nm);
                         const std::string& mt = work_tree.nodes[bid].model_tag;
-                        std::string mt_low = to_low(mt);
-                        bool hit = (nm.find(resolved_fg_spec) != std::string::npos) ||
-                                   (!mt_low.empty() && (mt_low == fg_low || (is_fg_syn(fg_low) && is_fg_syn(mt_low)))) ||
-                                   (to_low(nm) == fg_low);
+                        const std::string mt_low = to_low(mt);
+                        bool hit = false;
+                        for (const auto& tok_low : fg_tokens_low) {
+                            if ((!mt_low.empty() && (mt_low == tok_low || (is_fg_syn(tok_low) && is_fg_syn(mt_low)))) ||
+                                (nm_low == tok_low)) {
+                                hit = true;
+                                break;
+                            }
+                        }
                         if (hit) {
                             is_test_branch[bi] = true;
                             found_user_tags = true;
@@ -6807,6 +7166,14 @@ private:
                 }
 
                 if (!found_user_tags) {
+                    if (!settings.foreground_tag.empty() || !settings.label_map_file.empty()) {
+                        throw std::runtime_error(
+                            "Explicit branch partition (" +
+                            (!settings.foreground_tag.empty()
+                                ? ("--branches \"" + settings.foreground_tag + "\"")
+                                : ("--labels \"" + settings.label_map_file + "\"")) +
+                            ") matched 0 branches on the tree. Refusing silent fallback to autonomous clade scan.");
+                    }
                     res.clade_macro_regime.partition_source = "Autonomous BIC-Gated Clade Scan";
                     int32_t best_clade_root = -1;
                     Scalar best_z = -1.0;
@@ -6858,6 +7225,11 @@ private:
                 for (size_t bi = 0; bi < B; ++bi) {
                     if (is_test_branch[bi]) n_test++;
                     else n_ref++;
+                }
+                if (found_user_tags && n_test == B) {
+                    throw std::runtime_error(
+                        "Explicit branch partition selected all " + std::to_string(B) +
+                        " branches (0 reference branches remaining). Specify a proper subset.");
                 }
 
                 if (n_test > 0 && n_ref > 0) {
@@ -7018,8 +7390,13 @@ private:
         {
             const size_t num_tree_nodes = work_tree.num_nodes();
             std::vector<int> codon_to_aa(S, -1);
+            std::array<Scalar, 20> locus_pi_aa{};
+            locus_pi_aa.fill(0.0);
             for (int s = 0; s < S; ++s) {
                 codon_to_aa[s] = aa_char_to_index(gcode.sense_codon_aa[s]);
+                if (codon_to_aa[s] >= 0 && codon_to_aa[s] < 20) {
+                    locus_pi_aa[codon_to_aa[s]] += pi_codon(s);
+                }
             }
             struct NonsynEdge {
                 int i;
@@ -7029,16 +7406,59 @@ private:
                 Scalar q_ij;
             };
             std::vector<NonsynEdge> nonsyn_edges;
+            Eigen::Matrix<Scalar, 20, 20> baseline_aa_rate = Eigen::Matrix<Scalar, 20, 20>::Zero();
             for (int i = 0; i < S; ++i) {
                 int aa_i = codon_to_aa[i];
                 if (aa_i < 0 || aa_i >= 20) continue;
+                Scalar cond_pi_i = pi_codon(i) / std::max<Scalar>(1e-12, locus_pi_aa[aa_i]);
                 for (int j = 0; j < S; ++j) {
                     if (i == j || Q_non(i, j) <= 0.0) continue;
                     int aa_j = codon_to_aa[j];
                     if (aa_j < 0 || aa_j >= 20 || aa_i == aa_j) continue;
-                    nonsyn_edges.push_back({i, j, aa_i, aa_j, Q_non(i, j)});
+                    Scalar q_ij = Q_non(i, j);
+                    nonsyn_edges.push_back({i, j, aa_i, aa_j, q_ij});
+                    baseline_aa_rate(aa_i, aa_j) += cond_pi_i * q_ij;
                 }
             }
+            std::array<Scalar, 20> baseline_target_flux{};
+            baseline_target_flux.fill(0.0);
+            Scalar total_aa_flux = 0.0;
+            for (int u = 0; u < 20; ++u) {
+                for (int v = 0; v < 20; ++v) {
+                    if (u == v) continue;
+                    Scalar f = locus_pi_aa[u] * baseline_aa_rate(u, v);
+                    baseline_target_flux[v] += f;
+                    total_aa_flux += f;
+                }
+            }
+            if (total_aa_flux > 1e-12) {
+                for (int v = 0; v < 20; ++v) baseline_target_flux[v] /= total_aa_flux;
+            }
+            auto binom_upper_tail = [](size_t m_obs, size_t n_tot, Scalar p0) -> Scalar {
+                if (m_obs == 0) return 1.0;
+                if (m_obs > n_tot || n_tot == 0) return 0.0;
+                Scalar pc = std::clamp<Scalar>(p0, 1e-9, 1.0 - 1e-9);
+                Scalar log_p = std::log(pc);
+                Scalar log_q = std::log(1.0 - pc);
+                Scalar log_n_fac = std::lgamma(static_cast<Scalar>(n_tot + 1));
+                Scalar prob = 0.0;
+                for (size_t k = m_obs; k <= n_tot; ++k) {
+                    Scalar lp = log_n_fac - std::lgamma(static_cast<Scalar>(k + 1)) -
+                                std::lgamma(static_cast<Scalar>(n_tot - k + 1)) +
+                                static_cast<Scalar>(k) * log_p +
+                                static_cast<Scalar>(n_tot - k) * log_q;
+                    prob += std::exp(lp);
+                }
+                return std::clamp<Scalar>(prob, 0.0, 1.0);
+            };
+            auto sidak_correct = [](Scalar p_raw, Scalar m_tests) -> Scalar {
+                Scalar p = std::clamp<Scalar>(p_raw, 0.0, 1.0);
+                if (p >= 1.0) return 1.0;
+                if (p <= 0.0) return 0.0;
+                if (m_tests <= 1.0) return p;
+                if (p < 1e-12) return std::min<Scalar>(1.0, m_tests * p);
+                return std::clamp<Scalar>(-std::expm1(m_tests * std::log1p(-p)), 0.0, 1.0);
+            };
 
             #ifdef _OPENMP
             #pragma omp parallel
@@ -7114,7 +7534,12 @@ private:
                         if (work_tree.nodes[nid].is_leaf) {
                             size_t tid = (nid < leaf_to_taxon.size()) ? leaf_to_taxon[nid] : N;
                             int8_t sc = (tid < N && c < aln.sequences[tid].codons.size()) ? aln.sequences[tid].codons[c] : -1;
-                            if (sc >= 0 && sc < S) {
+                            Scalar leaf_p_hom = 1.0;
+                            if (tid < N && aln.taxon_site_posteriors.size() == N && c < aln.taxon_site_posteriors[tid].size()) {
+                                Scalar raw_p = aln.taxon_site_posteriors[tid][c];
+                                if (std::isfinite(raw_p)) leaf_p_hom = std::clamp<Scalar>(raw_p, 0.0, 1.0);
+                            }
+                            if (sc >= 0 && sc < S && leaf_p_hom >= 0.999999) {
                                 int ai = codon_to_aa[sc];
                                 node_post_codon[nid].setZero();
                                 node_post_codon[nid](sc) = 1.0;
@@ -7297,13 +7722,15 @@ private:
                     entry.dominant_target_aa = aa_letters[best_target_a];
                 }
 
-                // Model-free concentration / convergence test (only tested when M_s >= 1.5 substitutions)
+                // Diagnostic uncalibrated 1-df G-test preserved in exchangeability_raw_p_value;
+                // calibrated exchangeability_p_value uses exact Binomial tails + codon-graph baseline
+                // + Šidák multiplicity adjustment across M_conv=20 targets and M_pair=190 pairs.
                 Scalar ex_stat = 0.0;
                 if (total_nonsyn_c >= 1.5) {
-                    Scalar p0_pair = 0.22;
-                    if (entry.pair_concentration > p0_pair) {
+                    Scalar p0_pair_legacy = 0.22;
+                    if (entry.pair_concentration > p0_pair_legacy) {
                         Scalar obs_pair = entry.pair_concentration * total_nonsyn_c;
-                        Scalar exp_pair = p0_pair * total_nonsyn_c;
+                        Scalar exp_pair = p0_pair_legacy * total_nonsyn_c;
                         ex_stat = std::max(ex_stat,
                             2.0 * (obs_pair * std::log(obs_pair / exp_pair)
                                  + (total_nonsyn_c - obs_pair) * std::log(std::max<Scalar>(1e-9, (total_nonsyn_c - obs_pair) / (total_nonsyn_c - exp_pair)))));
@@ -7311,30 +7738,70 @@ private:
                     if (max_conv >= 2) {
                         Scalar k_conv = static_cast<Scalar>(max_conv);
                         Scalar m_eff = std::max<Scalar>(k_conv, total_nonsyn_c);
-                        Scalar p0_conv = 0.15;
-                        if (k_conv > p0_conv * m_eff) {
-                            Scalar g_conv = 2.0 * (k_conv * std::log(k_conv / (p0_conv * m_eff))
-                                + std::max<Scalar>(0.0, m_eff - k_conv) * std::log(std::max<Scalar>(1e-9, (m_eff - k_conv) / ((1.0 - p0_conv) * m_eff))));
+                        Scalar p0_conv_legacy = 0.15;
+                        if (k_conv > p0_conv_legacy * m_eff) {
+                            Scalar g_conv = 2.0 * (k_conv * std::log(k_conv / (p0_conv_legacy * m_eff))
+                                + std::max<Scalar>(0.0, m_eff - k_conv) * std::log(std::max<Scalar>(1e-9, (m_eff - k_conv) / ((1.0 - p0_conv_legacy) * m_eff))));
                             ex_stat = std::max(ex_stat, g_conv);
                         }
                     }
                 }
-                ex_stat *= entry.column_homology_posterior;
                 entry.exchangeability_stat = ex_stat;
-                entry.exchangeability_p_value = (ex_stat <= 1e-6) ? 1.0 : stats::chi2_p_value(ex_stat, 1.0);
+                entry.exchangeability_raw_p_value = (ex_stat <= 1e-6) ? 1.0 : stats::chi2_p_value(ex_stat, 1.0);
+
+                Scalar p_conv_cal = 1.0;
+                Scalar p_pair_cal = 1.0;
+                const size_t k_trials = static_cast<size_t>(std::max<long long>(
+                    static_cast<long long>(max_conv),
+                    static_cast<long long>(std::llround(total_nonsyn_c))));
+                if (k_trials >= 3 && best_target_a >= 0 && max_conv >= 3 && k_trials >= max_conv) {
+                    Scalar p0_conv = std::clamp<Scalar>(
+                        std::max<Scalar>(2.0 * locus_pi_aa[best_target_a],
+                                         1.5 * baseline_target_flux[best_target_a]),
+                        0.15, 0.65);
+                    Scalar p_conv_raw = binom_upper_tail(max_conv, k_trials, p0_conv);
+                    p_conv_cal = sidak_correct(p_conv_raw, 20.0);
+                }
+                if (k_trials >= 4 && best_a1 >= 0 && best_a2 >= 0 && best_a1 != best_a2) {
+                    const size_t m_pair = std::min<size_t>(
+                        k_trials,
+                        static_cast<size_t>(std::max<long long>(0LL, std::llround(entry.pair_concentration * static_cast<Scalar>(k_trials)))));
+                    if (m_pair >= 4) {
+                        std::array<Scalar, 20> w_occ{};
+                        for (int a = 0; a < 20; ++a) w_occ[a] = aa_counts[a] + 1e-3;
+                        Scalar pair_num = w_occ[best_a1] * baseline_aa_rate(best_a1, best_a2)
+                                        + w_occ[best_a2] * baseline_aa_rate(best_a2, best_a1);
+                        Scalar pair_den = 0.0;
+                        for (int u = 0; u < 20; ++u) pair_den += w_occ[u] * baseline_aa_rate.row(u).sum();
+                        Scalar p0_pair = (pair_den > 1e-12)
+                            ? std::clamp<Scalar>(pair_num / pair_den, 0.25, 0.85)
+                            : Scalar(0.25);
+                        Scalar p_pair_raw = binom_upper_tail(m_pair, k_trials, p0_pair);
+                        p_pair_cal = sidak_correct(p_pair_raw, 190.0);
+                    }
+                }
+                Scalar p_min_cal = std::min(p_conv_cal, p_pair_cal);
+                entry.exchangeability_p_value = sidak_correct(p_min_cal, 2.0);
 
                 // Assign descriptive model-free exchangeability mode
+                const bool is_pur_or_neutral_rate = (entry.beta_pervasive <= entry.alpha) &&
+                    !(entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.alpha);
                 if (total_nonsyn_c < 0.25) {
                     entry.exchangeability_mode = (entry.effective_aa_alphabet <= 1.05) ? "Strictly Conserved" : "Near-Invariant";
                 } else if (total_nonsyn_c >= 1.8 && entry.pair_concentration >= 0.70 && entry.effective_aa_alphabet <= 2.45) {
                     std::string pair_str = std::string(1, aa_letters[best_a1]) + "<->" + std::string(1, aa_letters[best_a2]);
-                    entry.exchangeability_mode = "Toggle (" + pair_str + ")";
-                    if (entry.exchangeability_p_value <= settings.p_value_threshold) {
-                        std::ostringstream ds;
-                        ds << "Toggle " << pair_str << " (" << std::fixed << std::setprecision(0)
-                           << (entry.pair_concentration * 100.0) << "% of " << std::setprecision(1)
-                           << total_nonsyn_c << " subs, N_eff=" << std::setprecision(2) << entry.effective_aa_alphabet << ")";
-                        entry.key_property_driver = ds.str();
+                    const bool is_cons_pair = JointAlignEngine::aa_phys_dist(aa_letters[best_a1], aa_letters[best_a2]) <= 0.25;
+                    if (is_pur_or_neutral_rate && is_cons_pair) {
+                        entry.exchangeability_mode = "Constrained Toggle (" + pair_str + ")";
+                    } else {
+                        entry.exchangeability_mode = "Toggle (" + pair_str + ")";
+                        if (entry.exchangeability_p_value <= settings.p_value_threshold) {
+                            std::ostringstream ds;
+                            ds << "Toggle " << pair_str << " (" << std::fixed << std::setprecision(0)
+                               << (entry.pair_concentration * 100.0) << "% of " << std::setprecision(1)
+                               << total_nonsyn_c << " subs, N_eff=" << std::setprecision(2) << entry.effective_aa_alphabet << ")";
+                            entry.key_property_driver = ds.str();
+                        }
                     }
                 } else if (max_conv >= 3 && entry.dominant_target_aa != '-') {
                     std::string dom_s(1, entry.dominant_target_aa);
@@ -7517,10 +7984,38 @@ private:
             std::vector<bool> in_trimmed_bg(B, false);
             for (size_t k = 0; k < bg_keep; ++k) in_trimmed_bg[br_order[k]] = true;
 
+            // Map Stage 0 frame-shift / internal-stop repairs (plus optional SQUINT frameshifts_repaired)
+            // onto leaf BranchEvolutionaryProfiles and propagate clade-wide disruption post-order.
+            struct AdmDisruption {
+                size_t repaired_fs = 0;
+                size_t masked_stops = 0;
+                size_t stops_frame0 = 0;
+            };
+            std::unordered_map<std::string, AdmDisruption> adm_by_name;
+            for (const auto& ent : res.joint_align.admission_report.entries) {
+                auto& d = adm_by_name[ent.name];
+                d.repaired_fs += ent.repaired_frameshifts;
+                d.masked_stops += ent.masked_internal_stops;
+                d.stops_frame0 += ent.internal_stops_frame0;
+            }
+            if (aln.hierarchical_meta != nullptr) {
+                std::unordered_map<std::string, size_t> hier_fs;
+                for (const auto& fs : aln.hierarchical_meta->frameshifts_repaired) {
+                    hier_fs[fs.seq_name]++;
+                }
+                for (const auto& [nm, cnt] : hier_fs) {
+                    auto& d = adm_by_name[nm];
+                    d.repaired_fs = std::max(d.repaired_fs, cnt);
+                }
+            }
+
+            std::vector<uint8_t> node_verified_pseudo(work_tree.num_nodes(), 0);
+            std::vector<Scalar> br_exp_core_pur(B, 0.25);
+
             for (size_t bi = 0; bi < B; ++bi) {
                 auto& bp = res.branch_profiles[bi];
                 const auto& invaded = branch_invaded[bi];
-                for (size_t k = 0; k < std::min<size_t>(8, invaded.size()); ++k) {
+                for (size_t k = 0; k < std::min<size_t>(12, invaded.size()); ++k) {
                     bp.core_invaded_sites.push_back(invaded[k].second);
                 }
 
@@ -7538,6 +8033,7 @@ private:
                 // Expected core nonsynonymous substitutions under tree-wide purifying constraint
                 // Floor at 0.25 to account for baseline branch rate heterogeneity and avoid small-expectation inflation
                 Scalar exp_core_pur = std::max<Scalar>(0.25, bg_density * branch_eff_len[bi]);
+                br_exp_core_pur[bi] = exp_core_pur;
                 Scalar exp_core_neu = std::max<Scalar>(exp_core_pur * 3.0, bp.branch_length_subs * static_cast<Scalar>(core_sites.size()) * 0.75);
 
                 bp.core_nonsyn_Observed = obs_core;
@@ -7553,14 +8049,117 @@ private:
                     bp.lof_bayes_factor = 0.0;
                     bp.lof_p_value = 1.0;
                 }
-                // Bonferroni-corrected branch p-value <= 0.05 / B and BF >= 25 with >= 3 invaded core sites
-                bp.lof_flagged = (bp.lof_bayes_factor >= 25.0 &&
-                                  bp.lof_p_value * static_cast<Scalar>(B) <= 0.05 &&
-                                  invaded.size() >= 3);
-                if (bp.lof_flagged) {
-                    res.branches_loss_of_constraint++;
+
+                if (bp.is_leaf && bp.node_id >= 0 && static_cast<size_t>(bp.node_id) < work_tree.num_nodes()) {
+                    auto it_a = adm_by_name.find(bp.branch_name);
+                    if (it_a == adm_by_name.end()) {
+                        size_t tid = (static_cast<size_t>(bp.node_id) < leaf_to_taxon.size()) ? leaf_to_taxon[bp.node_id] : N;
+                        if (tid < aln.sequences.size()) {
+                            it_a = adm_by_name.find(aln.sequences[tid].name);
+                        }
+                    }
+                    if (it_a != adm_by_name.end()) {
+                        const auto& d = it_a->second;
+                        bp.repaired_frameshifts = d.repaired_fs;
+                        bp.masked_internal_stops = d.masked_stops;
+                        bp.has_frame_or_stop_disruption = (d.repaired_fs > 0 || d.masked_stops > 0 || d.stops_frame0 > 0);
+                        // 1-bp homopolymer safeguard: a single repaired 1-codon/1-bp frameshift on a
+                        // stop-free ultra-conserved branch (obs_core == 0 / below 2*exp and relax_k >= 0.75)
+                        // is tolerated without labeling the lineage a pseudogene.
+                        const bool single_fs_conserved =
+                            (d.repaired_fs == 1 && d.masked_stops == 0 && d.stops_frame0 == 0 &&
+                             obs_core < std::max<Scalar>(1.5, 2.0 * exp_core_pur) &&
+                             bp.relax_k >= 0.75);
+                        if (bp.has_frame_or_stop_disruption && !single_fs_conserved) {
+                            node_verified_pseudo[bp.node_id] = 1;
+                            bp.all_descendants_frame_disrupted = true;
+                        }
+                    }
                 }
             }
+
+            // Post-order propagation of clade-wide frame/stop disruption onto internal stem branches
+            for (int32_t nid : work_tree.post_order) {
+                if (nid < 0 || static_cast<size_t>(nid) >= work_tree.num_nodes()) continue;
+                const auto& nd = work_tree.nodes[nid];
+                if (nd.is_leaf || nd.children.empty()) continue;
+                bool all_ch = true;
+                for (int32_t ch : nd.children) {
+                    if (ch < 0 || static_cast<size_t>(ch) >= node_verified_pseudo.size() || !node_verified_pseudo[ch]) {
+                        all_ch = false;
+                        break;
+                    }
+                }
+                node_verified_pseudo[nid] = all_ch ? 1 : 0;
+            }
+
+            const size_t term_band = std::max<size_t>(10, (C * 15 + 99) / 100);
+            for (size_t bi = 0; bi < B; ++bi) {
+                auto& bp = res.branch_profiles[bi];
+                const auto& invaded = branch_invaded[bi];
+                if (!bp.is_leaf && bp.node_id >= 0 && static_cast<size_t>(bp.node_id) < node_verified_pseudo.size()) {
+                    bp.all_descendants_frame_disrupted = (node_verified_pseudo[bp.node_id] != 0);
+                    if (bp.all_descendants_frame_disrupted) {
+                        bp.has_frame_or_stop_disruption = true;
+                    }
+                }
+
+                const bool is_frame_pseudo =
+                    (bp.is_leaf && bp.node_id >= 0 &&
+                     static_cast<size_t>(bp.node_id) < node_verified_pseudo.size() &&
+                     node_verified_pseudo[bp.node_id] != 0) ||
+                    (!bp.is_leaf && bp.all_descendants_frame_disrupted);
+
+                if (is_frame_pseudo) {
+                    bp.constraint_anomaly_tier = "Verified_Pseudogene";
+                    bp.lof_flagged = true;
+                    res.branches_verified_pseudogene++;
+                } else if (bp.lof_bayes_factor >= 25.0 &&
+                           bp.lof_p_value * static_cast<Scalar>(std::max<size_t>(1, B)) <= 0.05 &&
+                           invaded.size() >= 3) {
+                    std::vector<size_t> inv_coords;
+                    inv_coords.reserve(invaded.size());
+                    for (const auto& iv : invaded) inv_coords.push_back(iv.second);
+                    std::sort(inv_coords.begin(), inv_coords.end());
+
+                    size_t max_in_30 = 0;
+                    size_t left = 0;
+                    for (size_t right = 0; right < inv_coords.size(); ++right) {
+                        while (inv_coords[right] - inv_coords[left] > 30) {
+                            left++;
+                        }
+                        max_in_30 = std::max(max_in_30, right - left + 1);
+                    }
+                    size_t term_cnt = 0;
+                    for (size_t pos1 : inv_coords) {
+                        if (pos1 <= term_band || (C >= term_band && pos1 >= C - term_band + 1)) {
+                            term_cnt++;
+                        }
+                    }
+                    const double span_frac = static_cast<double>(inv_coords.back() - inv_coords.front() + 1) /
+                                             static_cast<double>(std::max<size_t>(1, C));
+                    const double frac_30 = static_cast<double>(max_in_30) / static_cast<double>(inv_coords.size());
+                    const double frac_term = static_cast<double>(term_cnt) / static_cast<double>(inv_coords.size());
+
+                    if (frac_30 >= 0.70 || frac_term >= 0.70 || span_frac < 0.20) {
+                        bp.constraint_anomaly_tier = "Localized_Core_Cluster_Suspect";
+                        bp.lof_flagged = false;
+                        res.branches_localized_assembly_alert++;
+                    } else if (bp.relax_k < 0.85 ||
+                               bp.core_nonsyn_Observed >= 3.0 * std::max<Scalar>(0.25, br_exp_core_pur[bi])) {
+                        bp.constraint_anomaly_tier = "Dispersed_Core_Relaxation";
+                        bp.lof_flagged = true;
+                        res.branches_dispersed_core_relaxation++;
+                    } else {
+                        bp.constraint_anomaly_tier = "None";
+                        bp.lof_flagged = false;
+                    }
+                } else {
+                    bp.constraint_anomaly_tier = "None";
+                    bp.lof_flagged = false;
+                }
+            }
+            res.branches_loss_of_constraint = res.branches_verified_pseudogene + res.branches_dispersed_core_relaxation;
         }
 
         // 4C. 1D Spatial Segmentation & Synonymous Constraint Islands (Tier 1)
@@ -7741,14 +8340,111 @@ private:
                     }
                 }
             }
+
+            // 4D-2: Auto-adjudicate every detected SynonymousConstraintIsland via exact 64x64 Dual-Frame vs Cis-RNA CTMC
+            if (!res.synonymous_islands.empty() && N >= 3 && C >= 15) {
+                try {
+                    std::vector<std::tuple<size_t, size_t, std::string>> isl_windows;
+                    isl_windows.reserve(res.synonymous_islands.size());
+                    for (const auto& isl : res.synonymous_islands) {
+                        isl_windows.emplace_back(isl.start_codon, isl.end_codon, "dS_island");
+                    }
+                    DualFrameSettings dfs;
+                    dfs.include_antisense = settings.include_antisense_frames;
+                    dfs.auto_discover_windows = false;
+                    dfs.quiet = true;
+                    Tree df_tree = work_tree;
+                    df_tree.bridges.clear();
+                    auto df_res = DualFrameAnalyzer::run_from_alignment(aln, df_tree, dfs, isl_windows);
+                    const size_t n_match = std::min(res.synonymous_islands.size(), df_res.windows.size());
+                    for (size_t i = 0; i < n_match; ++i) {
+                        auto& isl = res.synonymous_islands[i];
+                        const auto& wr = df_res.windows[i];
+                        isl.mechanism_call = wr.call;
+                        isl.best_alt_frame = wr.best_alt_frame;
+                        isl.rho_rna = wr.rho_rna;
+                        isl.omega_alt = wr.omega_alt;
+                        isl.alt_stop_free_fraction = wr.alt_stop_free_fraction;
+                        isl.dll_rna_vs_f0 = wr.ll_rna - wr.ll_f0;
+                        isl.dll_dual_vs_rna = wr.dll_dual_minus_rna;
+                        isl.dll_dual_vs_stopfree = wr.ll_dual - wr.ll_stopfree;
+                    }
+                } catch (...) {}
+            }
+
+            // 4A: Domain-partitioned RELAX heterogeneity test when a macro-regime contrast is triggered
+            if (res.clade_macro_regime.triggered &&
+                res.clade_macro_regime.num_test_branches > 0 &&
+                res.clade_macro_regime.num_reference_branches > 0) {
+                std::string eff_dom_spec = settings.domains_spec;
+                if (eff_dom_spec.empty() && res.spatial_domains.size() >= 2 && C >= 30) {
+                    std::ostringstream ds;
+                    for (size_t di = 0; di < res.spatial_domains.size(); ++di) {
+                        if (di > 0) ds << ",";
+                        ds << "Domain_" << (di + 1) << ":"
+                           << (res.spatial_domains[di].start_codon + 1) << "-"
+                           << (res.spatial_domains[di].end_codon + 1);
+                    }
+                    eff_dom_spec = ds.str();
+                }
+                if (!eff_dom_spec.empty()) {
+                    try {
+                        Tree relax_tree = work_tree;
+                        relax_tree.bridges.clear();
+                        for (size_t nid = 0; nid < relax_tree.num_nodes(); ++nid) {
+                            relax_tree.nodes[nid].model_tag.clear();
+                        }
+                        for (size_t bi = 0; bi < B; ++bi) {
+                            int32_t bid = active_branches[bi];
+                            const std::string& mr = res.branch_profiles[bi].macro_regime;
+                            bool is_ref = (mr == "Reference" || mr == res.clade_macro_regime.reference_regime_label);
+                            bool is_tst = !is_ref && mr != "Unlabeled" && mr != "Homogeneous";
+                            if (bid >= 0 && static_cast<size_t>(bid) < relax_tree.num_nodes()) {
+                                relax_tree.nodes[bid].model_tag = is_tst ? "FG" : (is_ref ? "BG" : "");
+                            }
+                        }
+                        RELAXSettings rset;
+                        rset.p_value_threshold = settings.p_value_threshold;
+                        rset.test_branch_regex = "FG";
+                        rset.reference_branch_regex = "BG";
+                        rset.domains_spec = eff_dom_spec;
+                        rset.domains_only = false;
+                        rset.verbose = false;
+                        std::vector<Scalar> fixed_bl(relax_tree.num_nodes(), 0.0);
+                        for (size_t nid = 0; nid < relax_tree.num_nodes(); ++nid) {
+                            fixed_bl[nid] = (static_cast<int32_t>(nid) == relax_tree.root_id)
+                                ? 0.0 : std::max<Scalar>(1e-6, relax_tree.nodes[nid].branch_length);
+                        }
+                        RELAXAnalyzer ran(relax_tree, aln, rset);
+                        Scalar w1 = std::clamp<Scalar>(res.gene_wide.omega_classes[1], 1e-3, 0.94);
+                        Scalar w0 = std::min<Scalar>(w1, std::clamp<Scalar>(res.gene_wide.omega_classes[0], 1e-4, 0.85));
+                        Scalar w2 = std::max<Scalar>(1.05, res.gene_wide.omega_classes[2]);
+                        std::vector<Scalar> init_om_r = {w0, w1, w2};
+                        std::vector<Scalar> init_wt_r = {
+                            res.gene_wide.omega_weights[0],
+                            res.gene_wide.omega_weights[1],
+                            res.gene_wide.omega_weights[2]
+                        };
+                        Scalar init_k = std::clamp<Scalar>(res.clade_macro_regime.clade_relax_k, 0.05, 10.0);
+                        auto da = ran.run_domain_analysis(fixed_bl, mg_params, init_om_r, init_wt_r, init_om_r, init_wt_r, init_k);
+                        res.clade_macro_regime.domain_relax_enabled = da.enabled;
+                        res.clade_macro_regime.domain_omega_mode = da.omega_mode;
+                        res.clade_macro_regime.domain_heterogeneity_lrt = da.heterogeneity_lrt;
+                        res.clade_macro_regime.domain_heterogeneity_p_value = da.heterogeneity_p_value;
+                        res.clade_macro_regime.domains_decoupled = da.domains_decoupled;
+                        res.clade_macro_regime.domain_fits = std::move(da.domains);
+                    } catch (...) {}
+                }
+            }
         }
 
         // ---------------------------------------------------------------------
         // Decision 6: Multiple Testing Control (BH q-values per test family +
-        //             Hierarchical Simes Omnibus q-value + Priority Hierarchy)
+        //             Clean Single-Pass Directional Diversifying Simes + Priority Hierarchy)
         // ---------------------------------------------------------------------
         {
-            std::vector<Scalar> p_fel(C), p_dfel(C), p_meme(C), p_cfel(C), p_exch(C), p_simes(C);
+            std::vector<Scalar> p_fel(C), p_dfel(C), p_meme(C), p_cfel(C), p_exch(C);
+            std::vector<Scalar> p_rate_simes(C, 1.0), p_div_simes(C, 1.0), p_purifying(C, 1.0);
             for (size_t c = 0; c < C; ++c) {
                 const auto& s = res.site_atlas[c];
                 p_fel[c] = s.fel_p_value;
@@ -7772,51 +8468,95 @@ private:
                 s.contrast_fel_bh_q = q_cfel[c];
                 s.exchangeability_bh_q = q_exch[c];
 
-                bool is_oligo_bal = (s.toggle_regime == "oligo_balancing" && s.column_homology_posterior >= 0.50);
+                const bool is_oligo_bal = (s.toggle_regime == "oligo_balancing" && s.column_homology_posterior >= 0.50);
                 // Require exchangeability_p_value <= 0.05 and exchangeability_bh_q <= fdr_threshold for non-TOGGLE calls
-                if (!is_oligo_bal && (s.exchangeability_p_value > 0.05 || s.exchangeability_bh_q > settings.fdr_threshold)) {
+                if (!is_oligo_bal &&
+                    (s.exchangeability_mode.rfind("Constrained Toggle", 0) == 0 ||
+                     s.exchangeability_p_value > 0.05 ||
+                     s.exchangeability_bh_q > settings.fdr_threshold)) {
                     s.key_property_driver.clear();
                 }
 
-                Scalar active_perv_p = res.directional_drift_active ? s.dfel_p_value : s.fel_p_value;
-                if (res.clade_macro_regime.triggered) {
-                    p_simes[c] = compute_simes_p_value({active_perv_p, s.meme_p_value, s.contrast_fel_p_value});
+                if (s.rigid_alignment_artifact_eliminated) {
+                    p_rate_simes[c] = 1.0;
+                    p_div_simes[c] = 1.0;
+                    p_purifying[c] = 1.0;
                 } else {
-                    p_simes[c] = compute_simes_p_value({active_perv_p, s.meme_p_value});
-                }
+                    const Scalar active_perv_p = res.directional_drift_active ? s.dfel_p_value : s.fel_p_value;
+                    const bool is_purifying_dir = (s.alpha > s.beta_pervasive);
+                    const Scalar p1_rate_div = (s.beta_pervasive > s.alpha) ? active_perv_p : Scalar(1.0);
+                    const Scalar p2_epi_div = (s.beta_plus > s.alpha) ? s.meme_p_value : Scalar(1.0);
+                    p_rate_simes[c] = compute_simes_p_value({p1_rate_div, p2_epi_div});
 
-                bool is_perv_pos = (active_perv_p <= settings.p_value_threshold && s.beta_pervasive > s.alpha);
-                bool is_perv_neg = (active_perv_p <= settings.p_value_threshold && s.beta_pervasive < s.alpha);
-                bool is_epi_pos = (s.meme_p_value <= settings.p_value_threshold && s.beta_plus > s.alpha);
-                bool is_cfel = res.clade_macro_regime.triggered && (s.contrast_fel_p_value <= 0.05);
-                bool is_exch = !s.key_property_driver.empty();
-                if (is_oligo_bal) {
-                    p_simes[c] = std::min(p_simes[c], s.toggle_p_joint);
-                } else if (!is_perv_pos && !is_epi_pos && !is_cfel && !is_perv_neg && is_exch) {
-                    // For a pure Toggle/Convergent site where rate tests (FEL/MEME) are neutral,
-                    // include exchangeability significance in simes_omnibus_p before BH FDR adjustment
-                    p_simes[c] = std::min(p_simes[c], s.exchangeability_p_value);
+                    Scalar p3_exch_div = 1.0;
+                    if (is_oligo_bal) {
+                        p3_exch_div = std::min(s.toggle_p_joint, s.exchangeability_p_value);
+                    } else if (!is_purifying_dir && s.exchangeability_mode.rfind("Constrained Toggle", 0) != 0) {
+                        p3_exch_div = s.exchangeability_p_value;
+                    }
+
+                    if (res.clade_macro_regime.triggered) {
+                        const Scalar max_reg_beta = std::max(s.beta_test, s.beta_reference);
+                        const Scalar p4_cfel = (max_reg_beta > s.alpha) ? s.contrast_fel_p_value : Scalar(1.0);
+                        p_div_simes[c] = compute_simes_p_value({p1_rate_div, p2_epi_div, p3_exch_div, p4_cfel});
+                    } else {
+                        p_div_simes[c] = compute_simes_p_value({p1_rate_div, p2_epi_div, p3_exch_div});
+                    }
+                    p_purifying[c] = is_purifying_dir ? active_perv_p : Scalar(1.0);
                 }
-                s.simes_omnibus_p = p_simes[c];
+                s.simes_omnibus_div_p = p_div_simes[c];
             }
 
-            auto q_simes = compute_bh_q_values(p_simes);
+            auto q_rate_simes = compute_bh_q_values(p_rate_simes);
+            auto q_div_simes = compute_bh_q_values(p_div_simes);
+            auto q_purifying = compute_bh_q_values(p_purifying);
 
             for (size_t c = 0; c < C; ++c) {
                 auto& entry = res.site_atlas[c];
-                entry.simes_omnibus_q = q_simes[c];
+                entry.rate_simes_bh_q = q_rate_simes[c];
+                entry.simes_omnibus_div_q = q_div_simes[c];
 
-                Scalar perv_p = res.directional_drift_active ? entry.dfel_p_value : entry.fel_p_value;
-                bool is_perv_pos = (perv_p <= settings.p_value_threshold && entry.beta_pervasive > entry.alpha);
-                bool is_perv_neg = (perv_p <= settings.p_value_threshold && entry.beta_pervasive < entry.alpha);
-                bool is_epi_pos = (entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.alpha);
-                bool is_cfel = res.clade_macro_regime.triggered && (entry.contrast_fel_p_value <= 0.05);
-                bool is_exch = !entry.key_property_driver.empty();
-                bool is_oligo_bal = (entry.toggle_regime == "oligo_balancing" && entry.column_homology_posterior >= 0.50);
+                const Scalar perv_p = res.directional_drift_active ? entry.dfel_p_value : entry.fel_p_value;
+                const bool not_artifact = !entry.rigid_alignment_artifact_eliminated;
+                const bool is_perv_pos = not_artifact && (perv_p <= settings.p_value_threshold && entry.beta_pervasive > entry.alpha);
+                const bool is_perv_neg = not_artifact && (perv_p <= settings.p_value_threshold && entry.beta_pervasive < entry.alpha);
+                const bool is_epi_pos = not_artifact && (entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.alpha);
+                const bool is_cfel = not_artifact && res.clade_macro_regime.triggered && (entry.contrast_fel_p_value <= 0.05);
+                const bool is_exch = not_artifact && !entry.key_property_driver.empty();
+                const bool is_oligo_bal = not_artifact && (entry.toggle_regime == "oligo_balancing" && entry.column_homology_posterior >= 0.50);
+
+                // Backward-compatible omnibus field without post-BH std::min across independent families
+                if (is_perv_neg && !is_perv_pos && !is_epi_pos && !is_oligo_bal &&
+                    entry.simes_omnibus_div_q > settings.fdr_threshold) {
+                    entry.simes_omnibus_p = p_purifying[c];
+                    entry.simes_omnibus_q = q_purifying[c];
+                } else {
+                    entry.simes_omnibus_p = entry.simes_omnibus_div_p;
+                    entry.simes_omnibus_q = entry.simes_omnibus_div_q;
+                }
+
+                entry.expected_neutral_nonsyn =
+                    0.75 * total_tree_subs * std::max<Scalar>(0.0, 1.0 - entry.gap_fraction);
+                char first_aa = 0;
+                size_t distinct_obs_aa = 0;
+                for (size_t t = 0; t < N; ++t) {
+                    int8_t cod = aln.sequences[t].codons[c];
+                    if (cod >= 0 && cod < S) {
+                        char aa = gcode.sense_codon_aa[cod];
+                        if (distinct_obs_aa == 0) {
+                            first_aa = aa;
+                            distinct_obs_aa = 1;
+                        } else if (aa != first_aa) {
+                            distinct_obs_aa = 2;
+                            break;
+                        }
+                    }
+                }
+                entry.invariant_aa_zero_ds =
+                    (distinct_obs_aa <= 1 && entry.beta_pervasive <= 1e-4 && entry.alpha <= 1e-4);
 
                 if (is_oligo_bal && !is_cfel) {
                     entry.classification = "Oligo-Allelic Balancing";
-                    entry.simes_omnibus_q = std::min(entry.simes_omnibus_q, entry.toggle_bh_q);
                     res.sites_oligo_balancing++;
                     if (is_perv_pos) res.sites_pervasive_diversifying++;
                     if (is_epi_pos) res.sites_episodic_diversifying++;
@@ -7838,9 +8578,14 @@ private:
                     res.sites_pervasive_purifying++;
                 } else if (is_exch) {
                     entry.classification = "Toggle / Convergent";
-                    entry.simes_omnibus_q = std::min(entry.simes_omnibus_q, entry.exchangeability_bh_q);
                 } else if (entry.beta_pervasive <= 1e-4 && entry.alpha <= 1e-4) {
-                    entry.classification = "Invariant";
+                    if (entry.in_synonymous_island) {
+                        entry.classification = "Invariant (Synonymous Island)";
+                    } else if (entry.invariant_aa_zero_ds && entry.expected_neutral_nonsyn >= 3.0) {
+                        entry.classification = "Invariant (dS-Suppressed)";
+                    } else {
+                        entry.classification = "Invariant";
+                    }
                 } else {
                     entry.classification = "Neutral";
                 }
@@ -7848,12 +8593,13 @@ private:
                     res.sites_oligo_balancing++;
                 }
 
-                if (entry.simes_omnibus_q <= settings.fdr_threshold) {
-                    res.sites_simes_fdr_significant++;
-                    if (is_perv_pos || is_epi_pos || is_oligo_bal) {
+                if (not_artifact) {
+                    if (entry.simes_omnibus_div_q <= settings.fdr_threshold) {
                         res.sites_simes_diversifying++;
-                    } else if (is_perv_neg) {
+                        res.sites_simes_fdr_significant++;
+                    } else if (q_purifying[c] <= settings.fdr_threshold && entry.alpha > entry.beta_pervasive) {
                         res.sites_simes_purifying++;
+                        res.sites_simes_fdr_significant++;
                     }
                 }
 
@@ -7942,15 +8688,26 @@ private:
             }
 
             // Tier 3 (Opt-In via --coevolution): Epistatic Co-Substitution Pairs
-            if (settings.enable_coevolution && C >= 2 && B >= 6) {
+            // Exclude stop-free localized core-cluster branches (assembly/exon-annotation suspects)
+            // so localized stretches of spurious nonsynonymous diffs do not induce false epistatic pairs.
+            std::vector<size_t> coev_br_idx;
+            coev_br_idx.reserve(B);
+            for (size_t bi = 0; bi < B; ++bi) {
+                if (res.branch_profiles[bi].constraint_anomaly_tier != "Localized_Core_Cluster_Suspect") {
+                    coev_br_idx.push_back(bi);
+                }
+            }
+            const size_t B_coev = coev_br_idx.size();
+            if (settings.enable_coevolution && C >= 2 && B_coev >= 6) {
                 // Empirical branch amino-acid substitution load w_b across all C codons
-                Vector br_load(B);
-                for (size_t bi = 0; bi < B; ++bi) {
+                Vector br_load(B_coev);
+                for (size_t kbi = 0; kbi < B_coev; ++kbi) {
+                    size_t bi = coev_br_idx[kbi];
                     Scalar s_b = 0.25 * std::max<Scalar>(1e-4, res.branch_profiles[bi].branch_length_subs);
                     for (size_t c = 0; c < C; ++c) {
                         s_b += site_branch_aa_diff[c][bi];
                     }
-                    br_load(bi) = std::max<Scalar>(1e-4, s_b);
+                    br_load(static_cast<Eigen::Index>(kbi)) = std::max<Scalar>(1e-4, s_b);
                 }
                 Scalar total_load = std::max<Scalar>(1e-9, br_load.sum());
                 Vector w_br = br_load / total_load;
@@ -7964,7 +8721,8 @@ private:
                     if (res.site_atlas[c].gap_fraction > 0.30) continue;
                     Scalar m_c = 0.0;
                     size_t n_br_c = 0;
-                    for (size_t bi = 0; bi < B; ++bi) {
+                    for (size_t kbi = 0; kbi < B_coev; ++kbi) {
+                        size_t bi = coev_br_idx[kbi];
                         m_c += site_branch_aa_diff[c][bi];
                         if (site_branch_aa_diff[c][bi] >= 0.45) n_br_c++;
                     }
@@ -7976,8 +8734,8 @@ private:
                 }
 
                 const size_t n_act = active_sites.size();
-                const size_t n_mask_words = (B + 63) / 64;
-                Matrix U_norm = Matrix::Zero(static_cast<Eigen::Index>(B), static_cast<Eigen::Index>(n_act));
+                const size_t n_mask_words = (B_coev + 63) / 64;
+                Matrix U_norm = Matrix::Zero(static_cast<Eigen::Index>(B_coev), static_cast<Eigen::Index>(n_act));
                 std::vector<Scalar> u_norms(n_act, 0.0);
                 std::vector<uint64_t> co_masks(n_act * n_mask_words, 0ULL);
 
@@ -7986,13 +8744,14 @@ private:
                 #endif
                 for (size_t idx = 0; idx < n_act; ++idx) {
                     size_t c = active_sites[idx];
-                    Vector u(B);
+                    Vector u(B_coev);
                     uint64_t* m_row = &co_masks[idx * n_mask_words];
-                    for (size_t bi = 0; bi < B; ++bi) {
+                    for (size_t kbi = 0; kbi < B_coev; ++kbi) {
+                        size_t bi = coev_br_idx[kbi];
                         Scalar p_val = site_branch_aa_diff[c][bi];
-                        u(bi) = p_val;
+                        u(static_cast<Eigen::Index>(kbi)) = p_val;
                         if (p_val >= 0.45) {
-                            m_row[bi >> 6] |= (1ULL << (bi & 63));
+                            m_row[kbi >> 6] |= (1ULL << (kbi & 63));
                         }
                     }
                     Vector u_proj = u - (u.dot(br_load) / bl_norm2) * br_load;
@@ -8055,11 +8814,12 @@ private:
                                 uint64_t both = mask_i[w] & mask_j[w];
                                 while (both) {
                                     unsigned bit = static_cast<unsigned>(std::countr_zero(both));
-                                    size_t bi = (w << 6) + bit;
+                                    size_t kbi = (w << 6) + bit;
+                                    size_t bi = coev_br_idx[kbi];
                                     Scalar p1 = site_branch_aa_diff[c1][bi];
                                     Scalar p2 = site_branch_aa_diff[c2][bi];
                                     shared_br += std::min<Scalar>(1.0, std::min(p1, p2));
-                                    sum_w_co += w_br(bi);
+                                    sum_w_co += w_br(static_cast<Eigen::Index>(kbi));
                                     if (top_br_str.size() < 48) {
                                         if (!top_br_str.empty()) top_br_str += ",";
                                         top_br_str += res.branch_profiles[bi].branch_name;
@@ -8073,9 +8833,10 @@ private:
                             int n2 = static_cast<int>(site_n_br[j]);
                             int k_co = static_cast<int>(n_co_branches);
                             Scalar exp_shared = 0.0;
-                            for (size_t bi = 0; bi < B; ++bi) {
-                                Scalar pi1 = std::min<Scalar>(1.0, static_cast<Scalar>(n1) * w_br(bi));
-                                Scalar pi2 = std::min<Scalar>(1.0, static_cast<Scalar>(n2) * w_br(bi));
+                            for (size_t kbi = 0; kbi < B_coev; ++kbi) {
+                                Scalar w_kbi = w_br(static_cast<Eigen::Index>(kbi));
+                                Scalar pi1 = std::min<Scalar>(1.0, static_cast<Scalar>(n1) * w_kbi);
+                                Scalar pi2 = std::min<Scalar>(1.0, static_cast<Scalar>(n2) * w_kbi);
                                 exp_shared += pi1 * pi2;
                             }
                             exp_shared = std::max<Scalar>(0.02, exp_shared);
@@ -8085,8 +8846,8 @@ private:
                             Scalar eff_pool_f = 0.5 * (1.0 / std::max<Scalar>(1e-4, mean_w_co)) + 0.5 * b_simpson;
                             int b_pool = std::clamp<int>(
                                 static_cast<int>(std::round(eff_pool_f)),
-                                std::max(n1, n2) + (n1 + n2 - k_co > static_cast<int>(B) ? 0 : 2),
-                                static_cast<int>(B) + 4
+                                std::max(n1, n2) + (n1 + n2 - k_co > static_cast<int>(B_coev) ? 0 : 2),
+                                static_cast<int>(B_coev) + 4
                             );
                             b_pool = std::max(b_pool, n1 + n2 - k_co);
                             Scalar denom_lc = log_choose(b_pool, n2);
@@ -8098,7 +8859,7 @@ private:
                             }
                             p_hyper = std::clamp<Scalar>(p_hyper, 1e-15, 1.0);
 
-                            Scalar df_eff = std::clamp<Scalar>(b_simpson - 2.0, 4.0, std::max<Scalar>(4.0, static_cast<Scalar>(B) - 3.0));
+                            Scalar df_eff = std::clamp<Scalar>(b_simpson - 2.0, 4.0, std::max<Scalar>(4.0, static_cast<Scalar>(B_coev) - 3.0));
                             Scalar r_eff = std::min<Scalar>(0.95, r_cos * (shared_br / (shared_br + 0.35)));
                             Scalar t_stat = r_eff * std::sqrt(df_eff / std::max<Scalar>(1e-4, 1.0 - r_eff * r_eff));
                             Scalar p_corr = std::clamp<Scalar>(stats::chi2_p_value(t_stat * t_stat, 1.0), 1e-15, 1.0);
@@ -8137,11 +8898,23 @@ private:
                     for (size_t k = raw_pairs.size() - 1; k > 0; --k) {
                         raw_pairs[k - 1].bh_q_value = std::min(raw_pairs[k - 1].bh_q_value, raw_pairs[k].bh_q_value);
                     }
-                    for (size_t k = 0; k < std::min<size_t>(25, raw_pairs.size()); ++k) {
-                        if (raw_pairs[k].bh_q_value <= 0.20 && raw_pairs[k].p_value <= 0.01) {
-                            res.coevolution_pairs.push_back(raw_pairs[k]);
+                    std::vector<CoevolutionSitePair> passing_pairs;
+                    passing_pairs.reserve(raw_pairs.size());
+                    for (const auto& rp : raw_pairs) {
+                        if (rp.bh_q_value <= 0.20 && rp.p_value <= 0.01) {
+                            res.coevolution_pairs_total_q20++;
+                            if (rp.bh_q_value <= 0.10) {
+                                res.coevolution_pairs_total_q10++;
+                            }
+                            passing_pairs.push_back(rp);
                         }
                     }
+                    const size_t emit_limit = (settings.max_coev_pairs > 0)
+                        ? std::min<size_t>(settings.max_coev_pairs, passing_pairs.size())
+                        : passing_pairs.size();
+                    res.coevolution_pairs.assign(
+                        passing_pairs.begin(),
+                        passing_pairs.begin() + static_cast<std::ptrdiff_t>(emit_limit));
                 }
             }
         }
@@ -8152,15 +8925,100 @@ private:
             if (bp.relax_call == "Relaxed") res.branches_relaxed++;
         }
 
-        // Optional Stage 5: ESM-2 Informed Mutation-Selection Layer (--esm / --site-priors)
-        if ((settings.enable_esm || settings.preloaded_site_priors.has_value()) && C > 0) {
+        // Optional Stage 5: HyphAeon-Gen Coupled Epistatic Pairs & ESM-2 Landscape (--hyphaeon-gen / --landscape / --esm)
+        std::optional<core::LandscapePriors> resolved_hyphaeon_land;
+        if ((settings.enable_hyphaeon_gen || settings.preloaded_landscape.has_value()) && C > 0) {
+            core::LandscapePriors hland;
+            if (settings.preloaded_landscape.has_value()) {
+                hland = settings.preloaded_landscape->slice_for_alignment(aln);
+            } else {
+                core::hyphaeon_gen::BridgeOptions bopts = settings.hyphaeon_gen_options;
+                bopts.quiet = settings.quiet;
+                if (aln.hierarchical_meta == nullptr && bopts.landscape_path.empty() &&
+                    !bopts.alignment_filepath.empty() &&
+                    (res.joint_align.total_codons_shifted > 0 ||
+                     aln.num_codons != res.joint_align.initial_alignment.num_codons)) {
+                    bopts.alignment_filepath.clear();
+                }
+                hland = core::hyphaeon_gen::resolve_landscape(aln, &tree, bopts);
+            }
+
+            EpistaticBundle hbundle = EpistaticBundle::prepare(aln, tree, &hland);
+            auto href_aa = EpistaticLandscape::resolve_reference_aa_indices(hbundle, hland);
+            auto ep_rows = EpistaticLandscape::extract_epistatic_pairs(hbundle, hland, href_aa);
+
+            std::vector<CoevolutionSitePair> land_pairs;
+            land_pairs.reserve(ep_rows.size());
+            std::vector<std::pair<Scalar, size_t>> p_order;
+            p_order.reserve(ep_rows.size());
+            for (size_t k = 0; k < ep_rows.size(); ++k) {
+                const auto& er = ep_rows[k];
+                CoevolutionSitePair cp;
+                cp.site_i = static_cast<size_t>(er.idx_i_0based);
+                cp.site_j = static_cast<size_t>(er.idx_j_0based);
+                cp.shared_branches = static_cast<Scalar>(er.n_same_branch_co_mut);
+                cp.expected_shared = (er.n_branches_total > 0)
+                    ? (static_cast<Scalar>(er.n_branches_mut_i) * static_cast<Scalar>(er.n_branches_mut_j) /
+                       static_cast<Scalar>(er.n_branches_total))
+                    : 0.0;
+                Scalar denom = std::sqrt(static_cast<Scalar>(er.n_branches_mut_i) * static_cast<Scalar>(er.n_branches_mut_j));
+                cp.cosine_similarity = (denom > 0.0)
+                    ? std::clamp<Scalar>(static_cast<Scalar>(er.n_same_branch_co_mut) / denom, -1.0, 1.0)
+                    : 0.0;
+                cp.p_value = std::clamp<Scalar>(er.branch_co_mut_fisher_p, 0.0, 1.0);
+                cp.bh_q_value = 1.0;
+                cp.top_co_mutating_branches = er.top_favorable_pairs;
+                cp.j_frobenius = er.J_frobenius;
+                cp.j_ref_pair = er.J_ref_pair;
+                cp.esm2_contact_prob = er.esm2_contact_prob;
+                cp.top_favorable_pairs = er.top_favorable_pairs;
+                cp.top_clash_pairs = er.top_clash_pairs;
+                p_order.emplace_back(cp.p_value, k);
+                land_pairs.push_back(std::move(cp));
+            }
+            if (!land_pairs.empty()) {
+                std::sort(p_order.begin(), p_order.end());
+                const Scalar m_tot = static_cast<Scalar>(land_pairs.size());
+                std::vector<Scalar> bh(land_pairs.size(), 1.0);
+                for (size_t k = 0; k < p_order.size(); ++k) {
+                    bh[k] = std::min<Scalar>(1.0, (p_order[k].first * m_tot) / static_cast<Scalar>(k + 1));
+                }
+                for (size_t k = p_order.size() - 1; k > 0; --k) {
+                    bh[k - 1] = std::min(bh[k - 1], bh[k]);
+                }
+                res.coevolution_pairs_total_q10 = 0;
+                res.coevolution_pairs_total_q20 = 0;
+                for (size_t k = 0; k < p_order.size(); ++k) {
+                    land_pairs[p_order[k].second].bh_q_value = bh[k];
+                    if (bh[k] <= 0.20 && land_pairs[p_order[k].second].p_value <= 0.01) {
+                        res.coevolution_pairs_total_q20++;
+                        if (bh[k] <= 0.10) res.coevolution_pairs_total_q10++;
+                    }
+                }
+            }
+            const size_t emit_limit = (settings.max_coev_pairs > 0)
+                ? std::min<size_t>(settings.max_coev_pairs, land_pairs.size())
+                : land_pairs.size();
+            res.coevolution_pairs.assign(
+                land_pairs.begin(),
+                land_pairs.begin() + static_cast<std::ptrdiff_t>(emit_limit)
+            );
+            resolved_hyphaeon_land = std::move(hland);
+        }
+
+        // Optional Stage 5: ESM-2 Informed Mutation-Selection Layer (--esm / --site-priors / --hyphaeon-gen / --landscape)
+        if ((settings.enable_esm || settings.preloaded_site_priors.has_value() || resolved_hyphaeon_land.has_value()) && C > 0) {
             if (!settings.quiet) {
                 std::cout << Console::bold("  [6/6] Running ESM-2 Landscape Baseline, ESM-BUSTED-E, ESM-FEL & Matched-Landscape ESM-MEME...\n")
                           << std::flush;
             }
             core::Preferences priors;
+            bool landscape_beta_one = false;
             if (settings.preloaded_site_priors.has_value()) {
                 priors = core::slice_priors_for_alignment(*settings.preloaded_site_priors, aln);
+            } else if (resolved_hyphaeon_land.has_value()) {
+                priors = resolved_hyphaeon_land->to_preferences(settings.hyphaeon_gen_options.field);
+                landscape_beta_one = true;
             } else {
                 core::ESMBridgeOptions bopts = settings.esm_options;
                 bopts.quiet = settings.quiet;
@@ -8172,6 +9030,9 @@ private:
                 }
                 priors = core::ESMBridge::resolve_site_priors(aln, &tree, gcode, bopts);
             }
+            if (priors.metadata().schema == "hyphy3_landscape_v1") {
+                landscape_beta_one = true;
+            }
 
             ESMSelectionSettings esm_cfg;
             esm_cfg.p_value_threshold = settings.p_value_threshold;
@@ -8179,6 +9040,7 @@ private:
             esm_cfg.weight_homology = !aln.site_homology_posteriors.empty();
             esm_cfg.test_branches = settings.foreground_tag.empty() ? "All" : settings.foreground_tag;
             esm_cfg.quiet = settings.quiet;
+            if (landscape_beta_one) esm_cfg.beta_fixed = 1.0;
 
             ESMSelectionAnalyzer esm_an(tree, aln, std::move(priors), esm_cfg);
             auto base = esm_an.fit_baseline();

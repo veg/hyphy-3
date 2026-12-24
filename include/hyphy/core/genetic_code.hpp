@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <memory>
 #include <algorithm>
+#include <cctype>
+#include <sstream>
 #include <stdexcept>
 
 namespace hyphy::core {
@@ -119,12 +121,121 @@ public:
         return res;
     }
 
+    const std::array<int8_t, 64>& translation_table() const { return raw_translation_; }
+
+    static std::string trim_copy(const std::string& s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return {};
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    }
+
+    static int8_t aa_token_to_hyphy_idx(const std::string& raw_tok) {
+        const std::string hyphy_aa = "FLIMVSPTAYXHQNKDECWRG";
+        std::string tok = trim_copy(raw_tok);
+        if (tok.empty()) {
+            throw std::runtime_error("Empty amino acid token in custom genetic code specification.");
+        }
+        std::string up = tok;
+        std::transform(up.begin(), up.end(), up.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (up == "*" || up == "X" || up == "STOP" || up == "TER") {
+            return 10;
+        }
+        if (up.size() == 1) {
+            size_t pos = hyphy_aa.find(up[0]);
+            if (pos != std::string::npos) {
+                return static_cast<int8_t>(pos);
+            }
+        }
+        throw std::runtime_error("Invalid amino acid token '" + raw_tok + "' in custom genetic code override (expected 1-letter AA or '*' / 'STOP').");
+    }
+
+    static int codon_token_to_c64(const std::string& raw_tok) {
+        std::string tok = trim_copy(raw_tok);
+        if (tok.size() != 3) {
+            throw std::runtime_error("Invalid codon token '" + raw_tok + "' in custom genetic code override (expected 3 nucleotides).");
+        }
+        int n[3];
+        for (int p = 0; p < 3; ++p) {
+            char c = static_cast<char>(std::toupper(static_cast<unsigned char>(tok[p])));
+            if (c == 'U') c = 'T';
+            int8_t ni = char_to_nuc(c);
+            if (ni < 0) {
+                throw std::runtime_error("Invalid nucleotide '" + std::string(1, tok[p]) + "' in codon '" + raw_tok + "'.");
+            }
+            n[p] = ni;
+        }
+        return 16 * n[0] + 4 * n[1] + n[2];
+    }
+
+    static std::string combine_code_and_overrides(const std::string& base_code, const std::string& overrides) {
+        std::string b = trim_copy(base_code);
+        std::string ov = trim_copy(overrides);
+        if (b.empty()) b = "Universal";
+        if (ov.empty()) return b;
+        return b + "+" + ov;
+    }
+
+    std::shared_ptr<const GeneticCode> with_overrides(
+        const std::string& overrides_csv,
+        const std::string& custom_label = ""
+    ) const {
+        std::string spec = trim_copy(overrides_csv);
+        if (spec.empty()) {
+            throw std::runtime_error("Empty codon override list in custom genetic code specification.");
+        }
+        auto tbl = raw_translation_;
+        std::string norm_ov;
+        std::stringstream ss(spec);
+        std::string item;
+        size_t applied = 0;
+        const char nucs[4] = {'A', 'C', 'G', 'T'};
+        const std::string hyphy_aa = "FLIMVSPTAYXHQNKDECWRG";
+        while (std::getline(ss, item, ',')) {
+            std::stringstream ss2(item);
+            std::string sub;
+            while (std::getline(ss2, sub, ';')) {
+                std::string entry = trim_copy(sub);
+                if (entry.empty()) continue;
+                size_t eq = entry.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 >= entry.size()) {
+                    throw std::runtime_error(
+                        "Invalid custom codon override '" + entry + "' (expected CODON=AA, e.g. TAG=E).");
+                }
+                std::string codon_tok = entry.substr(0, eq);
+                std::string aa_tok = entry.substr(eq + 1);
+                int c64 = codon_token_to_c64(codon_tok);
+                int8_t aa_idx = aa_token_to_hyphy_idx(aa_tok);
+                tbl[c64] = aa_idx;
+                if (!norm_ov.empty()) norm_ov += ",";
+                norm_ov.push_back(nucs[(c64 >> 4) & 3]);
+                norm_ov.push_back(nucs[(c64 >> 2) & 3]);
+                norm_ov.push_back(nucs[c64 & 3]);
+                norm_ov.push_back('=');
+                norm_ov.push_back(aa_idx == 10 ? '*' : hyphy_aa[aa_idx]);
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            throw std::runtime_error("No valid CODON=AA overrides found in '" + overrides_csv + "'.");
+        }
+        std::string label = trim_copy(custom_label);
+        if (label.empty()) {
+            label = name + "+" + norm_ov;
+        }
+        return std::make_shared<GeneticCode>(label, id, tbl);
+    }
+
     static std::shared_ptr<const GeneticCode> from_name(std::string name);
     static std::shared_ptr<const GeneticCode> universal();
     static std::shared_ptr<const GeneticCode> vertebrate_mtdna();
 
 private:
+    std::array<int8_t, 64> raw_translation_{};
+
     void init(const std::array<int8_t, 64>& translation) {
+        raw_translation_ = translation;
         const std::string hyphy_aa = "FLIMVSPTAYXHQNKDECWRG";
         const char nucs[] = {'A', 'C', 'G', 'T'};
 
@@ -371,7 +482,29 @@ private:
 };
 
 inline std::shared_ptr<const GeneticCode> GeneticCode::from_name(std::string name) {
-    return GeneticCodeRegistry::instance().get(name);
+    std::string trimmed = trim_copy(name);
+    if (trimmed.empty()) {
+        throw std::runtime_error("Unknown genetic code: ''");
+    }
+    size_t plus = trimmed.find('+');
+    if (plus != std::string::npos) {
+        std::string base = trim_copy(trimmed.substr(0, plus));
+        std::string overrides = trim_copy(trimmed.substr(plus + 1));
+        if (base.empty()) {
+            throw std::runtime_error("Missing base genetic code before '+' in '" + name + "'.");
+        }
+        auto base_gc = GeneticCodeRegistry::instance().get(base);
+        return base_gc->with_overrides(overrides);
+    }
+    if (trimmed.find('=') != std::string::npos) {
+        std::string low = trimmed;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low.rfind("transl_table=", 0) != 0) {
+            return GeneticCodeRegistry::instance().get("Universal")->with_overrides(trimmed);
+        }
+    }
+    return GeneticCodeRegistry::instance().get(trimmed);
 }
 
 inline std::shared_ptr<const GeneticCode> GeneticCode::universal() {

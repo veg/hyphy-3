@@ -2658,32 +2658,60 @@ private:
             return a.shunt_stress > b.shunt_stress;
         });
 
-        std::unordered_set<int32_t> used_nodes;
+        std::unordered_set<int32_t> used_bridge_nodes;      // {u_id, v_id} hubs/collapsed nodes of selected bridges
+        std::unordered_set<int32_t> bridge_protected_nodes; // All 5 {u_id, v_id, id_A, id_B, id_C} protected from polytomy tombstoning
+        std::unordered_set<int32_t> polytomy_tombstoned_nodes;
         std::vector<CandidateBridge> selected_bridges;
         std::vector<CandidateBridge> selected_polytomies;
 
+        // First select Wheatstone bridges using the exact 5-node check against
+        // `used_bridge_nodes` (which records {u_id, v_id} only), and record all
+        // 5 nodes in `bridge_protected_nodes` so polytomy collapse cannot tombstone them.
         for (const auto& cand : candidates) {
-            if (cand.is_polytomy_noise) {
-                if (settings.collapse_ohmic_polytomies &&
-                    used_nodes.find(cand.v_id) == used_nodes.end()) {
-                    selected_polytomies.push_back(cand);
-                    used_nodes.insert(cand.v_id);
-                }
-                continue;
-            }
+            if (cand.is_polytomy_noise) continue;
             if (cand.shunt_stress < settings.min_shunt_stress) continue;
-            if (selected_bridges.size() >= settings.max_bridges) continue;
+            if (selected_bridges.size() >= settings.max_bridges) break;
 
-            // Node-disjointness constraint: u_id, v_id, id_A, id_B, id_C must not be a hub or bridge of another bridge
-            // Specifically, u_id must have exactly 2 children (or if u_id is 3-child root, we insert an intermediate 2-child hub)
-            if (used_nodes.count(cand.u_id) || used_nodes.count(cand.v_id) ||
-                used_nodes.count(cand.id_A) || used_nodes.count(cand.id_B) || used_nodes.count(cand.id_C)) {
+            if (used_bridge_nodes.count(cand.u_id) ||
+                used_bridge_nodes.count(cand.v_id) ||
+                used_bridge_nodes.count(cand.id_A) ||
+                used_bridge_nodes.count(cand.id_B) ||
+                used_bridge_nodes.count(cand.id_C)) {
                 continue;
             }
-            // If u_id has > 2 children (e.g. trifurcating root), only allow if u_id has 2 children or we create a dedicated hub
+
             selected_bridges.push_back(cand);
-            used_nodes.insert(cand.u_id);
-            used_nodes.insert(cand.v_id);
+            used_bridge_nodes.insert(cand.u_id);
+            used_bridge_nodes.insert(cand.v_id);
+
+            bridge_protected_nodes.insert(cand.u_id);
+            bridge_protected_nodes.insert(cand.v_id);
+            bridge_protected_nodes.insert(cand.id_A);
+            bridge_protected_nodes.insert(cand.id_B);
+            bridge_protected_nodes.insert(cand.id_C);
+        }
+
+        if (settings.collapse_ohmic_polytomies) {
+            for (const auto& cand : candidates) {
+                if (!cand.is_polytomy_noise) continue;
+                if (bridge_protected_nodes.count(cand.v_id) ||
+                    used_bridge_nodes.count(cand.u_id)) {
+                    continue;
+                }
+                if (polytomy_tombstoned_nodes.count(cand.v_id)) continue;
+                bool touches_protected_child = false;
+                if (cand.v_id >= 0 && static_cast<size_t>(cand.v_id) < tree.nodes.size()) {
+                    for (int32_t cid : tree.nodes[cand.v_id].children) {
+                        if (used_bridge_nodes.count(cid)) {
+                            touches_protected_child = true;
+                            break;
+                        }
+                    }
+                }
+                if (touches_protected_child) continue;
+                selected_polytomies.push_back(cand);
+                polytomy_tombstoned_nodes.insert(cand.v_id);
+            }
         }
 
         // Apply selected Wheatstone bridges to `collapsed_tree`
@@ -2735,11 +2763,20 @@ private:
             }
         }
 
-        // Apply selected Ohmic Polytomy collapses (Stage D Case 2)
+        // Apply selected Ohmic Polytomy collapses (Stage D Case 2), enforcing bridge disjointness
         for (const auto& poly : selected_polytomies) {
             int32_t v_id = poly.v_id;
             int32_t u_id = tree.nodes[v_id].parent_id;
             if (u_id < 0 || tree.nodes[v_id].children.empty()) continue;
+            if (bridge_protected_nodes.count(v_id) || used_bridge_nodes.count(u_id)) continue;
+            bool touches_protected_child = false;
+            for (int32_t cid : tree.nodes[v_id].children) {
+                if (used_bridge_nodes.count(cid)) {
+                    touches_protected_child = true;
+                    break;
+                }
+            }
+            if (touches_protected_child) continue;
             auto& u_ch = tree.nodes[u_id].children;
             auto it = std::find(u_ch.begin(), u_ch.end(), v_id);
             if (it == u_ch.end()) continue;
@@ -2754,6 +2791,21 @@ private:
         }
 
         tree.compute_post_order();
+        std::unordered_set<int32_t> active_post_order(tree.post_order.begin(), tree.post_order.end());
+        net.bridges.erase(
+            std::remove_if(net.bridges.begin(), net.bridges.end(), [&](const WheatstoneBridge& wb) {
+                if (wb.hub_node_id < 0 || static_cast<size_t>(wb.hub_node_id) >= tree.num_nodes()) return true;
+                if (!active_post_order.count(wb.hub_node_id)) return true;
+                for (int r = 0; r < 3; ++r) {
+                    int32_t cid = wb.children[r];
+                    if (cid < 0 || static_cast<size_t>(cid) >= tree.num_nodes()) return true;
+                    if (!active_post_order.count(cid)) return true;
+                    if (tree.nodes[cid].parent_id != wb.hub_node_id) return true;
+                }
+                return false;
+            }),
+            net.bridges.end()
+        );
         net.node_to_bridge_idx.assign(tree.num_nodes(), -1);
         for (size_t k = 0; k < net.bridges.size(); ++k) {
             int32_t hid = net.bridges[k].hub_node_id;

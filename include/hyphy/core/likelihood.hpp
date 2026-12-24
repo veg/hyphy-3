@@ -203,7 +203,9 @@ public:
         const SitePattern& pattern,
         size_t t_idx,
         int S,
-        VecType& out_L
+        VecType& out_L,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr,
+        const Vector* stationary_pi = nullptr
     ) {
         if (out_L.size() != S) {
             out_L.resize(S);
@@ -212,15 +214,41 @@ public:
             out_L.setOnes();
             return;
         }
+        Scalar p_hom = 1.0;
+        if (taxon_leaf_pp != nullptr && stationary_pi != nullptr &&
+            t_idx < taxon_leaf_pp->size() && stationary_pi->size() == S) {
+            Scalar raw_p = (*taxon_leaf_pp)[t_idx];
+            if (std::isfinite(raw_p)) {
+                p_hom = std::clamp<Scalar>(raw_p, 0.0, 1.0);
+            }
+        }
         int8_t state = pattern.states[t_idx];
         if (state >= 0 && state < S) {
-            out_L.setZero();
-            out_L(state) = 1.0;
+            if (p_hom < 0.999999) {
+                out_L.setConstant((1.0 - p_hom) * (*stationary_pi)(state));
+                out_L(state) += p_hom;
+            } else {
+                out_L.setZero();
+                out_L(state) = 1.0;
+            }
         } else if (t_idx < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t_idx] != 0) {
             uint64_t mask = pattern.ambiguous_masks[t_idx];
             uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
             if ((mask & all_sense) == all_sense) {
                 out_L.setOnes();
+            } else if (p_hom < 0.999999) {
+                Scalar pi_mask = 0.0;
+                for (int s = 0; s < S; ++s) {
+                    if (mask & (uint64_t(1) << s)) {
+                        pi_mask += (*stationary_pi)(s);
+                    }
+                }
+                out_L.setConstant((1.0 - p_hom) * pi_mask);
+                for (int s = 0; s < S; ++s) {
+                    if (mask & (uint64_t(1) << s)) {
+                        out_L(s) += p_hom;
+                    }
+                }
             } else {
                 out_L.setZero();
                 for (int s = 0; s < S; ++s) {
@@ -251,7 +279,7 @@ public:
 #endif
     }
 
-    static size_t find_taxon_index(const Alignment& aln, const std::string& name) {
+    static size_t find_taxon_index(const Alignment& aln, const std::string& name, bool has_model_tag = false) {
         std::string clean_name = name;
         if (clean_name.size() >= 2 && ((clean_name.front() == '\'' && clean_name.back() == '\'') || (clean_name.front() == '"' && clean_name.back() == '"'))) {
             clean_name = clean_name.substr(1, clean_name.size() - 2);
@@ -264,6 +292,18 @@ public:
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
         auto it_lower = aln.lower_taxon_to_index.find(lower);
         if (it_lower != aln.lower_taxon_to_index.end()) return it_lower->second;
+
+        // Support Newick "Taxon_{FG}" paired against normalized FASTA "Taxon"
+        if (has_model_tag && clean_name.size() >= 2 && clean_name.back() == '_') {
+            std::string trimmed = clean_name.substr(0, clean_name.size() - 1);
+            auto it_t = aln.taxon_to_index.find(trimmed);
+            if (it_t != aln.taxon_to_index.end()) return it_t->second;
+            std::string trimmed_low = trimmed;
+            std::transform(trimmed_low.begin(), trimmed_low.end(), trimmed_low.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            auto it_tl = aln.lower_taxon_to_index.find(trimmed_low);
+            if (it_tl != aln.lower_taxon_to_index.end()) return it_tl->second;
+        }
 
         // Unique prefix fallback (e.g. species tree leaf "HUMAN" matching "HUMAN015495" in 20333182,
         // or genus leaf "Homo" matching "Homo_sapiens" in 25716091) when length >= 3
@@ -289,11 +329,24 @@ public:
         bool any_renamed = false;
         for (auto& node : tree.nodes) {
             if (node.is_leaf) {
-                size_t idx = find_taxon_index(aln, node.name);
-                if (idx != static_cast<size_t>(-1) && idx < aln.sequences.size() &&
-                    node.name != aln.sequences[idx].name) {
-                    node.name = aln.sequences[idx].name;
-                    any_renamed = true;
+                size_t idx = find_taxon_index(aln, node.name, !node.model_tag.empty());
+                if (idx != static_cast<size_t>(-1) && idx < aln.sequences.size()) {
+                    if (node.name != aln.sequences[idx].name) {
+                        node.name = aln.sequences[idx].name;
+                        any_renamed = true;
+                    }
+                    if (node.model_tag.empty() && !aln.header_branch_tags.empty()) {
+                        auto it_tag = aln.header_branch_tags.find(aln.sequences[idx].name);
+                        if (it_tag == aln.header_branch_tags.end()) {
+                            std::string low = aln.sequences[idx].name;
+                            std::transform(low.begin(), low.end(), low.begin(),
+                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            it_tag = aln.header_branch_tags.find(low);
+                        }
+                        if (it_tag != aln.header_branch_tags.end() && !it_tag->second.empty()) {
+                            node.model_tag = it_tag->second;
+                        }
+                    }
                 }
             }
         }
@@ -314,7 +367,7 @@ public:
         for (const auto& node : tree.nodes) {
             if (node.is_leaf) {
                 leaves++;
-                size_t idx = find_taxon_index(aln, node.name);
+                size_t idx = find_taxon_index(aln, node.name, !node.model_tag.empty());
                 leaf_to_taxon[node.id] = idx;
                 if (idx != static_cast<size_t>(-1)) matched++;
             }
@@ -470,7 +523,8 @@ public:
         std::vector<Vector>& node_L,
         std::vector<double>& node_log_scale,
         std::vector<int8_t>& node_exact_state,
-        Vector& child_msg_buf
+        Vector& child_msg_buf,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr
     ) {
         constexpr double SCALER_THRESH = 1e-150;
         constexpr double SCALER_UP = 1e150;
@@ -490,7 +544,7 @@ public:
                     }
                 }
                 node_exact_state[node_id] = -1;
-                init_leaf_likelihood(pattern, t_idx, S, node_L[node_id]);
+                init_leaf_likelihood(pattern, t_idx, S, node_L[node_id], taxon_leaf_pp, &root_pi);
             } else {
                 node_exact_state[node_id] = -1;
                 double scale_sum = 0.0;
@@ -500,6 +554,19 @@ public:
                 for (int32_t cid : node.children) {
                     scale_sum += node_log_scale[cid];
                     apply_branch(cid, node_L[cid], node_exact_state[cid], child_msg_buf);
+                    if (node_exact_state[cid] >= 0 && taxon_leaf_pp != nullptr) {
+                        const size_t t_idx = leaf_to_taxon[cid];
+                        if (t_idx < taxon_leaf_pp->size()) {
+                            Scalar raw_p = (*taxon_leaf_pp)[t_idx];
+                            if (std::isfinite(raw_p)) {
+                                Scalar p_hom = std::clamp<Scalar>(raw_p, 0.0, 1.0);
+                                if (p_hom < 0.999999) {
+                                    child_msg_buf = (p_hom * child_msg_buf.array() +
+                                                     (1.0 - p_hom) * root_pi(node_exact_state[cid])).matrix();
+                                }
+                            }
+                        }
+                    }
                     if (first_child) {
                         node_L[node_id] = child_msg_buf;
                         first_child = false;

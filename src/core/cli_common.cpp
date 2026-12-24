@@ -164,6 +164,10 @@ bool load_codon_dataset(
             js.quiet = opts.quiet;
             js.keep_pseudogenes = opts.keep_pseudogenes;
             js.max_msa_expansion_ratio = opts.max_msa_expansion_ratio;
+            js.min_homology_z = opts.min_homology_z;
+            js.min_cohort_median_z = opts.min_cohort_median_z;
+            js.min_edge_aa_identity = opts.min_edge_aa_identity;
+            js.divergent_homology_mode = opts.divergent_homology_mode;
             js.run_marginalized_fel = false; // Only co-estimate the MAP alignment + coupled-SPR Ohmic tree + POA!
             analyses::JointAlignEngine jengine(js);
             auto [admitted_seqs, adm_report] = analyses::JointAlignEngine::triage_and_admit_unaligned_sequences(

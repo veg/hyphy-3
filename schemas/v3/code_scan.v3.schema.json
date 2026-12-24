@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hyphy.org/schemas/v3/code_scan.v3.schema.json",
+  "title": "HyPhy 3 Code-Scan v3 Report",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "analysis",
+    "input",
+    "model_ladder",
+    "focal_codons",
+    "null_controls",
+    "site_audits",
+    "summary",
+    "provenance"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "type": "string" },
+    "analysis": {
+      "type": "object",
+      "required": ["id", "version", "description", "base_code", "scan_mode", "multi_hit", "stop_penalty"],
+      "properties": {
+        "id": { "const": "code-scan" },
+        "version": { "type": "string" },
+        "description": { "type": "string" },
+        "base_code": { "type": "string" },
+        "scan_mode": { "type": "string" },
+        "multi_hit": { "type": "boolean" },
+        "stop_penalty": { "type": "number" },
+        "regimes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["tag", "code_name", "overrides", "branch_count"],
+            "properties": {
+              "tag": { "type": "string" },
+              "code_name": { "type": "string" },
+              "overrides": { "type": "string" },
+              "branch_count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": ["num_taxa", "num_codons", "num_patterns", "num_branches", "foreground_branches", "background_branches"],
+      "properties": {
+        "alignment": { "type": "string" },
+        "tree": { "type": "string" },
+        "num_taxa": { "type": "integer", "minimum": 2 },
+        "num_codons": { "type": "integer", "minimum": 1 },
+        "num_patterns": { "type": "integer", "minimum": 1 },
+        "num_branches": { "type": "integer", "minimum": 1 },
+        "foreground_branches": { "type": "integer", "minimum": 0 },
+        "background_branches": { "type": "integer", "minimum": 1 },
+        "total_branch_length": { "type": "number" },
+        "foreground_newick": { "type": "string" }
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "kappa_or_gtr": { "type": "object" },
+        "omega_bg": { "type": "number" },
+        "omega_fg": { "type": "number" },
+        "delta_2h": { "type": "number" },
+        "psi_3h": { "type": "number" },
+        "mu_mut_scale": { "type": "number" },
+        "db_max_error": { "type": "number" }
+      }
+    },
+    "model_ladder": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["name", "log_l", "parameters", "aicc", "delta_ll_vs_m1"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "log_l": { "type": "number" },
+          "parameters": { "type": "integer", "minimum": 1 },
+          "aicc": { "type": "number" },
+          "delta_ll_vs_m1": { "type": "number" },
+          "delta_ll_vs_m0": { "type": "number" },
+          "db_max_error": { "type": "number" }
+        }
+      }
+    },
+    "focal_codons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "codon",
+          "base_aa",
+          "best_aa",
+          "best_delta_ll_vs_base",
+          "best_akaike_weight",
+          "foreground_count",
+          "background_count",
+          "two_step_or_contamination_warning",
+          "candidates"
+        ],
+        "properties": {
+          "codon": { "type": "string" },
+          "base_aa": { "type": "string" },
+          "best_aa": { "type": "string" },
+          "best_delta_ll_vs_base": { "type": "number" },
+          "best_delta_ll_multihit": { "type": "number" },
+          "best_aa_multihit": { "type": "string" },
+          "best_akaike_weight": { "type": "number" },
+          "second_aa": { "type": "string" },
+          "second_delta_ll_vs_base": { "type": "number" },
+          "foreground_count": { "type": "integer", "minimum": 0 },
+          "background_count": { "type": "integer", "minimum": 0 },
+          "foreground_sites": { "type": "integer", "minimum": 0 },
+          "min_hamming_to_bg_consensus": { "type": "integer" },
+          "consensus_bg_aa": { "type": "string" },
+          "consensus_bg_frac": { "type": "number" },
+          "mean_blosum62_vs_bg": { "type": "number" },
+          "binomial_p_value": { "type": "number" },
+          "two_step_or_contamination_warning": { "type": "boolean" },
+          "warning_reason": { "type": "string" },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["aa", "log_l", "delta_ll_vs_base", "akaike_weight"],
+              "properties": {
+                "aa": { "type": "string" },
+                "log_l": { "type": "number" },
+                "delta_ll_vs_base": { "type": "number" },
+                "akaike_weight": { "type": "number" },
+                "delta_ll_multihit": { "type": "number" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "null_controls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["codon", "original_aa", "log_l_broken", "delta_ll_vs_base"],
+        "properties": {
+          "codon": { "type": "string" },
+          "original_aa": { "type": "string" },
+          "foreground_count": { "type": "integer", "minimum": 0 },
+          "log_l_broken": { "type": "number" },
+          "delta_ll_vs_base": { "type": "number" }
+        }
+      }
+    },
+    "site_audits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["site_1based", "codon", "node_name", "map_codon", "map_aa_base", "map_aa_alt", "posterior"],
+        "properties": {
+          "site_1based": { "type": "integer", "minimum": 1 },
+          "codon": { "type": "string" },
+          "node_name": { "type": "string" },
+          "is_foreground_mrca": { "type": "boolean" },
+          "map_codon": { "type": "string" },
+          "map_aa_base": { "type": "string" },
+          "map_aa_alt": { "type": "string" },
+          "posterior": { "type": "number" },
+          "top_codons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "codon": { "type": "string" },
+                "aa_alt": { "type": "string" },
+                "posterior": { "type": "number" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "dll_m3_minus_m1",
+        "dll_m3_minus_m2",
+        "dll_m3_minus_m0",
+        "m3_vs_m1_p_value",
+        "best_null_control_delta_ll",
+        "exceeds_all_null_controls",
+        "any_two_step_warning",
+        "runtime_seconds"
+      ],
+      "properties": {
+        "dll_m3_minus_m1": { "type": "number" },
+        "dll_m3_minus_m2": { "type": "number" },
+        "dll_m3_minus_m0": { "type": "number" },
+        "m3_vs_m1_p_value": { "type": "number" },
+        "best_null_control_delta_ll": { "type": "number" },
+        "exceeds_all_null_controls": { "type": "boolean" },
+        "any_two_step_warning": { "type": "boolean" },
+        "auto_promoted_m3": { "type": "boolean" },
+        "promoted_branch_code": { "type": "string" },
+        "runtime_seconds": { "type": "number" }
+      }
+    },
+    "terminal_boundary_audit": { "type": "object" },
+    "provenance": { "type": "object" }
+  }
+}

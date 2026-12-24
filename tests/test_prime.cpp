@@ -331,3 +331,39 @@ TEST_CASE("PRIME: LCAP Canonical A..Y Ordering & G-PRIME Global Empirical Bayes 
     CHECK(mj["statistical_tests"]["site_level_summary"]["shrinkage_prior"] == "global");
 }
 
+#include "hyphy/core/ohmic_network.hpp"
+
+TEST_CASE("PRIME: OhmicNetwork Reticulated Tree Finite Likelihood & Nested G-PRIME >= MG94 Guarantee") {
+    std::string aln_path = resolve_test_path("benchmarks/data/cd2.fna");
+    Alignment aln = Alignment::from_fasta(aln_path);
+
+    OhmicSettings os;
+    os.collapse_ohmic_polytomies = true;
+    OhmicNetwork net = OhmicNetwork::infer(aln, os);
+
+    PRIMESettings settings;
+    settings.property_set = "5PROP";
+    settings.shrinkage_lambda = 0.5;
+    settings.fit_global = true;
+
+    auto analyzer = PRIMEAnalyzer::create_and_fit(net.collapsed_tree, aln, settings);
+    CHECK(std::isfinite(analyzer.gtr_log_l));
+    CHECK(analyzer.gtr_log_l > -1e9);
+    CHECK(std::isfinite(analyzer.global_fit.log_likelihood));
+    CHECK(analyzer.global_fit.log_likelihood > -1e9);
+
+    PRIMESettings settings_zero = settings;
+    settings_zero.shrinkage_lambda = 1e8; // drives global lambdas -> 0 (pure MG94 baseline)
+    auto analyzer_zero = PRIMEAnalyzer::create_and_fit(net.collapsed_tree, aln, settings_zero);
+    CHECK(std::isfinite(analyzer_zero.global_fit.log_likelihood));
+    CHECK(analyzer.global_fit.log_likelihood >= analyzer_zero.global_fit.log_likelihood - 1e-4);
+
+    auto results = analyzer.run(nullptr, false, false);
+    for (const auto& sr : results.site_results) {
+        CHECK(std::isfinite(sr.log_l_fel));
+        CHECK(std::isfinite(sr.log_l_alt));
+        CHECK(sr.log_l_fel > -1e9);
+        CHECK(sr.log_l_alt >= sr.log_l_fel - 1e-6);
+    }
+}
+

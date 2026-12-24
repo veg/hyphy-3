@@ -117,7 +117,7 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
-        if ((arg == "--branches" || arg == "--test" || arg == "--foreground") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--test" || arg == "--foreground") && i + 1 < argc) {
             settings.test_branches = argv[++i];
         } else if (arg == "--phenotype" || arg == "--busted-ph") {
             settings.phenotype_mode = true;
@@ -232,9 +232,6 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
     }
 
     if (cli.esm_requested()) {
-        Preferences priors = ESMBridge::resolve_site_priors(
-            ds.aln, &ds.tree, *ds.gcode, make_esm_bridge_options(cli)
-        );
         ESMSelectionSettings es;
         es.p_value_threshold = settings.p_value_threshold;
         es.srv = settings.srv;
@@ -245,6 +242,9 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
         es.test_branches = settings.test_branches;
         es.test_branch_regex = cli.branch_regex;
         es.quiet = cli.quiet;
+        Preferences priors = resolve_cli_site_priors(
+            ds.aln, &ds.tree, *ds.gcode, cli, es.beta_fixed
+        );
 
         ESMSelectionAnalyzer an(ds.tree, ds.aln, std::move(priors), es);
         auto base = an.fit_baseline();

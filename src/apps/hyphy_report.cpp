@@ -1,4 +1,7 @@
 #include "hyphy/analyses/characterize.hpp"
+#include "hyphy/analyses/code_scan.hpp"
+#include "hyphy/analyses/dual_frame.hpp"
+#include "hyphy/analyses/epistatic_landscape.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/report/html_report.hpp"
 
@@ -33,7 +36,13 @@ void write_report_from_file(const std::string& json_path, const std::string& htm
         (method == "characterize" || method == "walrus")
             ? hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(
                   json_text, hyphy::report::detail::basename(json_path))
-            : hyphy::report::render_html(json_text, json_path);
+            : ((method == "hyphaeon-gen" || method == "hyphaeon_gen")
+                   ? hyphy::analyses::EpistaticLandscape::render_standalone_html_from_json_string(json_text)
+                   : ((method == "code-scan" || method == "code_scan")
+                          ? hyphy::analyses::CodeScanResult::render_standalone_html_from_json_string(json_text)
+                          : ((method == "dual-frame" || method == "dual_frame")
+                                 ? hyphy::analyses::DualFrameResult::render_standalone_html_from_json_string(json_text)
+                                 : hyphy::report::render_html(json_text, json_path))));
 
     std::ofstream out(html_path, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -54,7 +63,7 @@ static void print_report_usage(const char* prog) {
               << "(hyphy3 v3 or legacy HyPhy 2.5 / Datamonkey format). The report needs no network\n"
               << "access and opens directly from disk in any browser.\n\n"
               << Console::bold("Supported analyses:") << " " << hyphy::report::supported_analyses_text()
-              << ", WALRUS\n\n"
+              << ", WALRUS, HYPHAEON-GEN, CODE-SCAN, DUAL-FRAME\n\n"
               << Console::bold("Options:") << "\n"
               << "  " << Console::brand("--html") << " <file>   Output HTML file (default: <result.json> with .html extension)\n"
               << "  " << Console::brand("--help, -h") << "      Show this help message\n";
@@ -71,7 +80,7 @@ int run_report(int argc, char* argv[]) {
         } else if (arg == "--version" || arg == "-v") {
             std::cout << "HyPhy 3 v" HYPHY3_VERSION " (commit: " HYPHY3_GIT_COMMIT ", build: " HYPHY3_BUILD_TYPE ")\n";
             return 0;
-        } else if (arg == "--html" && i + 1 < argc) {
+        } else if ((arg == "--html" || arg == "--output" || arg == "-o") && i + 1 < argc) {
             html_file = argv[++i];
         } else if (!arg.empty() && arg[0] != '-' && json_file.empty()) {
             json_file = arg;

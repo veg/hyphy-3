@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/veg/hyphy-3/main/schemas/v3/hyphaeon_gen.v3.schema.json",
+  "title": "HyPhy 3 HyphAeon-Gen Coupled Epistatic Landscape JSON output",
+  "description": "JSON Schema (2020-12) for the v3 output of `hyphy3 hyphaeon-gen`.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema",
+    "schema_version",
+    "analysis",
+    "method",
+    "version",
+    "provenance",
+    "stage_timings_sec",
+    "input",
+    "fits",
+    "sparsej_invariants",
+    "hobolth_stone_diagnostic",
+    "epistatic_pairs",
+    "site_table"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "type": "string", "const": "hyphy3_v3" },
+    "schema_version": { "type": "string" },
+    "analysis": {
+      "type": "object",
+      "required": ["id", "name", "version"],
+      "properties": {
+        "id": { "type": "string", "const": "hyphaeon-gen" },
+        "name": { "type": "string" },
+        "version": { "type": "string" }
+      }
+    },
+    "method": { "type": "string", "const": "HYPHAEON-GEN" },
+    "version": { "type": "string" },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "hyphy3_version",
+        "alignment_sha256",
+        "tree_sha256",
+        "m_max",
+        "depth_gate_pairs_active",
+        "n_bridges"
+      ],
+      "properties": {
+        "hyphy3_version": { "type": "string" },
+        "alignment_path": { "type": "string" },
+        "alignment_sha256": { "type": "string" },
+        "tree_path": { "type": "string" },
+        "tree_sha256": { "type": "string" },
+        "landscape_path": { "type": "string" },
+        "landscape_sha256": { "type": "string" },
+        "ref_taxon_name": { "type": "string" },
+        "m_max": { "type": "number" },
+        "depth_gate_pairs_active": { "type": "boolean" },
+        "n_bridges": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "stage_timings_sec": {
+      "type": "object",
+      "required": [
+        "landscape_load_or_bridge_sec",
+        "rung0_to_2_sec",
+        "rung3_tree_mle_sec",
+        "rung4_hobolth_stone_bridges_sec"
+      ],
+      "properties": {
+        "landscape_load_or_bridge_sec": { "type": "number", "minimum": 0 },
+        "rung0_to_2_sec": { "type": "number", "minimum": 0 },
+        "rung3_tree_mle_sec": { "type": "number", "minimum": 0 },
+        "rung4_hobolth_stone_bridges_sec": { "type": "number", "minimum": 0 },
+        "asr_sec": { "type": "number", "minimum": 0 }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": ["num_sites", "num_taxa", "n_observed_codons", "genetic_code", "m_max"],
+      "properties": {
+        "gene_id": { "type": ["string", "null"] },
+        "num_sites": { "type": "integer", "minimum": 1 },
+        "num_taxa": { "type": "integer", "minimum": 1 },
+        "n_observed_codons": { "type": "integer", "minimum": 1 },
+        "genetic_code": { "type": "string" },
+        "m_max": { "type": "number" },
+        "medoid_taxon_names": { "type": "array", "items": { "type": "string" } },
+        "global_k4_acl_weights": { "type": "array", "items": { "type": "number" } }
+      }
+    },
+    "fits": {
+      "type": "object",
+      "required": ["ladder_rungs"],
+      "properties": {
+        "ladder_rungs": {
+          "type": "object",
+          "required": [
+            "Rung0_MG94_CF3x4_MultiHit",
+            "Rung2a_Dispersed_K4_ESM2",
+            "Rung3_HyphAeon_Site",
+            "Rung4_HyphAeon_SparseJ"
+          ],
+          "properties": {
+            "Rung0_MG94_CF3x4_MultiHit": { "type": "object" },
+            "Rung1_Sitewise_FEL": { "type": "object" },
+            "Rung2a_Dispersed_K4_ESM2": { "type": "object" },
+            "Rung2b_Sitewise_ExcessFEL": { "type": "object" },
+            "Rung2c_EB_Dirichlet": { "type": "object" },
+            "Rung3_HyphAeon_Site": { "type": "object" },
+            "Rung4_HyphAeon_SparseJ": {
+              "type": "object",
+              "required": ["tree_likelihood_status", "tree_total_ll"],
+              "properties": {
+                "tree_likelihood_status": { "type": "string", "const": "unsupported" },
+                "tree_total_ll": { "type": "null" },
+                "tree_ll_per_codon": { "type": "null" },
+                "aic": { "type": "null" },
+                "bic": { "type": "null" },
+                "c_tree_bridge_eval": { "type": "number" },
+                "c_tree_medoid_proxy": { "type": "number" },
+                "onebody_mf_rho_delta_nats": { "type": ["number", "null"] },
+                "onebody_medoid_delta_nats": { "type": ["number", "null"] },
+                "pure_dynamic_epistasis_delta_nats": { "type": ["number", "null"] },
+                "pure_dynamic_over_medoid_delta_nats": { "type": ["number", "null"] },
+                "ess_by_stratum": { "type": "object" },
+                "n_double_var_coupled_cherry_events": { "type": "integer", "minimum": 0 },
+                "mean_cherry_chimera_work_W": { "type": ["number", "null"] },
+                "n_true_sister_double_var_events": { "type": "integer", "minimum": 0 },
+                "true_sister_cherry_chimera_work_W": { "type": ["number", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sparsej_invariants": {
+      "type": "object",
+      "required": ["n_active_undir_edges", "db_61L_max_error", "e_wt_ref"],
+      "properties": {
+        "n_active_undir_edges": { "type": "integer", "minimum": 0 },
+        "active_partners_per_site": { "type": "number", "minimum": 0 },
+        "mean_rho_all": { "type": "number" },
+        "mean_rho_coupled": { "type": "number" },
+        "db_61L_max_error": { "type": "number" },
+        "e_wt_ref": { "type": "number" }
+      }
+    },
+    "hobolth_stone_diagnostic": { "type": "object" },
+    "epistatic_pairs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rank", "idx_i_0based", "idx_j_0based", "J_frobenius", "branch_co_mut_fisher_p"],
+        "properties": {
+          "rank": { "type": "integer", "minimum": 1 },
+          "idx_i_0based": { "type": "integer", "minimum": 0 },
+          "idx_j_0based": { "type": "integer", "minimum": 0 },
+          "codon_i_1based": { "type": "integer", "minimum": 1 },
+          "codon_j_1based": { "type": "integer", "minimum": 1 },
+          "J_frobenius": { "type": "number", "minimum": 0 },
+          "branch_co_mut_fisher_p": { "type": "number", "minimum": 0, "maximum": 1 },
+          "n_cherry_events": { "type": "integer", "minimum": 0 },
+          "mean_cherry_chimera_work_W": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "site_table": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "scored_variants": { "type": "array", "items": { "type": "object" } },
+    "simulation_summary": { "type": "array", "items": { "type": "object" } },
+    "denovo_samples": { "type": "array", "items": { "type": "object" } },
+    "asr_summary": {
+      "type": "object",
+      "properties": {
+        "n_internal_nodes": { "type": "integer", "minimum": 0 },
+        "gibbs_sweeps": { "type": "integer", "minimum": 0 },
+        "n_order_bridges": { "type": "integer", "minimum": 0 },
+        "max_r3_codon_norm_err": { "type": "number", "minimum": 0 },
+        "n_total_icm_codon_diffs": { "type": "integer", "minimum": 0 },
+        "n_epistatic_clash_sites": { "type": "integer", "minimum": 0 },
+        "n_branch_mutation_orders": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

@@ -12,6 +12,8 @@
 #include "hyphy/opt/optimizer.hpp"
 #include "hyphy/analyses/prime.hpp"
 #include "hyphy/analyses/mss.hpp"
+#include "hyphy/core/preferences.hpp"
+#include "hyphy/analyses/epistatic_landscape.hpp"
 #include "nlohmann/json.hpp"
 
 #include <vector>
@@ -87,6 +89,10 @@ struct ForecastSettings {
 
     std::string reference_taxon = "";         // Optional taxon name defining focal codon/AA per site (empty = trunk consensus)
     Scalar p_value_threshold = 0.10;
+
+    // Optional full-sequence coupled HyphAeon-Gen landscape (bypasses SitePattern deduplication)
+    std::optional<core::LandscapePriors> landscape_priors;
+    std::string landscape_field = "coupled_focal"; // "coupled_focal", "w_eff_medoid", "w_r3", "w_r4_unary"
 };
 
 struct ForecastSiteResult {
@@ -1851,12 +1857,139 @@ public:
                 out.site_results[site] = std::move(fsr);
             }
         }
+        if (settings.landscape_priors.has_value()) {
+            apply_landscape_priors_per_site(out, settings, code, waln, cod_aa_idx, h_tau);
+        }
         (void)wtree;
         return out;
     }
 
 private:
     static constexpr size_t kNumUnorderedAAPairs = 190; // 20 * 19 / 2
+
+    static void apply_landscape_priors_per_site(
+        ForecastResult& out,
+        const ForecastSettings& settings,
+        const GeneticCode& code,
+        const Alignment& waln,
+        const std::vector<int>& cod_aa_idx,
+        Scalar h_tau
+    ) {
+        const size_t L = out.total_sites;
+        const int S = static_cast<int>(out.num_sense_codons);
+        core::LandscapePriors land = settings.landscape_priors->slice_for_alignment(waln);
+        if (land.num_sites != L) {
+            throw std::runtime_error(
+                "ForecastAnalyzer: landscape site count (" + std::to_string(land.num_sites) +
+                ") does not match alignment codons (" + std::to_string(L) + ")"
+            );
+        }
+        const EpistaticAdjacency adj = build_epistatic_adjacency(land);
+        const core::ExpCMCodeStructure& code_struct = core::ExpCMCodeStructure::get(code);
+        const core::HyphAeonEmpiricalCF3x4 cf = core::compute_hyphaeon_empirical_cf3x4_from_pos(
+            waln.pos_nuc_frequencies, code
+        );
+        const core::HyphAeonMultiHitQMut qmut = core::build_hyphaeon_multihit_qmut(
+            code_struct, cf.pi_pos_acgt, cf.pi_cf,
+            land.calib.kappa_0, land.calib.delta_2h, land.calib.delta_3h
+        );
+
+        std::vector<int> focal_aa_vec(L, 0);
+        for (size_t s = 0; s < L; ++s) {
+            int fa = aa_char_to_index(out.site_results[s].focal_aa);
+            focal_aa_vec[s] = std::max(0, fa);
+        }
+
+        const bool use_r3 = (settings.landscape_field == "w_r3");
+        const bool use_r4u = (settings.landscape_field == "w_r4_unary");
+        const bool use_med = (settings.landscape_field == "w_eff_medoid" || settings.landscape_field == "medoid");
+
+        int n_threads_l = LikelihoodEngine::optimal_omp_threads(L, 8, 8);
+        (void)n_threads_l;
+        #pragma omp parallel num_threads(n_threads_l) if(L > 1 && n_threads_l > 1)
+        {
+            core::HyphAeonSiteEigen site_eig;
+            #pragma omp for schedule(dynamic)
+            for (size_t site = 0; site < L; ++site) {
+                Eigen::Matrix<Scalar, 20, 1> w_site;
+                if (use_r3) {
+                    w_site = land.w_r3.row(static_cast<Eigen::Index>(site)).transpose();
+                } else if (use_r4u) {
+                    w_site = land.w_r4_unary.row(static_cast<Eigen::Index>(site)).transpose();
+                } else if (use_med) {
+                    w_site = land.w_eff_medoid.row(static_cast<Eigen::Index>(site)).transpose();
+                } else {
+                    w_site = land.w_r4_unary.row(static_cast<Eigen::Index>(site)).transpose();
+                    for (const auto& nb : adj[site]) {
+                        w_site.noalias() += nb.J_self_nbr.col(focal_aa_vec[static_cast<size_t>(nb.nbr)]);
+                    }
+                }
+
+                const Scalar alpha_s = (site < land.alpha_r3.size()) ? land.alpha_r3[site] : 1.0;
+                const Scalar omega_s = (site < land.omega_r3.size()) ? land.omega_r3[site] : 1.0;
+                core::build_hyphaeon_site_eigen(
+                    code_struct, qmut, w_site, alpha_s, omega_s, land.m_max, site_eig
+                );
+
+                // Shifted log-fitness matching build_hyphaeon_site_eigen for instantaneous Q row
+                Scalar max_w = -std::numeric_limits<Scalar>::infinity();
+                for (int u = 0; u < S; ++u) {
+                    int a = code_struct.codon_aa_idx[static_cast<size_t>(u)];
+                    if (a >= 0 && a < 20 && w_site(a) > max_w) max_w = w_site(a);
+                }
+                std::vector<Scalar> w_shift(static_cast<size_t>(S), 0.0);
+                for (int u = 0; u < S; ++u) {
+                    int a = code_struct.codon_aa_idx[static_cast<size_t>(u)];
+                    Scalar wa = (a >= 0 && a < 20) ? w_site(a) : 0.0;
+                    w_shift[static_cast<size_t>(u)] = std::max<Scalar>(wa - max_w, core::HYPHAEON_MIN_REL_LOG_FITNESS);
+                }
+
+                const int focal_cod = out.site_results[site].focal_codon_index;
+                const int focal_aa = focal_aa_vec[site];
+                const core::Matrix61Codon P_mat = site_eig.transition_matrix(h_tau);
+
+                for (int v = 0; v < S; ++v) {
+                    if (v == focal_cod) {
+                        out.codon_rate_matrix(site, v) = 0.0;
+                    } else if (qmut.Q_syn(focal_cod, v) > 0.0) {
+                        out.codon_rate_matrix(site, v) = alpha_s * qmut.Q_syn(focal_cod, v);
+                    } else if (qmut.Q_nsyn(focal_cod, v) > 0.0 && omega_s > 0.0) {
+                        Scalar dw = w_shift[static_cast<size_t>(v)] - w_shift[static_cast<size_t>(focal_cod)];
+                        out.codon_rate_matrix(site, v) = alpha_s * omega_s * qmut.Q_nsyn(focal_cod, v) * core::phi_cap(dw, land.m_max);
+                    } else {
+                        out.codon_rate_matrix(site, v) = 0.0;
+                    }
+                    Scalar pv = (focal_cod >= 0 && focal_cod < P_mat.rows() && v < P_mat.cols())
+                        ? std::max<Scalar>(P_mat(focal_cod, v), 1e-30) : 1e-30;
+                    out.codon_log_prob_matrix(site, v) = std::log(pv);
+                }
+
+                std::array<Scalar, 20> pi_aa{};
+                pi_aa.fill(0.0);
+                for (int u = 0; u < S; ++u) {
+                    int a = cod_aa_idx[static_cast<size_t>(u)];
+                    if (a >= 0 && a < 20) pi_aa[static_cast<size_t>(a)] += site_eig.pi(u);
+                }
+                Scalar H_aa = 0.0;
+                for (int a = 0; a < 20; ++a) {
+                    out.aa_stationary_matrix(site, a) = pi_aa[static_cast<size_t>(a)];
+                    if (pi_aa[static_cast<size_t>(a)] > 1e-15) {
+                        H_aa -= pi_aa[static_cast<size_t>(a)] * std::log(pi_aa[static_cast<size_t>(a)]);
+                    }
+                    out.aa_dms_matrix(site, a) = (a == focal_aa) ? 0.0 : (w_site(a) - w_site(focal_aa));
+                }
+
+                auto& fsr = out.site_results[site];
+                fsr.alpha = alpha_s;
+                fsr.effective_omega = omega_s;
+                fsr.stationary_aa_entropy = H_aa;
+                fsr.effective_aa_count = std::exp(H_aa);
+                if (focal_cod >= 0 && focal_cod < P_mat.rows() && focal_cod < P_mat.cols()) {
+                    fsr.expected_substitutions_horizon = std::clamp<Scalar>(1.0 - P_mat(focal_cod, focal_cod), 0.0, 1.0);
+                }
+            }
+        }
+    }
 
     static int forecast_omp_threads(size_t num_items, size_t min_per_thread = 4, int default_cap = 8) {
         int cap = default_cap;

@@ -253,7 +253,8 @@ public:
         const std::vector<Matrix>& P_branches,
         std::vector<Vector>& node_L,
         std::vector<double>& node_log_scale,
-        const std::vector<std::array<Matrix, 3>>* P_bridges = nullptr
+        const std::vector<std::array<Matrix, 3>>* P_bridges = nullptr,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr
     ) {
         int S = mg94_model.pi.size();
 
@@ -262,7 +263,7 @@ public:
 
             if (node.is_leaf) {
                 size_t t_idx = leaf_to_taxon[node_id];
-                LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, node_L[node_id]);
+                LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, node_L[node_id], taxon_leaf_pp, &mg94_model.pi);
                 node_log_scale[node_id] = 0.0;
             } else {
                 double child_scale_sum = 0.0;
@@ -1331,7 +1332,8 @@ public:
         size_t p,
         const std::vector<size_t>& leaf_to_taxon,
         const std::vector<PrecomputedGridPoint>* precomp_grid = nullptr,
-        const std::vector<MG94Matrix>* unit_omega_mats = nullptr
+        const std::vector<MG94Matrix>* unit_omega_mats = nullptr,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr
     ) {
         DirectionalSiteResult res;
         res.site_index = p;
@@ -1432,7 +1434,7 @@ public:
                 };
                 return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
                     tree, pattern, leaf_to_taxon, mg_root.pi, apply_br,
-                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg, taxon_leaf_pp
                 );
             }
 
@@ -1472,7 +1474,7 @@ public:
 
             return compute_pattern_log_likelihood(
                 tree, pattern, leaf_to_taxon, mg_root, P_branches, thread_node_L, thread_node_scale,
-                tree.bridges.empty() ? nullptr : &P_bridges
+                tree.bridges.empty() ? nullptr : &P_bridges, taxon_leaf_pp
             );
         };
 
@@ -1486,7 +1488,7 @@ public:
             for (const auto& gp : *precomp_grid) {
                 Scalar lnl = compute_pattern_log_likelihood(
                     tree, pattern, leaf_to_taxon, mg_root, gp.P_branches, thread_node_L, thread_node_scale,
-                    tree.bridges.empty() ? nullptr : &gp.P_bridges
+                    tree.bridges.empty() ? nullptr : &gp.P_bridges, taxon_leaf_pp
                 );
                 if (lnl > best_grid_lnl) {
                     best_grid_lnl = lnl;
@@ -1744,11 +1746,32 @@ public:
         viz.finish();
 
         site_results.resize(aln.num_codons);
+        std::vector<size_t> soft_sites;
         for (size_t s = 0; s < aln.num_codons; ++s) {
             size_t p_idx = aln.site_to_pattern[s];
             site_results[s] = pattern_results[p_idx];
             site_results[s].site_index = s;
             site_results[s].subs.site_index = s;
+            if (aln.has_soft_leaves_at_site(s)) {
+                soft_sites.push_back(s);
+            }
+        }
+        if (!soft_sites.empty()) {
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic)
+            #endif
+            for (size_t i = 0; i < soft_sites.size(); ++i) {
+                size_t s = soft_sites[i];
+                std::vector<Scalar> leaf_pp;
+                aln.extract_site_leaf_posteriors(s, leaf_pp);
+                DirectionalSiteResult r_soft = analyze_pattern(
+                    aln.site_to_pattern[s], leaf_to_taxon, &precomp_grid, &unit_omega_mats, &leaf_pp
+                );
+                r_soft.subs = site_results[s].subs;
+                r_soft.site_index = s;
+                r_soft.subs.site_index = s;
+                site_results[s] = std::move(r_soft);
+            }
         }
         return site_results;
     }

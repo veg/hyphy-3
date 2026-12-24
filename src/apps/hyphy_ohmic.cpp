@@ -92,6 +92,8 @@ int run_ohmic(int argc, char* argv[]) {
             output_file = argv[++i];
         } else if (arg == "--html" && i + 1 < argc) {
             html_file = argv[++i];
+        } else if (arg == "--no-html") {
+            html_file.clear();
         } else if ((arg == "--datatype" || arg == "-d" || arg == "--model" || arg == "-m") && i + 1 < argc) {
             datatype = argv[++i];
         } else if (arg == "--codon") {

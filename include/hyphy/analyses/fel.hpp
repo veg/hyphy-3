@@ -87,6 +87,10 @@ struct SiteResult {
     Scalar total_branch_length = 0.0; // tested branches length
     Scalar log_l_alt = 0.0;
     Scalar log_l_null = 0.0;
+    Scalar expected_neutral_nonsyn = 0.0;
+    bool invariant_aa_zero_ds = false;
+    bool in_synonymous_island = false;
+    std::string invariant_diagnostic = "none";
     SiteSubstitutions subs;
 };
 
@@ -283,7 +287,8 @@ public:
         const std::vector<Matrix>& P_branches,
         std::vector<Vector>& node_L,
         std::vector<double>& node_log_scale,
-        const std::vector<std::array<Matrix, 3>>* P_bridges = nullptr
+        const std::vector<std::array<Matrix, 3>>* P_bridges = nullptr,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr
     ) {
         int S = mg94_model.pi.size();
 
@@ -292,7 +297,7 @@ public:
 
             if (node.is_leaf) {
                 size_t t_idx = leaf_to_taxon[node_id];
-                LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, node_L[node_id]);
+                LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, node_L[node_id], taxon_leaf_pp, &mg94_model.pi);
                 node_log_scale[node_id] = 0.0;
             } else {
                 double child_scale_sum = 0.0;
@@ -319,11 +324,12 @@ public:
         std::vector<Vector>& node_L,
         std::vector<double>& node_log_scale,
         std::vector<int8_t>& node_exact_state,
-        Vector& child_msg_buf
+        Vector& child_msg_buf,
+        const std::vector<Scalar>* taxon_leaf_pp = nullptr
     ) {
         return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
             tree, pattern, leaf_to_taxon, root_pi, std::forward<ApplyBranchFn>(apply_branch),
-            node_L, node_log_scale, node_exact_state, child_msg_buf
+            node_L, node_log_scale, node_exact_state, child_msg_buf, taxon_leaf_pp
         );
     }
 
@@ -343,7 +349,7 @@ public:
     }
 
     // Optimize single pattern
-    SiteResult analyze_pattern(size_t p_idx, const std::vector<size_t>& leaf_to_taxon) const {
+    SiteResult analyze_pattern(size_t p_idx, const std::vector<size_t>& leaf_to_taxon, const std::vector<Scalar>* taxon_leaf_pp = nullptr) const {
         const auto& pattern = aln.patterns[p_idx];
         const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
         int S = gcode.num_sense_codons;
@@ -416,7 +422,7 @@ public:
                     };
                     return compute_pattern_log_likelihood_spectral(
                         tree, pattern, leaf_to_taxon, mg.pi, apply_br,
-                        thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                        thread_node_L, thread_node_scale, thread_exact_st, spec_msg, taxon_leaf_pp
                     );
                 }
 
@@ -434,7 +440,7 @@ public:
                     }
                 }
 
-                return compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg, P_branches, thread_node_L, thread_node_scale, &P_bridges);
+                return compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg, P_branches, thread_node_L, thread_node_scale, &P_bridges, taxon_leaf_pp);
             };
 
             const std::vector<std::pair<Scalar, Scalar>> start_grid = {
@@ -521,7 +527,7 @@ public:
                 };
                 return compute_pattern_log_likelihood_spectral(
                     tree, pattern, leaf_to_taxon, mg_test.pi, apply_br,
-                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg
+                    thread_node_L, thread_node_scale, thread_exact_st, spec_msg, taxon_leaf_pp
                 );
             }
 
@@ -566,7 +572,7 @@ public:
                 }
             }
 
-            return compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg_test, P_branches, thread_node_L, thread_node_scale, &P_bridges);
+            return compute_pattern_log_likelihood(tree, pattern, leaf_to_taxon, mg_test, P_branches, thread_node_L, thread_node_scale, &P_bridges, taxon_leaf_pp);
         };
 
         const std::vector<std::array<Scalar, 3>> start_grid_3d = {
@@ -899,18 +905,160 @@ public:
         viz.finish();
 
         site_results.resize(aln.num_codons);
+        std::vector<size_t> soft_sites;
         for (size_t s = 0; s < aln.num_codons; ++s) {
             size_t p_idx = aln.site_to_pattern[s];
             site_results[s] = pattern_results[p_idx];
             site_results[s].site_index = s;
             site_results[s].subs.site_index = s;
-            if (settings.weight_homology && s < aln.site_homology_posteriors.size()) {
-                const Scalar ws = LikelihoodEngine::effective_site_weight(aln, s, true);
-                if (ws < 1.0) {
-                    site_results[s].lrt *= ws;
-                    site_results[s].p_value = (site_results[s].lrt > 0.0)
-                        ? hyphy::core::stats::chi2_p_value(site_results[s].lrt, 1.0)
-                        : 1.0;
+            if (aln.has_soft_leaves_at_site(s)) {
+                soft_sites.push_back(s);
+            }
+        }
+        if (!soft_sites.empty()) {
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t i = 0; i < soft_sites.size(); ++i) {
+                size_t s = soft_sites[i];
+                std::vector<Scalar> leaf_pp;
+                aln.extract_site_leaf_posteriors(s, leaf_pp);
+                SiteResult r_soft = analyze_pattern(aln.site_to_pattern[s], leaf_to_taxon, &leaf_pp);
+                r_soft.subs = site_results[s].subs;
+                r_soft.site_index = s;
+                r_soft.subs.site_index = s;
+                site_results[s] = std::move(r_soft);
+            }
+        }
+        if (settings.weight_homology && !aln.site_homology_posteriors.empty()) {
+            for (size_t s = 0; s < aln.num_codons; ++s) {
+                if (s < aln.site_homology_posteriors.size() && !aln.has_soft_leaves_at_site(s)) {
+                    const Scalar ws = LikelihoodEngine::effective_site_weight(aln, s, true);
+                    if (ws < 1.0) {
+                        site_results[s].lrt *= ws;
+                        site_results[s].p_value = (site_results[s].lrt > 0.0)
+                            ? hyphy::core::stats::chi2_p_value(site_results[s].lrt, 1.0)
+                            : 1.0;
+                    }
+                }
+            }
+        }
+
+        // Wave 4D-1: Invariant-site & synonymous-island cross-annotation
+        {
+            const size_t C = aln.num_codons;
+            const size_t N = aln.num_taxa;
+            const GeneticCode& gcode = *(aln.code ? aln.code : GeneticCode::universal());
+            const int S = gcode.num_sense_codons;
+            MG94Parameters p_neu = base_params;
+            p_neu.alpha = 1.0;
+            p_neu.beta = 1.0;
+            MG94Matrix q_neu;
+            q_neu.update(p_neu, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            std::vector<Scalar> p_ns_codon(S, 0.72);
+            for (int u = 0; u < S; ++u) {
+                Scalar num_ns = 0.0, den = 0.0;
+                int8_t aa_u = gcode.sense_codon_aa[u];
+                for (int v = 0; v < S; ++v) {
+                    if (u == v) continue;
+                    Scalar q = q_neu.Q(u, v);
+                    if (q <= 0.0) continue;
+                    den += q;
+                    if (gcode.sense_codon_aa[v] != aa_u) num_ns += q;
+                }
+                if (den > 1e-12) p_ns_codon[u] = num_ns / den;
+            }
+            const Scalar tested_codon_subs = (conversion_factor > 1e-12)
+                ? (baseline_tested_tree_length * conversion_factor * q_neu.scale_factor)
+                : (Scalar(3.0) * baseline_tested_tree_length);
+
+            // Synonymous constraint island scan (same Winsorized-alpha + exact binomial test as WALRUS)
+            if (C >= 25) {
+                std::vector<Scalar> win_alpha(C, 0.0), gap_frac(C, 0.0);
+                Scalar sum_a = 0.0, sum_a2 = 0.0;
+                size_t total_silent = 0;
+                for (size_t c = 0; c < C; ++c) {
+                    size_t gaps = 0;
+                    for (size_t t = 0; t < N; ++t) {
+                        if (aln.sequences[t].codons[c] < 0) gaps++;
+                    }
+                    gap_frac[c] = (N > 0) ? (static_cast<Scalar>(gaps) / static_cast<Scalar>(N)) : 0.0;
+                    win_alpha[c] = std::min<Scalar>(5.0, site_results[c].alpha);
+                    sum_a += win_alpha[c];
+                    sum_a2 += win_alpha[c] * win_alpha[c];
+                    if (win_alpha[c] <= 0.15 && gap_frac[c] <= 0.25) total_silent++;
+                }
+                Scalar gene_mean_a = std::max<Scalar>(0.15, sum_a / static_cast<Scalar>(C));
+                Scalar gene_sd_a = std::sqrt(std::max<Scalar>(0.04, (sum_a2 / static_cast<Scalar>(C)) - gene_mean_a * gene_mean_a));
+                Scalar p_silent = std::clamp<Scalar>(static_cast<Scalar>(total_silent) / static_cast<Scalar>(C), 0.05, 0.90);
+                auto binom_upper = [](size_t k_obs, size_t n_tot, Scalar p0) -> Scalar {
+                    if (k_obs == 0) return 1.0;
+                    Scalar log_p = std::log(p0), log_q = std::log(1.0 - p0);
+                    Scalar prob = 0.0;
+                    for (size_t k = k_obs; k <= n_tot; ++k) {
+                        Scalar lch = std::lgamma(static_cast<Scalar>(n_tot + 1))
+                                   - std::lgamma(static_cast<Scalar>(k + 1))
+                                   - std::lgamma(static_cast<Scalar>(n_tot - k + 1));
+                        prob += std::exp(lch + static_cast<Scalar>(k) * log_p + static_cast<Scalar>(n_tot - k) * log_q);
+                    }
+                    return std::clamp<Scalar>(prob, 0.0, 1.0);
+                };
+                size_t win_len = std::min<size_t>(11, C / 3);
+                std::vector<bool> used(C, false);
+                for (size_t s = 0; s + win_len <= C; ++s) {
+                    if (used[s]) continue;
+                    size_t best_e = s + win_len - 1;
+                    Scalar best_p = 1.0;
+                    for (size_t e = s + win_len - 1; e < std::min<size_t>(C, s + 24); ++e) {
+                        size_t span = e - s + 1;
+                        Scalar w_sum = 0.0, g_sum = 0.0;
+                        size_t k_sil = 0;
+                        for (size_t c = s; c <= e; ++c) {
+                            w_sum += win_alpha[c];
+                            g_sum += gap_frac[c];
+                            if (win_alpha[c] <= 0.15) k_sil++;
+                        }
+                        Scalar w_mean = w_sum / static_cast<Scalar>(span);
+                        if (g_sum / static_cast<Scalar>(span) > 0.20 || w_mean > 0.35 * gene_mean_a) continue;
+                        Scalar z_dep = (gene_mean_a - w_mean) / (gene_sd_a / std::sqrt(static_cast<Scalar>(span)));
+                        Scalar p_cand = std::min<Scalar>(0.5 * std::erfc(z_dep / std::sqrt(2.0)), binom_upper(k_sil, span, p_silent));
+                        if (p_cand < best_p) { best_p = p_cand; best_e = e; }
+                    }
+                    Scalar adj_p = std::min<Scalar>(1.0, best_p * static_cast<Scalar>(std::max<size_t>(1, C / 12)));
+                    if (best_p <= 0.010 && adj_p <= 0.12) {
+                        for (size_t k = s; k <= best_e; ++k) {
+                            used[k] = true;
+                            site_results[k].in_synonymous_island = true;
+                        }
+                        s = best_e;
+                    }
+                }
+            }
+
+            for (size_t c = 0; c < C; ++c) {
+                auto& r = site_results[c];
+                size_t valid_n = 0;
+                int8_t first_aa = -1;
+                size_t distinct_aa = 0;
+                Scalar pns_sum = 0.0;
+                for (size_t t = 0; t < N; ++t) {
+                    int8_t sc = aln.sequences[t].codons[c];
+                    if (sc < 0 || sc >= S) continue;
+                    valid_n++;
+                    pns_sum += p_ns_codon[sc];
+                    int8_t aa = gcode.sense_codon_aa[sc];
+                    if (distinct_aa == 0) { first_aa = aa; distinct_aa = 1; }
+                    else if (aa != first_aa) { distinct_aa = 2; }
+                }
+                Scalar p_ns = (valid_n > 0) ? (pns_sum / static_cast<Scalar>(valid_n)) : Scalar(0.72);
+                r.expected_neutral_nonsyn = tested_codon_subs * p_ns;
+                r.invariant_aa_zero_ds = (valid_n >= 3 && distinct_aa == 1 && r.alpha <= 1e-4 && r.beta <= 1e-4 && r.lrt <= 1e-6);
+                if (!r.invariant_aa_zero_ds) {
+                    r.invariant_diagnostic = "none";
+                } else if (r.in_synonymous_island) {
+                    r.invariant_diagnostic = "invariant_synonymous_island";
+                } else if (r.expected_neutral_nonsyn >= 1.0) {
+                    r.invariant_diagnostic = "invariant_ds_suppressed";
+                } else {
+                    r.invariant_diagnostic = "invariant_low_depth";
                 }
             }
         }

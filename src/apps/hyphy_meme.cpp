@@ -189,9 +189,6 @@ static int run_meme_impl(int argc, char* argv[], bool force_esm) {
     }
 
     if (opts.esm_requested()) {
-        Preferences priors = ESMBridge::resolve_site_priors(
-            data.aln, &data.tree, *data.gcode, make_esm_bridge_options(opts)
-        );
         ESMSelectionSettings es;
         es.p_value_threshold = opts.pvalue_threshold;
         es.refine_branch_lengths = opts.full_model;
@@ -199,6 +196,9 @@ static int run_meme_impl(int argc, char* argv[], bool force_esm) {
         es.test_branches = opts.branches;
         es.test_branch_regex = opts.branch_regex;
         es.quiet = opts.quiet;
+        Preferences priors = resolve_cli_site_priors(
+            data.aln, &data.tree, *data.gcode, opts, es.beta_fixed
+        );
 
         ESMSelectionAnalyzer an(data.tree, data.aln, std::move(priors), es);
         auto base = an.fit_baseline();

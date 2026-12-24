@@ -40,6 +40,9 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--gap-extend") << " <float>    Codon deletion extension penalty in nats (default: 0.85)\n"
               << "  " << Console::brand("--keep-pseudogenes") << "      Admit pseudogenized sequences (repair frameshifts & mask premature stops to NNN)\n"
               << "  " << Console::brand("--max-expansion") << " <float> Maximum MSA length expansion ratio for Gate 4 (default: 2.0)\n"
+              << "  " << Console::brand("--min-homology-z") << " <f>    Gate 3 minimum pairwise homology Z-score (default: 3.5)\n"
+              << "  " << Console::brand("--min-cohort-z") << " <f>      Gate 3 minimum cohort median Z-score (default: 4.5)\n"
+              << "  " << Console::brand("--divergent") << "             Relaxed Gate 3/4 preset for deep homologs (Z>=2.2, median>=2.8, ID>=12%)\n"
               << "  " << Console::brand("--labels") << " <csv|tsv>       Apply 2-column taxon,group labels to the co-estimated tree\n"
               << "  " << Console::brand("--internal-nodes") << " <mode>  Internal branch labeling: All, Parsimony, MRCA, Paraphyletic, Only, or None (default: All)\n"
               << "  " << Console::brand("--out-msa") << " <file>        Write MAP co-estimated codon alignment to FASTA file\n"
@@ -75,6 +78,7 @@ int run_joint_align(int argc, char* argv[]) {
     std::string internal_nodes_mode = "All";
     JointAlignSettings settings;
     int num_threads = 0;
+    bool min_cohort_z_explicit = false;
 
     auto add_score_paths = [&](const std::string& raw_arg) {
         size_t pos = 0;
@@ -128,6 +132,46 @@ int run_joint_align(int argc, char* argv[]) {
                 std::cerr << Console::danger("Error: ") << e.what() << "\n";
                 return 1;
             }
+        } else if (arg == "--min-homology-z" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--min-homology-z", val_str);
+                if (v < 0.5) {
+                    throw std::runtime_error("invalid --min-homology-z value '" + val_str + "'. Expected a finite number >= 0.5.");
+                }
+                settings.min_homology_z = static_cast<Scalar>(v);
+                if (!min_cohort_z_explicit) {
+                    settings.min_cohort_median_z = std::min<Scalar>(settings.min_cohort_median_z, static_cast<Scalar>(v + 0.5));
+                }
+                if (v < 3.5) {
+                    settings.min_edge_aa_identity = std::min<Scalar>(settings.min_edge_aa_identity, 0.12);
+                }
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
+        } else if (arg == "--min-cohort-z" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--min-cohort-z", val_str);
+                if (v < 0.5) {
+                    throw std::runtime_error("invalid --min-cohort-z value '" + val_str + "'. Expected a finite number >= 0.5.");
+                }
+                settings.min_cohort_median_z = static_cast<Scalar>(v);
+                min_cohort_z_explicit = true;
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
+        } else if (arg == "--divergent") {
+            settings.divergent_homology_mode = true;
+            settings.min_homology_z = 2.2;
+            settings.min_cohort_median_z = 2.8;
+            min_cohort_z_explicit = true;
+            settings.min_edge_aa_identity = 0.12;
+            settings.max_msa_expansion_ratio = std::max<Scalar>(settings.max_msa_expansion_ratio, 3.0);
+        } else if (arg == "--no-html") {
+            // HTML is not emitted by joint-align; accepted for CLI parity.
         } else if ((arg == "--labels" || arg == "--label-map" || arg == "--branch-labels" || arg == "--groups") && i + 1 < argc) {
             label_map_path = argv[++i];
         } else if ((arg == "--internal-nodes" || arg == "--label-mode") && i + 1 < argc) {

@@ -72,7 +72,7 @@ int run_slac(int argc, char* argv[]) {
 
         // SLAC-specific spellings that the shared parser would otherwise
         // consume into cli.* fields this tool does not read.
-        if ((arg == "--branches" || arg == "--test-branches") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--test-branches") && i + 1 < argc) {
             test_branches = argv[++i];
             continue;
         }

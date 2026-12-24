@@ -65,6 +65,7 @@ int run_prime(int argc, char* argv[]) {
     std::string property_set = "5PROP";
     std::string property_file = "";
     std::string branch_spec = "All";
+    bool branches_explicit = false;
     std::string output_format = "modern";
     std::string shrinkage_prior = "zero";
     Scalar pvalue_threshold = 0.10;
@@ -93,8 +94,9 @@ int run_prime(int argc, char* argv[]) {
 
         // PRIME-specific spellings that the shared parser would otherwise
         // consume into cli.* fields this tool does not read.
-        if ((arg == "--branches" || arg == "--test-branches") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--test-branches") && i + 1 < argc) {
             branch_spec = argv[++i];
+            branches_explicit = true;
             continue;
         }
         if ((arg == "--pvalue" || arg == "-p") && i + 1 < argc) {
@@ -168,6 +170,15 @@ int run_prime(int argc, char* argv[]) {
     settings.p_value_threshold = pvalue_threshold;
     settings.stage2_p_value = stage2_pvalue;
     settings.test_branches = branch_spec;
+    settings.test_branch_regex = cli.branch_regex;
+    if (branches_explicit && cli.branch_regex.empty()) {
+        std::string b_low = branch_spec;
+        std::transform(b_low.begin(), b_low.end(), b_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (b_low == "all") {
+            settings.test_branches = "All-Branches";
+        }
+    }
     settings.weight_homology = cli.weight_homology;
 
     std::cout << "\n" << Console::bold("Configuration:") << "\n"
@@ -238,6 +249,8 @@ int run_prime(int argc, char* argv[]) {
     auto prime_analyzer = PRIMEAnalyzer::create_and_fit(tree, aln, settings);
 
     std::cout << "  " << Console::muted("• GTR Log-L    : ") << std::fixed << std::setprecision(2) << prime_analyzer.gtr_log_l << "\n"
+              << "  " << Console::muted("• Branch Split : ") << prime_analyzer.num_tested << " tested, "
+              << prime_analyzer.num_background << " background\n"
               << "  " << Console::muted("• Baseline Tree: ") << std::fixed << std::setprecision(4) << prime_analyzer.baseline_tree_length << " substitutions/site\n";
 
     if (settings.fit_global) {

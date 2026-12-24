@@ -107,6 +107,8 @@ struct TaxonAdmissionEntry {
     size_t raw_nt_length = 0;
     size_t codon_length = 0;
     size_t internal_stops_frame0 = 0;
+    size_t repaired_frameshifts = 0;
+    size_t masked_internal_stops = 0;
     Scalar max_homology_z = 0.0;
     Scalar max_aa_identity = 0.0;
 };
@@ -133,6 +135,8 @@ struct JointAlignSettings {
     size_t min_sense_codons = 15;        // reject/quarantine tiny fragments (< 15 codons)
     Scalar min_homology_z = 3.5;         // minimum pairwise homology Z-score to join main component
     Scalar min_cohort_median_z = 4.5;    // dataset-wide minimum median pairwise homology Z-score
+    Scalar min_edge_aa_identity = 0.18;  // minimum pairwise AA identity floor for homology graph edges
+    bool divergent_homology_mode = false;// relaxed Gate 3/4 preset for deep homologs (~15-28% AA ID)
     Scalar max_msa_expansion_ratio = 2.0;// maximum allowed C_total / median_L before aborting as staggered junk
 
     // Stage 1 settings
@@ -169,6 +173,7 @@ struct TransducerTaxonResult {
     Scalar log_partition_Z = 0.0;
     Scalar map_posterior_prob = 1.0;
     std::vector<Scalar> col_match_posterior; // length W: posterior prob that column w is a homologous Match
+    std::vector<Scalar> col_selected_codon_posterior; // length W: marginal posterior prob that MAP residue at w is homologous there
     bool changed = false;
     size_t codons_shifted = 0;
 
@@ -200,6 +205,8 @@ struct JointAlignResult {
 
     // Posterior column confidence across the entire alignment (size = num_codons)
     std::vector<Scalar> site_homology_posteriors;
+    // Per-(taxon, site) residue homology posterior probabilities [num_taxa][num_codons]
+    std::vector<std::vector<Scalar>> taxon_site_posteriors;
 
     // Co-estimated Ohmic electrical network, Extended Newick (with #H<k> Wheatstone bridges & NHX support),
     // Stockholm quality-annotated MSA (#=GC PP_cons), and Partial Order Alignment (POA) graphs (GFAv1 & DOT)
@@ -992,6 +999,7 @@ public:
         res.map_codons.resize(W);
         res.map_masks.resize(W, all_sense_mask);
         res.col_match_posterior.assign(W, 1.0);
+        res.col_selected_codon_posterior.assign(W, 1.0);
 
         // Extract unaligned non-gap codons (including partial IUPAC ambiguous codons) inside the window
         std::vector<int8_t> obs_codons;
@@ -1249,6 +1257,27 @@ public:
             res.map_posterior_prob = std::clamp(std::exp(res.input_log_score - res.log_partition_Z), 0.0, 1.0);
         }
 
+        // Populate per-column marginal posterior probability for the selected MAP residue at column w
+        for (size_t w = 0; w < W; ++w) {
+            const int8_t sel_cod = res.map_codons[w];
+            const uint64_t sel_mask = (w < res.map_masks.size()) ? res.map_masks[w] : all_sense_mask;
+            const bool sel_is_gap = (sel_cod < 0) && ((sel_mask & all_sense_mask) == all_sense_mask || sel_mask == 0);
+            if (sel_is_gap) {
+                res.col_selected_codon_posterior[w] = std::clamp<Scalar>(1.0 - res.col_match_posterior[w], 0.0, 1.0);
+            } else {
+                Scalar log_sel = NEG_INF;
+                for (size_t j = 0; j < M; ++j) {
+                    const bool match_state = (sel_cod >= 0)
+                        ? (obs_codons[j] == sel_cod)
+                        : (obs_codons[j] < 0 && obs_masks[j] == sel_mask);
+                    if (match_state) {
+                        log_sel = log_sum_exp(log_sel, fwd_M(w + 1, j + 1) + bwd_M(w + 1, j + 1));
+                    }
+                }
+                res.col_selected_codon_posterior[w] = std::clamp<Scalar>(std::exp(log_sel - res.log_partition_Z), 0.0, 1.0);
+            }
+        }
+
         // Populate top candidate placements for Stage 3 marginalization:
         // Always include the MAP placement and (if distinct) the original input placement + single-block shifts
         auto add_candidate = [&](const std::vector<size_t>& pos) {
@@ -1309,11 +1338,15 @@ public:
         std::vector<Scalar>& out_site_homology_posteriors,
         std::vector<std::vector<TransducerTaxonResult>>& out_window_taxon_results,
         OhmicNetwork* cached_ohm = nullptr,
-        bool* cached_ohm_valid = nullptr
+        bool* cached_ohm_valid = nullptr,
+        std::vector<std::vector<Scalar>>* out_taxon_site_posteriors = nullptr
     ) {
         size_t C = aln.num_codons;
         size_t N = aln.num_taxa;
         out_site_homology_posteriors.assign(C, 1.0);
+        if (out_taxon_site_posteriors != nullptr) {
+            out_taxon_site_posteriors->assign(N, std::vector<Scalar>(C, 1.0));
+        }
 
         auto windows = detect_indel_windows(aln, settings.window_flank_codons, settings.max_window_codons);
         std::vector<WindowRealignmentSummary> summaries;
@@ -1702,6 +1735,15 @@ public:
                             acc_conf += conf;
                             count++;
                         }
+                        if (out_taxon_site_posteriors != nullptr &&
+                            t < out_taxon_site_posteriors->size() &&
+                            (w_start + w) < (*out_taxon_site_posteriors)[t].size() &&
+                            w < out_window_taxon_results[wi][t].col_selected_codon_posterior.size()) {
+                            Scalar p_sel = out_window_taxon_results[wi][t].col_selected_codon_posterior[w];
+                            if (std::isfinite(p_sel)) {
+                                (*out_taxon_site_posteriors)[t][w_start + w] = std::clamp<Scalar>(p_sel, 0.0, 1.0);
+                            }
+                        }
                     }
                     Scalar col_conf = (count > 0) ? (acc_conf / static_cast<Scalar>(count)) : 1.0;
                     summaries[wi].column_homology_posteriors[w] = col_conf;
@@ -1722,6 +1764,13 @@ public:
                 aln.sequences[t].codons.erase(aln.sequences[t].codons.begin() + static_cast<std::ptrdiff_t>(col_idx));
                 if (3 * col_idx + 3 <= aln.sequences[t].raw_seq.size()) {
                     aln.sequences[t].raw_seq.erase(3 * col_idx, 3);
+                }
+                if (out_taxon_site_posteriors != nullptr &&
+                    t < out_taxon_site_posteriors->size() &&
+                    col_idx < (*out_taxon_site_posteriors)[t].size()) {
+                    (*out_taxon_site_posteriors)[t].erase(
+                        (*out_taxon_site_posteriors)[t].begin() + static_cast<std::ptrdiff_t>(col_idx)
+                    );
                 }
             }
             if (col_idx < out_site_homology_posteriors.size()) {
@@ -1787,7 +1836,8 @@ public:
         const std::vector<WindowRealignmentSummary>& windows,
         const JointAlignSettings& settings,
         OhmicNetwork* cached_ohm = nullptr,
-        bool* cached_ohm_valid = nullptr
+        bool* cached_ohm_valid = nullptr,
+        std::vector<std::vector<Scalar>>* io_taxon_site_posteriors = nullptr
     ) {
         std::vector<CoupledMoveEvent> accepted_events;
         if (!settings.enable_coupled_topology_search || aln.num_taxa < 5) return accepted_events;
@@ -2060,6 +2110,12 @@ public:
                 if (delta_sub > -15.0) {
                     std::optional<Alignment> cand_aln_opt;
                     size_t clade_realigned = 0;
+                    struct CandTaxWinPP {
+                        size_t tid = 0;
+                        size_t w_start = 0;
+                        std::vector<Scalar> sel_pp;
+                    };
+                    std::vector<CandTaxWinPP> cand_pp_updates;
 
                     if (!windows.empty()) {
                         std::vector<Matrix> P_br(cand_tree.num_nodes());
@@ -2090,6 +2146,7 @@ public:
                                     }
                                     cand_aln_opt->sequences[tid].raw_seq.replace(3 * w_start, 3 * W, tr.map_raw_subseq);
                                     clade_realigned++;
+                                    cand_pp_updates.push_back({tid, w_start, std::move(tr.col_selected_codon_posterior)});
                                 }
                             }
                         }
@@ -2114,6 +2171,16 @@ public:
                             aln = std::move(*cand_aln_opt);
                             nuc_aln = std::move(cand_nuc_aln);
                             two_stratum = EmpiricalTwoStratumModel::from_alignment(aln);
+                            if (io_taxon_site_posteriors != nullptr) {
+                                for (const auto& upd : cand_pp_updates) {
+                                    if (upd.tid < io_taxon_site_posteriors->size()) {
+                                        auto& row = (*io_taxon_site_posteriors)[upd.tid];
+                                        for (size_t w = 0; w < upd.sel_pp.size() && (upd.w_start + w) < row.size(); ++w) {
+                                            row[upd.w_start + w] = std::clamp<Scalar>(upd.sel_pp[w], 0.0, 1.0);
+                                        }
+                                    }
+                                }
+                            }
                             if (cached_ohm_valid != nullptr) *cached_ohm_valid = false;
                         }
                         tour = TreeEngine::TreeEulerTour::build(tree, &aln);
@@ -2162,11 +2229,11 @@ public:
         fel_s.full_model = false;
         fel_s.compute_ancestral_subs = false;
 
-        // 1. Run FEL on the Stage 1+2 MAP realigned alignment
+        // 1. Run FEL on the Stage 1+2 MAP realigned alignment (with exact per-residue leaf softening when populated)
         FELAnalyzer fel_map(tree, map_aln, mg_params, fel_s);
         fel_map.run();
 
-        // 2. Only evaluate changed columns in initial_aln when Stage 1+2 shifted codons
+        // 2. Evaluate unsoftened hard-leaf rigid baseline on initial_aln at columns that shifted OR have soft leaves
         bool any_seq_changed = (initial_aln.num_codons != map_aln.num_codons);
         if (!any_seq_changed) {
             for (size_t t = 0; t < N; ++t) {
@@ -2176,8 +2243,15 @@ public:
                 }
             }
         }
+        bool any_soft_site = false;
+        for (size_t c = 0; c < C; ++c) {
+            if (map_aln.has_soft_leaves_at_site(c)) {
+                any_soft_site = true;
+                break;
+            }
+        }
         std::vector<SiteResult> rigid_results_buf;
-        if (any_seq_changed && initial_aln.num_codons == map_aln.num_codons) {
+        if ((any_seq_changed || any_soft_site) && initial_aln.num_codons == map_aln.num_codons) {
             const bool freqs_match =
                 initial_aln.pos_nuc_frequencies.isApprox(map_aln.pos_nuc_frequencies, 1e-12) &&
                 initial_aln.codon_frequencies_f3x4.size() == map_aln.codon_frequencies_f3x4.size() &&
@@ -2193,7 +2267,9 @@ public:
                 for (size_t c = 0; c < C; ++c) {
                     const auto& p_init = initial_aln.patterns[initial_aln.site_to_pattern[c]];
                     const auto& p_map  = map_aln.patterns[map_aln.site_to_pattern[c]];
-                    if (p_init.states != p_map.states || p_init.ambiguous_masks != p_map.ambiguous_masks) {
+                    if (p_init.states != p_map.states ||
+                        p_init.ambiguous_masks != p_map.ambiguous_masks ||
+                        map_aln.has_soft_leaves_at_site(c)) {
                         changed_sites.push_back(c);
                     }
                 }
@@ -2269,41 +2345,21 @@ public:
             if (!r.in_indel_window) {
                 r.marginalized_alpha = sr_map.alpha;
                 r.marginalized_beta = sr_map.beta;
-                r.marginalized_lrt = sr_map.lrt;
+                r.marginalized_lrt = std::max<Scalar>(0.0, sr_map.lrt);
                 r.marginalized_p_value = sr_map.p_value;
             } else {
                 int wi = site_to_win[c];
                 size_t w_off = site_to_win_offset[c];
-                const auto& win_tr = window_taxon_results[wi];
-
-                // Compute posterior weight of the MAP column vs the Input column across taxa in this window
-                Scalar log_w_map = 0.0;
-                Scalar log_w_in = 0.0;
-                for (size_t t = 0; t < N; ++t) {
-                    if (t < win_tr.size() && win_tr[t].changed) {
-                        log_w_map += win_tr[t].map_log_score - win_tr[t].log_partition_Z;
-                        log_w_in += win_tr[t].input_log_score - win_tr[t].log_partition_Z;
-                    }
-                }
-                Scalar mx = std::max(log_w_map, log_w_in);
-                Scalar w_map = std::exp(log_w_map - mx);
-                Scalar w_in = std::exp(log_w_in - mx);
-                Scalar w_tot = w_map + w_in;
-                w_map /= w_tot;
-                w_in /= w_tot;
-
-                // Expected LRT weighted by column homology posterior and ensemble posterior weights:
-                // When a site's apparent selection signal only exists in the low-posterior rigid alignment,
-                // marginalization integrates it out and weights by column homology confidence!
-                Scalar ens_alpha = w_map * sr_map.alpha + w_in * sr_rigid.alpha;
-                Scalar ens_beta = w_map * sr_map.beta + w_in * sr_rigid.beta;
-                Scalar ens_lrt = r.column_homology_posterior * (w_map * sr_map.lrt + w_in * sr_rigid.lrt);
-
-                r.marginalized_alpha = ens_alpha;
-                r.marginalized_beta = ens_beta;
-                r.marginalized_lrt = std::max<Scalar>(0.0, ens_lrt);
-                r.marginalized_p_value = std::erfc(std::sqrt(r.marginalized_lrt / 2.0));
+                // Per-(taxon, site) leaf mixture L_{t,c} = p_{t,c} e_st + (1 - p_{t,c}) pi_st 1
+                // inside FELAnalyzer on map_aln replaces scalar PP_c * LRT shrinkage without
+                // penalizing well-supported lineages when a single taxon has ambiguous gap placement.
+                r.marginalized_alpha = sr_map.alpha;
+                r.marginalized_beta = sr_map.beta;
+                r.marginalized_lrt = std::max<Scalar>(0.0, sr_map.lrt);
+                r.marginalized_p_value = sr_map.p_value;
+                (void)wi;
                 (void)w_off;
+                (void)window_taxon_results;
             }
 
             bool rigid_pos = (r.rigid_beta > r.rigid_alpha) && (r.rigid_p_value <= settings.p_value_threshold);
@@ -2350,8 +2406,15 @@ public:
             ss << "#=GF NH   " << extended_newick << "\n";
         }
 
-        // Build per-taxon per-codon posterior matrix [N][C]
+        // Build per-taxon per-codon posterior matrix [N][C] (seeding from compacted aln.taxon_site_posteriors first)
         std::vector<std::vector<Scalar>> tax_col_pp(N, std::vector<Scalar>(C, 1.0));
+        if (aln.taxon_site_posteriors.size() == N) {
+            for (size_t t = 0; t < N; ++t) {
+                for (size_t c = 0; c < C && c < aln.taxon_site_posteriors[t].size(); ++c) {
+                    tax_col_pp[t][c] = std::clamp<Scalar>(aln.taxon_site_posteriors[t][c], 0.0, 1.0);
+                }
+            }
+        }
         for (size_t wi = 0; wi < windows.size() && wi < window_taxon_results.size(); ++wi) {
             size_t w_start = std::min(windows[wi].window.start_codon, C);
             size_t w_end   = std::min(windows[wi].window.end_codon, C);
@@ -2688,6 +2751,8 @@ public:
             }
             ent.codon_length = valid_cods;
             ent.internal_stops_frame0 = stops;
+            ent.repaired_frameshifts = macse_fs;
+            ent.masked_internal_stops = stops;
             if (stops > 0 || macse_fs > 0) {
                 if (stops > 0) aligned_stop_failures++;
                 if (settings.keep_pseudogenes) {
@@ -2925,6 +2990,22 @@ public:
                         tid = it_l->second;
                     }
                 }
+                if (tid == static_cast<size_t>(INVALID_INDEX) && !nd.model_tag.empty() &&
+                    clean_name.size() >= 2 && clean_name.back() == '_') {
+                    std::string trimmed = clean_name.substr(0, clean_name.size() - 1);
+                    auto it_t = res.initial_alignment.taxon_to_index.find(trimmed);
+                    if (it_t != res.initial_alignment.taxon_to_index.end()) {
+                        tid = it_t->second;
+                    } else {
+                        std::string trimmed_low = trimmed;
+                        std::transform(trimmed_low.begin(), trimmed_low.end(), trimmed_low.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        auto it_tl = res.initial_alignment.lower_taxon_to_index.find(trimmed_low);
+                        if (it_tl != res.initial_alignment.lower_taxon_to_index.end()) {
+                            tid = it_tl->second;
+                        }
+                    }
+                }
                 if (tid != static_cast<size_t>(INVALID_INDEX) && tid < res.initial_alignment.num_taxa && !taxon_matched[tid]) {
                     taxon_matched[tid] = true;
                     matched_tree_leaf_names.push_back(nd.name);
@@ -2937,7 +3018,7 @@ public:
                     matched_tree_leaf_names.end()) {
                     continue;
                 }
-                size_t tid = LikelihoodEngine::find_taxon_index(res.initial_alignment, nd.name);
+                size_t tid = LikelihoodEngine::find_taxon_index(res.initial_alignment, nd.name, !nd.model_tag.empty());
                 if (tid == static_cast<size_t>(INVALID_INDEX) || tid >= res.initial_alignment.num_taxa || taxon_matched[tid]) {
                     unmatched_leaves.push_back(nd.name);
                 } else {
@@ -3032,7 +3113,11 @@ public:
             } else {
                 res.site_homology_posteriors.assign(res.map_alignment.num_codons, 1.0);
             }
+            if (input_aln.taxon_site_posteriors.size() == res.map_alignment.num_taxa) {
+                res.taxon_site_posteriors = input_aln.taxon_site_posteriors;
+            }
             res.map_alignment.site_homology_posteriors = res.site_homology_posteriors;
+            res.map_alignment.taxon_site_posteriors = res.taxon_site_posteriors;
             res.map_alignment.hierarchical_meta = input_aln.hierarchical_meta;
             res.stage1_mg94_log_l = res.initial_mg94_log_l;
             res.stage2_mg94_log_l = res.initial_mg94_log_l;
@@ -3048,8 +3133,11 @@ public:
                 res.site_homology_posteriors,
                 window_taxon_results,
                 &cached_ohm,
-                &cached_ohm_valid
+                &cached_ohm_valid,
+                &res.taxon_site_posteriors
             );
+            res.map_alignment.site_homology_posteriors = res.site_homology_posteriors;
+            res.map_alignment.taxon_site_posteriors = res.taxon_site_posteriors;
 
             for (const auto& w : res.windows) {
                 res.total_taxa_realigned += w.num_taxa_realigned;
@@ -3093,8 +3181,10 @@ public:
                 res.windows,
                 settings,
                 &cached_ohm,
-                &cached_ohm_valid
+                &cached_ohm_valid,
+                &res.taxon_site_posteriors
             );
+            res.map_alignment.taxon_site_posteriors = res.taxon_site_posteriors;
             res.total_coupled_moves_accepted = res.coupled_moves.size();
 
             if (res.total_coupled_moves_accepted > 0) {
@@ -3204,6 +3294,7 @@ public:
             res.poa_dot = std::move(dot_str);
 
             res.map_alignment.site_homology_posteriors = res.site_homology_posteriors;
+            res.map_alignment.taxon_site_posteriors = res.taxon_site_posteriors;
             res.map_alignment.poa_gfa = res.poa_gfa;
             res.window_taxon_results = std::move(window_taxon_results);
 
@@ -3934,7 +4025,13 @@ public:
         const bool use_subquadratic_taxa = (N > settings.subquadratic_taxon_threshold);
         LandmarkKmerGraph lm_graph;
         if (use_subquadratic_taxa) {
-            lm_graph = LandmarkKmerGraph::build(taxon_codons, *gcode, 8);
+            std::vector<size_t> t_lens;
+            t_lens.reserve(taxon_codons.size());
+            for (const auto& tc : taxon_codons) t_lens.push_back(tc.size());
+            std::sort(t_lens.begin(), t_lens.end());
+            size_t med_tc = t_lens.empty() ? 0 : t_lens[t_lens.size() / 2];
+            size_t eff_k_aa = std::clamp<size_t>(med_tc / 3, 2, 8);
+            lm_graph = LandmarkKmerGraph::build(taxon_codons, *gcode, eff_k_aa);
         }
 
         Matrix D_syn  = Matrix::Zero(N, N);
@@ -4710,12 +4807,66 @@ public:
             }
             Scalar core_frac = (C_total > 0) ? (static_cast<Scalar>(core_cols) / static_cast<Scalar>(C_total)) : 0.0;
 
-            if (expansion > settings.max_msa_expansion_ratio || core_frac < 0.25) {
+            bool verified_tandem_duplication = false;
+            if (expansion > settings.max_msa_expansion_ratio && expansion <= 3.2 && core_frac >= 0.25 && med_len >= 25) {
+                size_t ref_idx = 0;
+                size_t best_diff = std::numeric_limits<size_t>::max();
+                for (size_t t = 0; t < N; ++t) {
+                    size_t lt = taxon_codons[t].size();
+                    size_t d = (lt > med_len) ? (lt - med_len) : (med_len - lt);
+                    if (d < best_diff) {
+                        best_diff = d;
+                        ref_idx = t;
+                    }
+                }
+                const auto& ref_short = taxon_codons[ref_idx];
+                const GeneticCode& gcode_t = *(gcode ? gcode : GeneticCode::universal());
+                const Scalar min_tandem_id = std::max<Scalar>(0.24, settings.min_edge_aa_identity + 0.06);
+                std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
+                std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
+                size_t long_count = 0;
+                bool all_long_tandem = true;
+                for (size_t t = 0; t < N; ++t) {
+                    const size_t lt = taxon_codons[t].size();
+                    if (static_cast<double>(lt) < 1.70 * static_cast<double>(med_len)) continue;
+                    long_count++;
+                    const size_t mid = lt / 2;
+                    std::vector<int8_t> n_half(taxon_codons[t].begin(), taxon_codons[t].begin() + static_cast<ptrdiff_t>(mid));
+                    std::vector<int8_t> c_half(taxon_codons[t].begin() + static_cast<ptrdiff_t>(mid), taxon_codons[t].end());
+                    auto [dp_n, id_n] = run_semiglobal_banded_dp_pair(
+                        n_half, ref_short, gcode_t, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                    auto [dp_c, id_c] = run_semiglobal_banded_dp_pair(
+                        c_half, ref_short, gcode_t, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                    (void)dp_n; (void)dp_c;
+                    if (id_n < min_tandem_id || id_c < min_tandem_id) {
+                        all_long_tandem = false;
+                        break;
+                    }
+                }
+                if (long_count > 0 && all_long_tandem) {
+                    verified_tandem_duplication = true;
+                    if (!settings.quiet) {
+                        std::ostringstream note;
+                        note << "      Note: Gate 4 admitted " << std::fixed << std::setprecision(2) << expansion
+                             << "x MSA expansion due to verified self-homologous tandem domain duplication ("
+                             << long_count << " taxon/taxa).\n";
+                        std::cout << Console::info(note.str()) << std::flush;
+                    }
+                }
+            }
+
+            const Scalar eff_core_floor = (med_len < 25)
+                ? std::max<Scalar>(0.10, 0.25 * static_cast<Scalar>(med_len) / 25.0)
+                : Scalar(0.25);
+            const Scalar eff_max_expansion = (med_len < 25)
+                ? std::max<Scalar>(settings.max_msa_expansion_ratio, Scalar(3.5))
+                : settings.max_msa_expansion_ratio;
+            if ((expansion > eff_max_expansion && !verified_tandem_duplication) || core_frac < eff_core_floor) {
                 std::ostringstream err;
                 err << "Gate 4 (Post-Transducer Alignment Collapse Gate): Assembled codon alignment failed homology quality checks "
                     << "(assembled columns = " << C_total << " vs median input length = " << med_len
                     << " codons, expansion ratio = " << std::fixed << std::setprecision(2) << expansion
-                    << "x [max allowed: " << settings.max_msa_expansion_ratio << "x], core column fraction = "
+                    << "x [max allowed: " << eff_max_expansion << "x], core column fraction = "
                     << (core_frac * 100.0) << "%). Input sequences lack colinear codon homology."
                     << " Hint: If homologous sequences undergo genuine domain duplications or large indels, re-run with '--max-expansion <ratio>' (e.g., '--max-expansion 4.0').";
                 throw std::runtime_error(err.str());
@@ -4964,6 +5115,25 @@ public:
             return hits;
         };
 
+        // Wave 4E-3: Adaptive minimum sense codons for genuine short uORF cohorts (4..14 codons)
+        size_t eff_min_codons = settings.min_sense_codons;
+        {
+            std::vector<size_t> raw_nt_lens;
+            raw_nt_lens.reserve(raw_seqs.size());
+            for (const auto& sq : raw_seqs) {
+                size_t cnt = 0;
+                for (char ch : sq.raw_seq) {
+                    if (!std::isspace(static_cast<unsigned char>(ch)) && ch != '-') cnt++;
+                }
+                raw_nt_lens.push_back(cnt);
+            }
+            std::sort(raw_nt_lens.begin(), raw_nt_lens.end());
+            const size_t med_raw_nt = raw_nt_lens.empty() ? 0 : raw_nt_lens[raw_nt_lens.size() / 2];
+            if (med_raw_nt >= 12 && med_raw_nt < settings.min_sense_codons * 3) {
+                eff_min_codons = std::max<size_t>(4, med_raw_nt / 6);
+            }
+        }
+
         for (size_t t = 0; t < raw_seqs.size(); ++t) {
             std::string clean_raw;
             clean_raw.reserve(raw_seqs[t].raw_seq.size());
@@ -5015,13 +5185,13 @@ public:
             ct.name = raw_seqs[t].name;
             ct.raw_nt = std::move(ungapped);
 
-            if (ct.raw_nt.size() < settings.min_sense_codons * 3) {
+            if (ct.raw_nt.size() < eff_min_codons * 3) {
                 ent.status = "Quarantined";
-                ent.reason = "Sequence too short (< " + std::to_string(settings.min_sense_codons) + " codons)";
+                ent.reason = "Sequence too short (< " + std::to_string(eff_min_codons) + " codons)";
                 continue;
             }
             const double max_ambig_frac = settings.keep_pseudogenes ? 0.85 : 0.20;
-            if ((ct.raw_nt.size() - n_ambig) < settings.min_sense_codons * 3 ||
+            if ((ct.raw_nt.size() - n_ambig) < eff_min_codons * 3 ||
                 static_cast<double>(n_ambig) / static_cast<double>(ct.raw_nt.size()) > max_ambig_frac) {
                 ent.status = "Quarantined";
                 ent.reason = std::string("Excessive ambiguous nucleotides (> ") +
@@ -5037,7 +5207,7 @@ public:
             ct.stops_frame0 = stops0;
             ct.utr_trimmed = utr_trim0;
 
-            if (stops0 == 0 && cods0.size() >= settings.min_sense_codons) {
+            if (stops0 == 0 && cods0.size() >= eff_min_codons) {
                 ct.clean_cds = std::move(cds0);
                 ct.codons = std::move(cods0);
                 ct.frame_offset = 0;
@@ -5108,7 +5278,7 @@ public:
                     // If another reading frame on the same strand also carries substantial homology (>= 10 hits and >= 25% of this frame),
                     // this sequence contains a mid-gene frameshift rather than a pure 5' reading-frame offset!
                     if (!cohort_aa3mer_seq_counts.empty() && other_hits >= 10 && other_hits * 4 >= frame_hits[off]) continue;
-                    if (frame_stops[off] == 0 && frame_cods[off].size() >= settings.min_sense_codons) {
+                    if (frame_stops[off] == 0 && frame_cods[off].size() >= eff_min_codons) {
                         size_t min_rescue_hits = std::max<size_t>(8, frame_cods[off].size() / 8);
                         size_t hits = frame_hits[off];
                         bool st_atg = (frame_cds[off].size() >= 3 && frame_cds[off].substr(0, 3) == "ATG");
@@ -5161,7 +5331,7 @@ public:
                     PseudogeneRescueCandidate cand;
                     cand.rc = rc_flag;
                     const size_t N = src.size();
-                    if (N < settings.min_sense_codons * 3) return cand;
+                    if (N < eff_min_codons * 3) return cand;
 
                     std::vector<double> dp(N + 1, -1e18);
                     std::vector<int32_t> prev_p(N + 1, -1);
@@ -5287,7 +5457,7 @@ public:
                         }
                     }
 
-                    if (cand.sense_codons < settings.min_sense_codons) return cand;
+                    if (cand.sense_codons < eff_min_codons) return cand;
                     cand.cohort_hits = count_other_cohort_3mers(cand.codons, self_ptr);
                     if (rc_flag) {
                         size_t min_rc_hits = std::max<size_t>(6, cand.sense_codons / 10);
@@ -5317,6 +5487,8 @@ public:
                     ent.frame_offset = best_cand.init_frame;
                     ent.reverse_complemented = best_cand.rc;
                     ent.codon_length = ct.codons.size();
+                    ent.repaired_frameshifts = best_cand.fs_repairs;
+                    ent.masked_internal_stops = best_cand.masked_stops;
                     std::ostringstream rs;
                     rs << "Admitted pseudogene (" << (best_cand.rc ? "rev-comp " : "fwd ")
                        << "frame +" << best_cand.init_frame;
@@ -5363,7 +5535,7 @@ public:
                 if (!alt_gc) continue;
                 size_t clean_cnt = 0;
                 for (const auto& ct : candidates) {
-                    if (ct.raw_nt.size() < settings.min_sense_codons * 3) continue;
+                    if (ct.raw_nt.size() < eff_min_codons * 3) continue;
                     size_t usable = (ct.raw_nt.size() / 3) * 3;
                     bool has_st = false;
                     for (size_t i = 0; i + 5 < usable; i += 3) {
@@ -5460,7 +5632,8 @@ public:
         }
         LandmarkKmerGraph lm_graph;
         if (use_subquadratic_gate3) {
-            lm_graph = LandmarkKmerGraph::build(cand_codons, *gcode, 8);
+            size_t eff_k_aa = std::clamp<size_t>(median_codons / 3, 2, 8);
+            lm_graph = LandmarkKmerGraph::build(cand_codons, *gcode, eff_k_aa);
         }
 
         auto eval_pair_with_decoys = [&](size_t a, size_t b,
@@ -5662,7 +5835,26 @@ public:
             }
         }
 
-        // Find connected components of the homology graph (edge exists iff Z_ab >= min_homology_z and ID_ab >= max(0.18, mu_ID + 0.04))
+        // Wave 4E-3: Scale Gate 3 homology Z-score thresholds smoothly for short uORFs (median < 40 codons),
+        // accounting for both O(sqrt(L)) signal scaling and the finite-length semi-global DP decoy excursion
+        // offset (~2.0 * (1 - sqrt(L/40))). Leaves L >= 40 100% unchanged while keeping null rejection > 4.5 sigma.
+        const Scalar short_len_scale = (median_codons < 40)
+            ? std::sqrt(static_cast<Scalar>(std::max<size_t>(4, median_codons)) / Scalar(40.0))
+            : Scalar(1.0);
+        const Scalar short_excursion_shift = (median_codons < 40)
+            ? (Scalar(2.0) * (Scalar(1.0) - short_len_scale))
+            : Scalar(0.0);
+        const Scalar eff_min_hom_z = (median_codons < 40)
+            ? std::min<Scalar>(settings.min_homology_z,
+                               std::max<Scalar>(0.90, settings.min_homology_z * short_len_scale - Scalar(0.75) * short_excursion_shift))
+            : settings.min_homology_z;
+        const Scalar eff_min_cohort_z = (median_codons < 40)
+            ? std::min<Scalar>(settings.min_cohort_median_z,
+                               std::max<Scalar>(1.15, settings.min_cohort_median_z * short_len_scale - short_excursion_shift))
+            : settings.min_cohort_median_z;
+        const Scalar eff_id_margin = (median_codons < 25) ? Scalar(0.01) : Scalar(0.04);
+
+        // Find connected components of the homology graph (edge exists iff Z_ab >= eff_min_hom_z and ID_ab >= max(min_edge_aa_identity, mu_ID + 0.04))
         std::vector<int> comp_id(M, -1);
         int num_comps = 0;
         int best_comp = -1;
@@ -5681,9 +5873,9 @@ public:
                     for (size_t v : lm_graph.sparse_adj[u]) {
                         Eigen::Index ev = static_cast<Eigen::Index>(v);
                         if (eval_mask(eu, ev) == 0) continue;
-                        Scalar min_id_edge = std::max<Scalar>(0.18, MuID_mat(eu, ev) + 0.04);
+                        Scalar min_id_edge = std::max<Scalar>(settings.min_edge_aa_identity, MuID_mat(eu, ev) + eff_id_margin);
                         if (comp_id[v] == -1 &&
-                            Z_mat(eu, ev) >= settings.min_homology_z &&
+                            Z_mat(eu, ev) >= eff_min_hom_z &&
                             ID_mat(eu, ev) >= min_id_edge) {
                             comp_id[v] = cid;
                             q.push_back(v);
@@ -5693,9 +5885,9 @@ public:
                     for (size_t v = 0; v < M; ++v) {
                         Eigen::Index ev = static_cast<Eigen::Index>(v);
                         if (eval_mask(eu, ev) == 0) continue;
-                        Scalar min_id_edge = std::max<Scalar>(0.18, MuID_mat(eu, ev) + 0.04);
+                        Scalar min_id_edge = std::max<Scalar>(settings.min_edge_aa_identity, MuID_mat(eu, ev) + eff_id_margin);
                         if (comp_id[v] == -1 &&
-                            Z_mat(eu, ev) >= settings.min_homology_z &&
+                            Z_mat(eu, ev) >= eff_min_hom_z &&
                             ID_mat(eu, ev) >= min_id_edge) {
                             comp_id[v] = cid;
                             q.push_back(v);
@@ -5732,8 +5924,8 @@ public:
                         a, best_b, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D, shuf_i, shuf_j);
                     Eigen::Index ea = static_cast<Eigen::Index>(a);
                     Eigen::Index eb = static_cast<Eigen::Index>(best_b);
-                    Scalar min_id_edge = std::max<Scalar>(0.18, MuID_mat(ea, eb) + 0.04);
-                    if (Z_mat(ea, eb) >= settings.min_homology_z && ID_mat(ea, eb) >= min_id_edge) {
+                    Scalar min_id_edge = std::max<Scalar>(settings.min_edge_aa_identity, MuID_mat(ea, eb) + eff_id_margin);
+                    if (Z_mat(ea, eb) >= eff_min_hom_z && ID_mat(ea, eb) >= min_id_edge) {
                         comp_id[a] = best_comp;
                     }
                 }
@@ -5756,6 +5948,8 @@ public:
                 report.entries[orig].status = "Quarantined";
                 report.entries[orig].frame_offset = 0;
                 report.entries[orig].reverse_complemented = false;
+                report.entries[orig].repaired_frameshifts = 0;
+                report.entries[orig].masked_internal_stops = 0;
                 std::ostringstream rs;
                 if (candidates[orig].stops_frame0 > 0) {
                     rs << "Internal premature stop codons in frame +0 (" << candidates[orig].stops_frame0
@@ -5810,14 +6004,15 @@ public:
         report.quarantined_sequences = report.total_input_sequences - report.admitted_sequences;
 
         if (settings.enforce_admission_control &&
-            (admitted_seqs.size() < 3 || report.median_pairwise_z < settings.min_cohort_median_z)) {
+            (admitted_seqs.size() < 3 || report.median_pairwise_z < eff_min_cohort_z)) {
             std::ostringstream err;
             err << "Gate 3 (Homology Admission Gate): Input sequences lack statistically significant evolutionary homology "
                 << "(largest homologous component = " << admitted_seqs.size() << " of " << report.total_input_sequences
                 << " taxa; median pairwise homology Z-score = " << std::fixed << std::setprecision(2)
-                << report.median_pairwise_z << " [minimum required: " << settings.min_cohort_median_z
+                << report.median_pairwise_z << " [minimum required: " << eff_min_cohort_z
                 << "]; median amino-acid identity = " << std::setprecision(1) << (report.median_aa_identity * 100.0)
-                << "%). Refusing to run selection inference on unalignable/unrelated sequences.";
+                << "%). Refusing to run selection inference on unalignable/unrelated sequences."
+                << " Hint: For deeply divergent homolog families (~15-28% AA identity), re-run with '--divergent' or '--min-homology-z 2.2 --min-cohort-z 2.8'.";
             throw std::runtime_error(err.str());
         }
 
@@ -5959,6 +6154,8 @@ public:
             Alignment raw_aln = Alignment::load_unfinalized(filepath);
             convert_unfinalized_alignment(raw_aln);
         }
+        std::unordered_map<std::string, std::string> ignored_hdr_tags;
+        Alignment::normalize_trailing_branch_tags(seqs, ignored_hdr_tags);
         return seqs;
     }
 

@@ -1,0 +1,383 @@
+{
+  "schema": "hyphy3_hyphaeon_gen_golden_v1",
+  "gene_id": "FOXP3",
+  "L_codons": 431,
+  "N_taxa": 64,
+  "calib": {
+    "kappa_0": 4.212237146737382,
+    "delta_2h": 0.022014396051911134,
+    "delta_3h": 0.00382314038863995,
+    "c_0": 1.001464119275021,
+    "omega_0": 0.3782026935726739,
+    "beta_0": 0.8409374999999983,
+    "c_tree": 1.0026094538495072,
+    "turnover_ratio_val": 0.9026189757935023
+  },
+  "m_max": 15.0,
+  "phi_cap_unit_vectors": {
+    "delta_E": [
+      -50.0,
+      -10.0,
+      -1.0,
+      -1e-07,
+      0.0,
+      1e-07,
+      1.0,
+      5.0,
+      15.0,
+      50.0,
+      200.0
+    ],
+    "phi_cap": [
+      2.7711109530648243e-21,
+      0.0003793224377821343,
+      0.5818991446870178,
+      0.9999999500000007,
+      1.0,
+      1.0000000500000008,
+      1.5817658709985811,
+      4.84399349418795,
+      10.612469686618882,
+      14.367394278683387,
+      14.957989648326848
+    ],
+    "log_phi_cap": [
+      -47.335038646992835,
+      -7.877123955252816,
+      -0.5414581371830819,
+      -5.000000052392009e-08,
+      0.0,
+      4.9999999476079905e-08,
+      0.4585418628169181,
+      1.5777394826238726,
+      2.3620296952488284,
+      2.664961353007166,
+      2.705245581719955
+    ]
+  },
+  "cf3x4": {
+    "pi_pos_3x4_T_C_A_G": [
+      [
+        0.16122785876442774,
+        0.3185821204338212,
+        0.23661611743232341,
+        0.2835739033694276
+      ],
+      [
+        0.24443632458449485,
+        0.3064498364407328,
+        0.25094098286994587,
+        0.19817285610482643
+      ],
+      [
+        0.13389367675590327,
+        0.3908642220552937,
+        0.14343140603962637,
+        0.33181069514917666
+      ]
+    ],
+    "pi_cf_first10": [
+      0.0054054486,
+      0.0157796582,
+      0.0057904982,
+      0.0133955964,
+      0.0067768112,
+      0.0197829585,
+      0.0072595479,
+      0.0167940601,
+      0.0055492922,
+      0.0161995683
+    ],
+    "pi_cf_sum": 1.0,
+    "q_syn_row0_sum_offdiag": 1.114625089981073,
+    "q_nsyn_row0_sum_offdiag": 2.938141110358054
+  },
+  "k4_medoids": {
+    "medoid_indices": [
+      49,
+      1,
+      2,
+      3
+    ],
+    "medoid_taxon_names": [
+      "HLdauMad2",
+      "HLblaBrev1",
+      "HLpsaObe1",
+      "eleEdw1"
+    ],
+    "global_acl_weights": [
+      0.96985417,
+      0.00774375,
+      0.01031312,
+      0.01208896
+    ]
+  },
+  "deterministic_felsenstein_parity_at_calib_c_tree": {
+    "c_tree_fixed": 1.0026094538495072,
+    "r3_total_log_l": -18997.942066,
+    "r3_first10_site_log_l": [
+      -6.749879,
+      -12.602418,
+      -27.173469,
+      -44.536605,
+      -39.288025,
+      -34.896822,
+      -72.379626,
+      -13.675231,
+      -40.264735,
+      -107.853544
+    ],
+    "r3_last5_site_log_l": [
+      -55.749271,
+      -76.001591,
+      -83.88337,
+      -55.832037,
+      -34.561494
+    ]
+  },
+  "fitted_ladder": {
+    "Rung0_MG94_CF3x4_MultiHit": {
+      "n_params": 2,
+      "tree_total_ll": -20484.0856,
+      "tree_ll_per_codon": -47.52688,
+      "aic": 40972.171,
+      "bic": 40988.605,
+      "c_tree": 2.66846,
+      "omega_0": 0.14865
+    },
+    "Rung1_Sitewise_FEL": {
+      "n_params": 863,
+      "tree_total_ll": -18835.9709,
+      "tree_ll_per_codon": -43.70295,
+      "aic": 39397.942,
+      "bic": 46489.23,
+      "n_diversifying_p010": 4,
+      "n_purifying_p010": 309
+    },
+    "Rung2a_Dispersed_K4_ESM2": {
+      "n_params": 3,
+      "tree_total_ll": -20470.0951,
+      "tree_ll_per_codon": -47.49442,
+      "aic": 40946.19,
+      "bic": 40970.841,
+      "c_tree": 2.63682,
+      "beta_0": 0.01481,
+      "omega_2a": 0.15006
+    },
+    "Rung2b_Sitewise_ExcessFEL": {
+      "n_params": 864,
+      "tree_total_ll": -18827.8125,
+      "tree_ll_per_codon": -43.68402,
+      "aic": 39383.625,
+      "bic": 46483.13,
+      "n_diversifying_excess_p010": 4,
+      "n_purifying_excess_p010": 308
+    },
+    "Rung3_HyphAeon_Site": {
+      "n_params": 1,
+      "tree_total_ll": -18506.5557,
+      "tree_ll_per_codon": -42.93864,
+      "aic": 37015.111,
+      "bic": 37023.329,
+      "c_tree": 1.76267,
+      "n_sites_omega_e_gt_1_05": 55
+    },
+    "Rung4_HyphAeon_SparseJ": {
+      "n_params": 1,
+      "tree_total_ll": -18117.3328,
+      "tree_ll_per_codon": -42.03557,
+      "aic": 36236.666,
+      "bic": 36244.883,
+      "c_tree": 1.94669,
+      "hobolth_stone_delta_nats": 389.223,
+      "hobolth_stone_mean_ESS": 20.58,
+      "n_active_undir_edges": 1651,
+      "active_partners_per_site": 7.661,
+      "mean_rho_coupled": 0.7619,
+      "db_61L_max_error": 4.547473508864641e-13
+    }
+  },
+  "sparsej_invariants": {
+    "n_orig_undir_edges": 8715,
+    "n_pruned_cand_undir_edges": 4006,
+    "n_active_undir_edges": 1651,
+    "mean_rho_all": 0.834267,
+    "mean_rho_coupled": 0.761896,
+    "max_J_symmetry_err": 3.8859547107916725e-09,
+    "db_61L_max_err": 4.547473508864641e-13,
+    "e_wt_ref": 1170.634849
+  },
+  "top_5_epistatic_pairs": [
+    {
+      "idx_i_0based": 77,
+      "idx_j_0based": 79,
+      "codon_i_1based": 78,
+      "codon_j_1based": 80,
+      "ref_aa_i": "M",
+      "ref_aa_j": "A",
+      "seq_sep": 2,
+      "J_frobenius": 1.09029,
+      "J_ref_pair": 0.38632,
+      "esm2_contact_prob": 0.0008,
+      "aeon_coevo_z": -0.441,
+      "phylo_coevo_z": -0.002,
+      "n_branches_total": 126,
+      "n_branches_mut_i": 0,
+      "n_branches_mut_j": 5,
+      "n_same_branch_co_mut": 0,
+      "n_same_or_parent_child_co_mut": 0,
+      "branch_co_mut_fisher_p": 1.0,
+      "top_favorable_pairs": "IA(+0.47);MA(+0.39);TA(+0.34)",
+      "top_clash_pairs": "MS(-0.12);IS(-0.11)",
+      "rank": 1
+    },
+    {
+      "idx_i_0based": 253,
+      "idx_j_0based": 255,
+      "codon_i_1based": 254,
+      "codon_j_1based": 256,
+      "ref_aa_i": "S",
+      "ref_aa_j": "M",
+      "seq_sep": 2,
+      "J_frobenius": 1.05974,
+      "J_ref_pair": 0.16757,
+      "esm2_contact_prob": 0.0019,
+      "aeon_coevo_z": -0.84,
+      "phylo_coevo_z": -0.002,
+      "n_branches_total": 126,
+      "n_branches_mut_i": 8,
+      "n_branches_mut_j": 0,
+      "n_same_branch_co_mut": 0,
+      "n_same_or_parent_child_co_mut": 0,
+      "branch_co_mut_fisher_p": 1.0,
+      "top_favorable_pairs": "GI(+0.42);GM(+0.35);GT(+0.35)",
+      "top_clash_pairs": "QM(-0.20);AI(-0.16)",
+      "rank": 2
+    },
+    {
+      "idx_i_0based": 77,
+      "idx_j_0based": 78,
+      "codon_i_1based": 78,
+      "codon_j_1based": 79,
+      "ref_aa_i": "M",
+      "ref_aa_j": "V",
+      "seq_sep": 1,
+      "J_frobenius": 1.05094,
+      "J_ref_pair": 0.40053,
+      "esm2_contact_prob": 0.0084,
+      "aeon_coevo_z": -0.607,
+      "phylo_coevo_z": -0.002,
+      "n_branches_total": 126,
+      "n_branches_mut_i": 0,
+      "n_branches_mut_j": 2,
+      "n_same_branch_co_mut": 0,
+      "n_same_or_parent_child_co_mut": 0,
+      "branch_co_mut_fisher_p": 1.0,
+      "top_favorable_pairs": "IV(+0.41);MV(+0.40);TV(+0.30)",
+      "top_clash_pairs": "MI(-0.18);MT(-0.18)",
+      "rank": 3
+    },
+    {
+      "idx_i_0based": 127,
+      "idx_j_0based": 128,
+      "codon_i_1based": 128,
+      "codon_j_1based": 129,
+      "ref_aa_i": "M",
+      "ref_aa_j": "I",
+      "seq_sep": 1,
+      "J_frobenius": 1.00135,
+      "J_ref_pair": 0.3533,
+      "esm2_contact_prob": 0.0085,
+      "aeon_coevo_z": -0.476,
+      "phylo_coevo_z": -0.647,
+      "n_branches_total": 126,
+      "n_branches_mut_i": 2,
+      "n_branches_mut_j": 2,
+      "n_same_branch_co_mut": 0,
+      "n_same_or_parent_child_co_mut": 0,
+      "branch_co_mut_fisher_p": 1.0,
+      "top_favorable_pairs": "MM(+0.36);MI(+0.35);II(+0.35)",
+      "top_clash_pairs": "QI(-0.06);ML(-0.05)",
+      "rank": 4
+    },
+    {
+      "idx_i_0based": 352,
+      "idx_j_0based": 369,
+      "codon_i_1based": 353,
+      "codon_j_1based": 370,
+      "ref_aa_i": "A",
+      "ref_aa_j": "M",
+      "seq_sep": 17,
+      "J_frobenius": 0.99016,
+      "J_ref_pair": 0.2988,
+      "esm2_contact_prob": 0.067,
+      "aeon_coevo_z": 0.02,
+      "phylo_coevo_z": -0.002,
+      "n_branches_total": 126,
+      "n_branches_mut_i": 3,
+      "n_branches_mut_j": 0,
+      "n_same_branch_co_mut": 0,
+      "n_same_or_parent_child_co_mut": 0,
+      "branch_co_mut_fisher_p": 1.0,
+      "top_favorable_pairs": "AI(+0.34);AM(+0.30);AT(+0.27)",
+      "top_clash_pairs": "AH(-0.05);AQ(-0.04)",
+      "rank": 5
+    }
+  ],
+  "variant_delta_E_parity": [
+    {
+      "mutation": "M78A",
+      "depth": 1,
+      "delta_E_rung3": 5.22479,
+      "delta_E_rung4_sparsej": 1.3729,
+      "sum_single_delta_E_rung4": 1.3729,
+      "epistatic_ddE_rung4": 0.0,
+      "predicted_damage_score": -1.3729
+    },
+    {
+      "mutation": "A80V",
+      "depth": 1,
+      "delta_E_rung3": -1.78738,
+      "delta_E_rung4_sparsej": -1.94102,
+      "sum_single_delta_E_rung4": -1.94102,
+      "epistatic_ddE_rung4": 0.0,
+      "predicted_damage_score": 1.94102
+    },
+    {
+      "mutation": "M78A:A80V",
+      "depth": 2,
+      "delta_E_rung3": 3.43741,
+      "delta_E_rung4_sparsej": -0.40439,
+      "sum_single_delta_E_rung4": -0.56811,
+      "epistatic_ddE_rung4": 0.16373,
+      "predicted_damage_score": 0.40439
+    },
+    {
+      "mutation": "S254A",
+      "depth": 1,
+      "delta_E_rung3": 0.54125,
+      "delta_E_rung4_sparsej": -0.11674,
+      "sum_single_delta_E_rung4": -0.11674,
+      "epistatic_ddE_rung4": 0.0,
+      "predicted_damage_score": 0.11674
+    },
+    {
+      "mutation": "M256A",
+      "depth": 1,
+      "delta_E_rung3": 3.88229,
+      "delta_E_rung4_sparsej": 0.63524,
+      "sum_single_delta_E_rung4": 0.63524,
+      "epistatic_ddE_rung4": 0.0,
+      "predicted_damage_score": -0.63524
+    },
+    {
+      "mutation": "S254A:M256A",
+      "depth": 2,
+      "delta_E_rung3": 4.42353,
+      "delta_E_rung4_sparsej": 0.75792,
+      "sum_single_delta_E_rung4": 0.5185,
+      "epistatic_ddE_rung4": 0.23942,
+      "predicted_damage_score": -0.75792
+    }
+  ]
+}

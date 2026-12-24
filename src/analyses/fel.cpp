@@ -205,6 +205,13 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
 
         // Statistical tests
         auto summary = get_summary();
+        int inv_ds_suppressed = 0;
+        for (const auto& r : site_results) {
+            if (r.invariant_diagnostic == "invariant_ds_suppressed" ||
+                r.invariant_diagnostic == "invariant_synonymous_island") {
+                inv_ds_suppressed++;
+            }
+        }
         j["statistical_tests"]["site_level_summary"] = {
             {"method", "Fixed Effects Likelihood (FEL)"},
             {"test_statistic", "Likelihood Ratio Test (LRT)"},
@@ -217,6 +224,7 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
             {"diversifying_count", static_cast<int>(summary.positively_selected)},
             {"purifying_count", static_cast<int>(summary.negatively_selected)},
             {"neutral_count", static_cast<int>(summary.tested_sites - summary.positively_selected - summary.negatively_selected)},
+            {"invariant_ds_suppressed_count", inv_ds_suppressed},
             {"tested_branches_count", static_cast<int>(num_tested)},
             {"background_branches_count", static_cast<int>(num_background)},
             {"total_tested_tree_length", finite_or_null((conversion_factor > 0.0) ? (baseline_tested_tree_length / conversion_factor) : baseline_tested_tree_length)}
@@ -229,8 +237,9 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
         std::vector<int> col_site, col_syn, col_nonsyn, col_syn_bg, col_nonsyn_bg,
                          col_1nt, col_2nt, col_3nt;
         std::vector<double> col_alpha, col_beta, col_beta_bg, col_alpha_null,
-                            col_lrt, col_pval, col_tbl, col_surprise, col_mut_bl;
-        std::vector<std::string> col_class, col_history;
+                            col_lrt, col_pval, col_tbl, col_surprise, col_mut_bl, col_exp_ns;
+        std::vector<std::string> col_class, col_history, col_inv_diag;
+        std::vector<bool> col_inv_zero_ds, col_syn_isl;
 
         col_site.reserve(n); col_alpha.reserve(n); col_beta.reserve(n);
         if (has_bg) col_beta_bg.reserve(n);
@@ -240,6 +249,7 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
         if (has_bg) { col_syn_bg.reserve(n); col_nonsyn_bg.reserve(n); }
         col_1nt.reserve(n); col_2nt.reserve(n); col_3nt.reserve(n);
         col_surprise.reserve(n); col_mut_bl.reserve(n); col_history.reserve(n);
+        col_exp_ns.reserve(n); col_inv_zero_ds.reserve(n); col_syn_isl.reserve(n); col_inv_diag.reserve(n);
 
         for (size_t i = 0; i < n; ++i) {
             const auto& r = site_results[i];
@@ -276,6 +286,10 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
             col_surprise.push_back(r.subs.mean_surprise_bits);
             col_mut_bl.push_back(r.subs.mean_branch_length);
             col_history.push_back(has_bg ? r.subs.summary_string_partitioned : r.subs.summary_string);
+            col_exp_ns.push_back(r.expected_neutral_nonsyn);
+            col_inv_zero_ds.push_back(r.invariant_aa_zero_ds);
+            col_syn_isl.push_back(r.in_synonymous_island);
+            col_inv_diag.push_back(r.invariant_diagnostic);
         }
 
         table.add_column("site", {"integer", "Alignment codon site index (1-based)", "1-based codon position"}, col_site);
@@ -289,6 +303,10 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
         table.add_column("p_value", {"number", "Asymptotic p-value from chi^2_1 distribution"}, col_pval);
         table.add_column("total_branch_length", {"number", "Total length of tested branches contributing to inference at this site", "substitutions/site"}, col_tbl);
         table.add_column("classification", {"string", "Selection classification at threshold (diversifying, purifying, neutral)"}, col_class);
+        table.add_column("invariant_aa_zero_ds", {"boolean", "True when amino acid is invariant with alpha=0, beta=0, and zero dS contrast"}, col_inv_zero_ds);
+        table.add_column("in_synonymous_island", {"boolean", "True when site lies inside a detected synonymous constraint island"}, col_syn_isl);
+        table.add_column("expected_neutral_nonsyn", {"number", "Expected neutral nonsynonymous substitutions across tested branches", "substitutions"}, col_exp_ns);
+        table.add_column("invariant_diagnostic", {"string", "Diagnostic flag for invariant sites (none, invariant_low_depth, invariant_ds_suppressed, invariant_synonymous_island)"}, col_inv_diag);
         table.add_column("synonymous_substitutions", {"integer", "Count of synonymous substitutions on tested branches"}, col_syn);
         table.add_column("nonsynonymous_substitutions", {"integer", "Count of non-synonymous substitutions on tested branches"}, col_nonsyn);
         if (has_bg) {

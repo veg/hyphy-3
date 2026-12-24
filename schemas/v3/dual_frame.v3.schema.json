@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hyphy.org/schemas/v3/dual_frame.v3.schema.json",
+  "title": "HyPhy 3 Dual-Frame vs Cis-RNA Adjudicator Schema v3.0",
+  "type": "object",
+  "required": ["$schema", "schema_version", "analysis", "input", "frame0_baseline", "windows", "summary"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "type": "string" },
+    "analysis": {
+      "type": "object",
+      "required": ["id", "version", "base_code", "include_antisense", "frames_tested"],
+      "properties": {
+        "id": { "type": "string", "const": "dual-frame" },
+        "version": { "type": "string" },
+        "description": { "type": "string" },
+        "base_code": { "type": "string" },
+        "include_antisense": { "type": "boolean" },
+        "frames_tested": { "type": "array", "items": { "type": "string" } },
+        "min_orf_codons": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": ["alignment", "tree", "num_taxa", "num_codons"],
+      "properties": {
+        "alignment": { "type": "string" },
+        "tree": { "type": "string" },
+        "num_taxa": { "type": "integer", "minimum": 2 },
+        "num_codons": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "frame0_baseline": { "type": "object" },
+    "windows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "start_codon", "end_codon", "num_codons", "source",
+          "ll_f0", "ll_rna", "rho_rna", "lrt_rna_vs_f0",
+          "best_alt_frame", "omega_alt", "alt_stop_free_fraction",
+          "ll_stopfree", "ll_dual", "lrt_dual_vs_stopfree",
+          "delta_ll_dual_minus_rna", "delta_aicc_rna_minus_dual",
+          "dll_odd_dual_minus_rna", "dll_even_dual_minus_rna",
+          "call", "frame_fits"
+        ],
+        "properties": {
+          "start_codon": { "type": "integer", "minimum": 1 },
+          "end_codon": { "type": "integer", "minimum": 1 },
+          "num_codons": { "type": "integer", "minimum": 1 },
+          "source": { "type": "string" },
+          "ll_f0": { "type": "number" },
+          "ll_rna": { "type": "number" },
+          "rho_rna": { "type": "number" },
+          "lrt_rna_vs_f0": { "type": "number" },
+          "p_rna_vs_f0": { "type": "number" },
+          "best_alt_frame": { "type": "string" },
+          "omega_alt": { "type": "number" },
+          "alt_stop_free_fraction": { "type": "number" },
+          "ll_stopfree": { "type": "number" },
+          "ll_dual": { "type": "number" },
+          "lrt_dual_vs_stopfree": { "type": "number" },
+          "p_dual_vs_stopfree": { "type": "number" },
+          "delta_ll_dual_minus_rna": { "type": "number" },
+          "delta_aicc_rna_minus_dual": { "type": "number" },
+          "dll_odd_dual_minus_rna": { "type": "number" },
+          "dll_even_dual_minus_rna": { "type": "number" },
+          "call": { "type": "string" },
+          "frame_fits": { "type": "array" }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["num_windows", "dual_coding_windows", "cis_rna_windows", "ambiguous_windows", "runtime_seconds"],
+      "properties": {
+        "num_windows": { "type": "integer", "minimum": 0 },
+        "dual_coding_windows": { "type": "integer", "minimum": 0 },
+        "cis_rna_windows": { "type": "integer", "minimum": 0 },
+        "ambiguous_windows": { "type": "integer", "minimum": 0 },
+        "runtime_seconds": { "type": "number" }
+      }
+    },
+    "provenance": { "type": "object" }
+  }
+}

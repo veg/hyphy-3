@@ -6,6 +6,7 @@
 #include "hyphy/core/console.hpp"
 #include "hyphy/core/preferences.hpp"
 #include "hyphy/core/esm_bridge.hpp"
+#include "hyphy/core/hyphaeon_gen_bridge.hpp"
 #include "hyphy/analyses/expcm_optimizer.hpp"
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/analyses/persite_optimizer.hpp"
@@ -91,7 +92,9 @@ int run_expcm(int argc, char* argv[]) {
     bool fix_kappa = false;
     bool optimize_branch_lengths = false;
     bool use_esm = false;
+    bool use_hyphaeon_gen = false;
     ESMBridgeOptions esm_opts;
+    hyphaeon_gen::BridgeOptions hg_opts;
 
     double fdr_level = 0.05;
     double gradient_tol = 1e-6;
@@ -122,10 +125,21 @@ int run_expcm(int argc, char* argv[]) {
             } else if (arg == "--esm-model" && i + 1 < argc) {
                 use_esm = true;
                 esm_opts.model_name = argv[++i];
-            } else if (arg == "--esm-ref" && i + 1 < argc) {
+            } else if ((arg == "--esm-ref" || arg == "--ref-mode") && i + 1 < argc) {
                 esm_opts.ref_mode = argv[++i];
             } else if (arg == "--esm-device" && i + 1 < argc) {
                 esm_opts.device = argv[++i];
+                hg_opts.device = esm_opts.device;
+            } else if (arg == "--hyphaeon-gen") {
+                use_hyphaeon_gen = true;
+            } else if (arg == "--landscape" && i + 1 < argc) {
+                hg_opts.landscape_path = argv[++i];
+                use_hyphaeon_gen = true;
+            } else if (arg == "--landscape-field" && i + 1 < argc) {
+                hg_opts.field = argv[++i];
+                esm_opts.use_medoid_coupled_field = (hg_opts.field == "w_eff_medoid" || hg_opts.field == "medoid");
+            } else if (arg == "--hyphaeon-checkpoint" && i + 1 < argc) {
+                hg_opts.checkpoint_path = argv[++i];
             } else if (arg == "--esm-download") {
                 esm_opts.allow_download = true;
                 esm_opts.forbid_download = false;
@@ -167,6 +181,8 @@ int run_expcm(int argc, char* argv[]) {
                     parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));
             } else if (arg == "--verbose") {
                 verbose = true;
+            } else if (arg == "--no-html") {
+                // HTML is not emitted by expcm; accepted for CLI parity.
             } else if (arg == "--help" || arg == "-h") {
                 print_usage(argv[0]);
                 return 0;
@@ -256,14 +272,28 @@ int run_expcm(int argc, char* argv[]) {
 
     Preferences prefs;
     try {
-        if (!preferences_file.empty()) {
-            prefs = slice_priors_for_alignment(Preferences::load_auto(preferences_file), aln);
+        if (use_hyphaeon_gen) {
+            hg_opts.alignment_filepath = alignment_file;
+            hg_opts.tree_filepath = tree_file;
+            hg_opts.quiet = !verbose;
+            prefs = hyphaeon_gen::resolve_landscape_preferences(aln, &tree, hg_opts);
+            preferences_file = hg_opts.landscape_path.empty() ? "HyphAeon-Gen" : hg_opts.landscape_path;
+        } else if (!preferences_file.empty()) {
+            prefs = slice_priors_for_alignment(
+                Preferences::load_auto(preferences_file, Preferences::MIN_PREF_DEFAULT, esm_opts.use_medoid_coupled_field),
+                aln
+            );
         } else {
             esm_opts.alignment_filepath = alignment_file;
             esm_opts.quiet = !verbose;
             prefs = ESMBridge::resolve_site_priors(aln, &tree, *gcode, esm_opts);
             preferences_file = esm_opts.site_priors_path.empty()
                 ? ("ESM:" + esm_opts.model_name) : esm_opts.site_priors_path;
+        }
+        if (prefs.metadata().schema == "hyphy3_landscape_v1" && !beta_provided) {
+            beta_val = 1.0;
+            beta_provided = true;
+            fix_beta = true;
         }
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error loading preferences: ") << e.what() << "\n";

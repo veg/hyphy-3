@@ -92,8 +92,14 @@ int run_gard(int argc, char* argv[]) {
             alignment_file = argv[++i];
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             output_file = argv[++i];
-        } else if (arg == "--html" && i + 1 < argc) {
-            html_file = argv[++i];
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                html_file = argv[++i];
+            } else {
+                html_file = "__auto__";
+            }
+        } else if (arg == "--no-html") {
+            html_file.clear();
         } else if ((arg == "--mode" || arg == "-m") && i + 1 < argc) {
             run_mode = argv[++i];
             if (run_mode != "Normal" && run_mode != "Faster") {
@@ -220,6 +226,9 @@ int run_gard(int argc, char* argv[]) {
 
     if (output_file.empty()) {
         output_file = alignment_file + ".GARD.json";
+    }
+    if (html_file == "__auto__") {
+        html_file = output_file + ".html";
     }
 
     if (!quiet) {

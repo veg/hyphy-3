@@ -746,6 +746,31 @@ def test_hierarchical_squint_bindings_and_schemas():
             cd2_char = json.load(f)
         jsonschema.validate(instance=cd2_char, schema=char_schema)
         assert "hierarchical" in cd2_char
+        for k in (
+            "branches_verified_pseudogene",
+            "branches_dispersed_core_relaxation",
+            "branches_localized_assembly_alert",
+            "coevolution_pairs_total_q10",
+            "coevolution_pairs_total_q20",
+        ):
+            assert k in cd2_char["summary_counts"]
+        for k in (
+            "exchangeability_raw_p_value",
+            "rate_simes_bh_q",
+            "simes_omnibus_div_p",
+            "simes_omnibus_div_q",
+        ):
+            assert k in cd2_char["site_atlas"][0]
+        for k in (
+            "has_frame_or_stop_disruption",
+            "repaired_frameshifts",
+            "masked_internal_stops",
+            "all_descendants_frame_disrupted",
+            "constraint_anomaly_tier",
+        ):
+            assert k in cd2_char["branch_profiles"][0]
+        for k in ("repaired_frameshifts", "masked_internal_stops"):
+            assert k in cd2_char["input_admission_audit"]["taxa"][0]
         assert "horizon_bubbles" in cd2_char["hierarchical"]
         assert "frameshifts_repaired" in cd2_char["hierarchical"]
         assert "partitions_summary" in cd2_char["hierarchical"]

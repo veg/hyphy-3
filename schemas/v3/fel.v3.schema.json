@@ -213,6 +213,7 @@
             "diversifying_count": { "type": "integer" },
             "purifying_count": { "type": "integer" },
             "neutral_count": { "type": "integer" },
+            "invariant_ds_suppressed_count": { "type": "integer" },
             "tested_branches_count": { "type": "integer" },
             "background_branches_count": { "type": "integer" },
             "total_tested_tree_length": { "type": "number" }
@@ -249,6 +250,10 @@
             "total_branch_length": { "type": "array", "items": { "type": "number" } },
             "beta_background": { "type": "array", "items": { "type": "number" } },
             "classification": { "type": "array", "items": { "type": "string" } },
+            "invariant_aa_zero_ds": { "type": "array", "items": { "type": "boolean" } },
+            "in_synonymous_island": { "type": "array", "items": { "type": "boolean" } },
+            "expected_neutral_nonsyn": { "type": "array", "items": { "type": "number" } },
+            "invariant_diagnostic": { "type": "array", "items": { "type": "string" } },
             "synonymous_substitutions": { "type": "array", "items": { "type": "integer" } },
             "nonsynonymous_substitutions": { "type": "array", "items": { "type": "integer" } },
             "synonymous_substitutions_background": { "type": "array", "items": { "type": "integer" } },

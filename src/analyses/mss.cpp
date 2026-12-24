@@ -45,6 +45,9 @@ nlohmann::json MSSAnalyzer::to_json(const MSSResult& res) {
         {"BIC", finite_or_null(res.mss_bic)},
         {"parameters", res.total_parameters},
         {"sample_size", res.total_sample_size},
+        {"total_synonymous_substitutions", finite_or_null(res.total_synonymous_substitutions)},
+        {"syn_subs_per_free_class", finite_or_null(res.syn_subs_per_free_class)},
+        {"low_synonymous_power_warning", res.low_synonymous_power_warning},
         {"omnibus_test", {
             {"LRT", finite_or_null(res.omnibus_lrt)},
             {"df", res.omnibus_df},

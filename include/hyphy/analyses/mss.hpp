@@ -544,6 +544,9 @@ struct MSSResult {
     std::vector<MSSRateEstimate> rates;
     std::vector<MSSGeneFitSummary> genes;
     MSSSelectionResult selection;
+    Scalar total_synonymous_substitutions = 0.0;
+    Scalar syn_subs_per_free_class = 0.0;
+    bool low_synonymous_power_warning = false;
     double runtime_seconds = 0.0;
 };
 
@@ -1361,7 +1364,9 @@ public:
 
             LBFGSpp::LBFGSBParam<Scalar> param;
             param.m = 4;
-            param.epsilon = 1e-5;
+            param.epsilon = 1e-4;
+            param.epsilon_rel = 0.0;
+            param.max_linesearch = 30;
             param.max_iterations = std::max(10, max_iters);
             LBFGSpp::LBFGSBSolver<Scalar> solver(param);
             Scalar fx = -best_ll;
@@ -1421,7 +1426,9 @@ public:
 
         LBFGSpp::LBFGSBParam<Scalar> param;
         param.m = 5;
-        param.epsilon = 1e-5;
+        param.epsilon = 1e-4;
+        param.epsilon_rel = 0.0;
+        param.max_linesearch = 30;
         param.max_iterations = std::max(12, max_iters);
         LBFGSpp::LBFGSBSolver<Scalar> solver(param);
         Scalar fx = -best_ll;
@@ -1611,6 +1618,68 @@ public:
             best_raw_ll = ll0;
             best_pen_ll = ll0 - eval_penalty(cr0);
         }
+        const Scalar pre_opt_pen_ll = best_pen_ll;
+
+        // Cold uniform start warm-up: run a fast parallel 1D Brent profile scan across free_classes
+        // so L-BFGS-B does not stall at x = 0 (alpha_k = 1.0) on small or sparse clades.
+        if (max_cycles >= 2 && n_free_c > 0) {
+            bool all_near_one = true;
+            for (size_t k : free_classes) {
+                if (std::abs(class_rates[k] - 1.0) > 1e-4) {
+                    all_near_one = false;
+                    break;
+                }
+            }
+            if (all_near_one) {
+                std::vector<Scalar> warm_cr = class_rates;
+                int n_threads_w = LikelihoodEngine::optimal_omp_threads(n_free_c, 2, 8);
+                (void)n_threads_w;
+                #pragma omp parallel num_threads(n_threads_w) if(n_free_c > 1 && n_threads_w > 1)
+                {
+                    std::vector<GeneEigenWorkspace> thr_ws(G);
+                    std::vector<Scalar> cand = class_rates;
+                    #pragma omp for schedule(dynamic)
+                    for (size_t i = 0; i < n_free_c; ++i) {
+                        size_t k = free_classes[i];
+                        Scalar orig_k = cand[k];
+                        auto obj_k = [&](Scalar r_val) -> Scalar {
+                            cand[k] = r_val;
+                            Scalar tot = 0.0;
+                            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                                thr_ws[g_idx].update_eigen(caches[g_idx], cand, gene_omegas[g_idx], false);
+                                tot += thr_ws[g_idx].eval_log_l_only(genes[g_idx], caches[g_idx], gene_scalers[g_idx]);
+                            }
+                            return -(tot - eval_penalty(cand));
+                        };
+                        auto [best_r, best_nll] = Brent1D::minimize(obj_k, 0.10, 1.0, 6.0, 5e-3, 10);
+                        (void)best_nll;
+                        warm_cr[k] = std::clamp<Scalar>(best_r, 1e-5, (norm == MSSNormalization::NeutralRef) ? 100.0 : 1e4);
+                        cand[k] = orig_k;
+                    }
+                }
+                normalize_class_rates(warm_cr, norm, part.neutral_class_id, class_flux);
+                Scalar warm_ll = 0.0;
+                GeneEigenWorkspace ws_w;
+                for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                    ws_w.update_eigen(caches[g_idx], warm_cr, gene_omegas[g_idx], false);
+                    warm_ll += ws_w.eval_log_l_only(genes[g_idx], caches[g_idx], gene_scalers[g_idx]);
+                }
+                Scalar warm_pen_ll = warm_ll - eval_penalty(warm_cr);
+                if (std::isfinite(warm_pen_ll) && warm_pen_ll > best_pen_ll + 1e-6) {
+                    Scalar w_ref = std::max<Scalar>(warm_cr[ref_k], 1e-6);
+                    for (size_t i = 0; i < n_free_c; ++i) {
+                        size_t k = free_classes[i];
+                        Scalar ratio = (norm == MSSNormalization::NeutralRef)
+                                           ? std::clamp<Scalar>(warm_cr[k], 1e-5, 100.0)
+                                           : std::clamp<Scalar>(warm_cr[k] / w_ref, 1e-5, 1e4);
+                        x(static_cast<Eigen::Index>(i)) = std::log(ratio);
+                    }
+                    best_x = x;
+                    best_raw_ll = warm_ll;
+                    best_pen_ll = warm_pen_ll;
+                }
+            }
+        }
 
         int n_threads_g = LikelihoodEngine::optimal_omp_threads(G, 1, 8);
         (void)n_threads_g;
@@ -1747,8 +1816,11 @@ public:
 
         LBFGSpp::LBFGSBParam<Scalar> param;
         param.m = std::min<int>(8, std::max<int>(3, static_cast<int>(dim)));
-        param.epsilon = (max_cycles <= 1) ? 1e-4 : 1e-5;
-        param.epsilon_rel = (max_cycles <= 1) ? 1e-6 : 1e-7;
+        param.epsilon = (max_cycles <= 1) ? 1e-3 : 1e-4;
+        param.epsilon_rel = 0.0;
+        param.past = 2;
+        param.delta = 1e-7;
+        param.max_linesearch = 40;
         param.max_iterations = std::clamp(max_cycles * 8, 12, 80);
 
         LBFGSpp::LBFGSBSolver<Scalar> solver(param);
@@ -1765,6 +1837,46 @@ public:
         for (size_t g_idx = 0; g_idx < G; ++g_idx) {
             gene_ws[0].update_eigen(caches[g_idx], opt_cr, opt_go[g_idx], false);
             norm_ll += gene_ws[0].eval_log_l_only(genes[g_idx], caches[g_idx], opt_gs[g_idx]);
+        }
+
+        // Fallback coordinate-wise 1D Brent polish if L-BFGS-B made negligible progress on a cold/sparse clade
+        if (max_cycles >= 3 && n_free_c > 0 && (best_pen_ll - pre_opt_pen_ll) <= 1e-4) {
+            Scalar cur_pen_ll = norm_ll - eval_penalty(opt_cr);
+            for (size_t i = 0; i < n_free_c; ++i) {
+                size_t k = free_classes[i];
+                Scalar r_init = std::clamp<Scalar>(opt_cr[k], 1e-4, 50.0);
+                Scalar orig_k = opt_cr[k];
+                auto eval_coord = [&](Scalar r_val) -> Scalar {
+                    std::vector<Scalar> trial = opt_cr;
+                    trial[k] = r_val;
+                    normalize_class_rates(trial, norm, part.neutral_class_id, class_flux);
+                    Scalar tot = 0.0;
+                    for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                        gene_ws[0].update_eigen(caches[g_idx], trial, opt_go[g_idx], false);
+                        tot += gene_ws[0].eval_log_l_only(genes[g_idx], caches[g_idx], opt_gs[g_idx]);
+                    }
+                    return -(tot - eval_penalty(trial));
+                };
+                auto [cand_r, cand_nll] = Brent1D::minimize(eval_coord, 0.05, r_init, 8.0, 2e-3, 15);
+                if (std::isfinite(-cand_nll) && (-cand_nll) > cur_pen_ll + 1e-6) {
+                    opt_cr[k] = cand_r;
+                    normalize_class_rates(opt_cr, norm, part.neutral_class_id, class_flux);
+                    cur_pen_ll = -cand_nll;
+                } else {
+                    opt_cr[k] = orig_k;
+                }
+            }
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                optimize_gene_1d_or_2d(
+                    genes[g_idx], caches[g_idx], gene_ws[0], opt_cr,
+                    false, fix_omega, fix_scaler, opt_gs[g_idx], opt_go[g_idx], 15
+                );
+            }
+            norm_ll = 0.0;
+            for (size_t g_idx = 0; g_idx < G; ++g_idx) {
+                gene_ws[0].update_eigen(caches[g_idx], opt_cr, opt_go[g_idx], false);
+                norm_ll += gene_ws[0].eval_log_l_only(genes[g_idx], caches[g_idx], opt_gs[g_idx]);
+            }
         }
 
         // Single-gene 1D scaler polish if needed when !fix_omega && !fix_scaler
@@ -2387,14 +2499,16 @@ public:
                         return 0.5 * (a + b);
                     };
 
-                    // Local quadratic curvature for SE and 95% profile CI
+                    // Local quadratic curvature for SE and 95% profile CI (exact unequal-step second difference)
                     Scalar h = std::max(0.03, 0.10 * est.rate);
                     Scalar r_lo = std::max(1e-3, est.rate - h);
                     Scalar r_hi = est.rate + h;
+                    Scalar h_lo = std::max<Scalar>(1e-6, est.rate - r_lo);
+                    Scalar h_hi = std::max<Scalar>(1e-6, r_hi - est.rate);
                     Scalar ll_lo = eval_profile_at(r_lo);
                     Scalar ll_hi = eval_profile_at(r_hi);
-                    Scalar d2 = (ll_hi - 2.0 * res.mss_log_l + ll_lo) / (h * h);
-                    Scalar info = std::max(1e-2, -d2);
+                    Scalar d2 = 2.0 * (((ll_hi - res.mss_log_l) / h_hi) - ((res.mss_log_l - ll_lo) / h_lo)) / (h_hi + h_lo);
+                    Scalar info = std::max(1e-4, -d2);
                     est.std_error = 1.0 / std::sqrt(info);
 
                     if (in_settings.compute_ci) {
@@ -2498,10 +2612,15 @@ public:
             gs.baseline_tree_length = base_T;
             gs.synonymous_tree_length = mss_T * syn_frac;
             gs.nonsynonymous_tree_length = mss_T * ns_frac;
+            res.total_synonymous_substitutions += gs.synonymous_tree_length * static_cast<Scalar>(gs.num_codons);
             sum_ws.update_eigen(c, class_rates, gs.mss_omega, res.partition.is_empirical_fixed);
             gs.mss_log_l = sum_ws.eval_log_l_only(g, c, gs.tree_scaler);
             res.genes[g_idx] = std::move(gs);
         }
+        res.syn_subs_per_free_class = (extra_params > 0)
+            ? (res.total_synonymous_substitutions / static_cast<Scalar>(extra_params))
+            : res.total_synonymous_substitutions;
+        res.low_synonymous_power_warning = (extra_params > 0 && res.syn_subs_per_free_class < 3.0);
 
         // Run fast partition selector if requested
         if (in_settings.select_partition) {

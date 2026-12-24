@@ -179,6 +179,8 @@ inline std::string detect_analysis(const nlohmann::json& j) {
     if (analysis.contains("id") && analysis["id"].is_string()) {
         std::string id = detail::lower(analysis["id"].get<std::string>());
         if (id == "directional_fel" || id == "directional-fel") return "dfel";
+        if (id == "code_scan" || id == "code-scan") return "code-scan";
+        if (id == "dual_frame" || id == "dual-frame") return "dual-frame";
         return id;
     }
 
@@ -197,6 +199,11 @@ inline std::string detect_analysis(const nlohmann::json& j) {
         if (info.find("(fubar") != std::string::npos) return "fubar";
         if (start != std::string::npos && info.compare(start, 15, "directional fel") == 0) return "dfel";
         if (info.find("ohmic") != std::string::npos) return "ohmic";
+    }
+
+    if (j.contains("method") && j["method"].is_string()) {
+        std::string m = detail::lower(j["method"].get<std::string>());
+        if (m == "hyphaeon-gen" || m == "hyphaeon_gen") return "hyphaeon-gen";
     }
 
     // Legacy output without a usable info: recognize the method from its layout

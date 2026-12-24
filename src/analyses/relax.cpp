@@ -338,6 +338,67 @@ nlohmann::json RELAXResult::to_modern_json(const Tree& tree, const Alignment& al
             {"k_parameter", finite_or_null(k)},
             {"decision", decision_str}
         };
+        j["quality_audit"] = {
+            {"min_test_coverage", finite_or_null(quality_audit.min_test_coverage)},
+            {"min_reference_coverage", finite_or_null(quality_audit.min_reference_coverage)},
+            {"low_coverage_test_taxa", quality_audit.low_coverage_test_taxa},
+            {"low_coverage_reference_taxa", quality_audit.low_coverage_reference_taxa},
+            {"internal_stop_taxa", quality_audit.internal_stop_taxa},
+            {"suspect_frameshift_test_taxa", quality_audit.suspect_frameshift_test_taxa},
+            {"mirage_risk", quality_audit.mirage_risk},
+            {"warnings", quality_audit.warnings}
+        };
+        if (domain_analysis.enabled) {
+            nlohmann::json d_arr = nlohmann::json::array();
+            for (const auto& d : domain_analysis.domains) {
+                nlohmann::json r_dist = nlohmann::json::array();
+                nlohmann::json t_dist = nlohmann::json::array();
+                for (size_t c = 0; c < d.reference_distribution.omegas.size(); ++c) {
+                    r_dist.push_back({{"class", static_cast<int>(c + 1)},
+                                      {"omega", finite_or_null(d.reference_distribution.omegas[c])},
+                                      {"proportion", finite_or_null(d.reference_distribution.weights[c])}});
+                }
+                for (size_t c = 0; c < d.test_distribution.omegas.size(); ++c) {
+                    t_dist.push_back({{"class", static_cast<int>(c + 1)},
+                                      {"omega", finite_or_null(d.test_distribution.omegas[c])},
+                                      {"proportion", finite_or_null(d.test_distribution.weights[c])}});
+                }
+                d_arr.push_back({
+                    {"name", d.name},
+                    {"range_1based", d.range_1based},
+                    {"num_codons", d.num_codons},
+                    {"k_parameter", finite_or_null(d.k)},
+                    {"log_l_null", finite_or_null(d.log_l_null)},
+                    {"log_l_alt", finite_or_null(d.log_l_alt)},
+                    {"lrt", finite_or_null(d.lrt)},
+                    {"p_value", finite_or_null(d.p_value)},
+                    {"holm_p_value", finite_or_null(d.holm_p_value)},
+                    {"call", d.call},
+                    {"reference_distribution", r_dist},
+                    {"test_distribution", t_dist},
+                    {"mean_test_coverage", finite_or_null(d.mean_test_coverage)},
+                    {"mean_reference_coverage", finite_or_null(d.mean_reference_coverage)},
+                    {"test_to_ref_coverage_ratio", finite_or_null(d.test_to_ref_coverage_ratio)},
+                    {"truncation_flag", d.truncation_flag}
+                });
+            }
+            j["domain_relax"] = {
+                {"enabled", true},
+                {"omega_mode", domain_analysis.omega_mode},
+                {"num_domains", domain_analysis.num_domains},
+                {"log_l_h0_all_k1", finite_or_null(domain_analysis.log_l_h0_all_k1)},
+                {"log_l_h1_shared_k", finite_or_null(domain_analysis.log_l_h1_shared_k)},
+                {"shared_k", finite_or_null(domain_analysis.shared_k)},
+                {"log_l_h2_domain_k", finite_or_null(domain_analysis.log_l_h2_domain_k)},
+                {"shared_vs_null_lrt", finite_or_null(domain_analysis.shared_vs_null_lrt)},
+                {"shared_vs_null_p_value", finite_or_null(domain_analysis.shared_vs_null_p_value)},
+                {"heterogeneity_lrt", finite_or_null(domain_analysis.heterogeneity_lrt)},
+                {"heterogeneity_df", domain_analysis.heterogeneity_df},
+                {"heterogeneity_p_value", finite_or_null(domain_analysis.heterogeneity_p_value)},
+                {"domains_decoupled", domain_analysis.domains_decoupled},
+                {"domains", d_arr}
+            };
+        }
 
         return j;
     }

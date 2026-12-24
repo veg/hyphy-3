@@ -123,6 +123,8 @@
         "data": { "type": "object" }
       }
     },
+    "quality_audit": { "type": "object" },
+    "domain_relax": { "type": "object" },
     "hierarchical": { "type": "object" },
     "components": { "type": "array" }
   }

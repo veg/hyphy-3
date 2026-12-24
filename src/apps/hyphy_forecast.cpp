@@ -62,7 +62,7 @@ int run_forecast(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if ((arg == "--branches" || arg == "--test-branches") && i + 1 < argc) {
+        if ((arg == "--branches" || arg == "-b" || arg == "--test-branches") && i + 1 < argc) {
             settings.branches = argv[++i];
             cli.branches = settings.branches;
             continue;
@@ -145,6 +145,26 @@ int run_forecast(int argc, char* argv[]) {
     }
     for (auto& sq : ds.aln.sequences) {
         std::vector<uint64_t>{}.swap(sq.codon_masks);
+    }
+
+    if (cli.use_hyphaeon_gen || !cli.landscape_file.empty()) {
+        settings.landscape_field = cli.landscape_field;
+        if (settings.landscape_field == "w_r3" && cli.landscape_field == "w_r3") {
+            // Keep default coupled_focal in Forecast unless user explicitly passed w_eff_medoid/w_r4_unary
+            bool explicit_field = false;
+            for (int k = 1; k < argc; ++k) {
+                if (std::string(argv[k]) == "--landscape-field") { explicit_field = true; break; }
+            }
+            if (!explicit_field) settings.landscape_field = "coupled_focal";
+        }
+        try {
+            settings.landscape_priors = hyphaeon_gen::resolve_landscape(
+                ds.aln, &ds.tree, make_hyphaeon_bridge_options(cli)
+            );
+        } catch (const std::exception& e) {
+            std::cerr << Console::danger("Error resolving HyphAeon-Gen landscape: ") << e.what() << "\n";
+            return 1;
+        }
     }
 
     std::cout << "\n" << Console::bold("Configuration:") << "\n"

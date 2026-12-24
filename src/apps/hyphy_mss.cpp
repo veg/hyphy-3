@@ -375,6 +375,16 @@ int run_mss(int argc, char* argv[]) {
         {"Total Execution Time", time_ss.str()}
     }, verdict, is_sig);
 
+    if (res.low_synonymous_power_warning) {
+        std::ostringstream w_ss;
+        w_ss << "Warning: Low synonymous substitution depth ("
+             << std::fixed << std::setprecision(1) << res.total_synonymous_substitutions
+             << " expected synonymous subs, " << res.syn_subs_per_free_class
+             << " per free rate class). Consider a coarser model (--model SynREV or --select) instead of "
+             << res.partition.name << ".\n";
+        std::cout << Console::warning(w_ss.str());
+    }
+
     try {
         MSSAnalyzer::save_json(cli.output_file, res);
         std::cout << Console::success("✔") << " " << Console::bold("Saved MSS JSON report to: ")

@@ -16,12 +16,15 @@
 #include <regex>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 
 namespace hyphy::core {
 
 struct TreeNode {
     int32_t id = INVALID_INDEX;
     std::string name;
+    std::string support_label;
     int32_t parent_id = INVALID_INDEX;
     std::vector<int32_t> children;
     Scalar branch_length = 0.0;
@@ -460,7 +463,10 @@ public:
             } else {
                 name = str;
             }
-            if (name.size() >= 2 && ((name.front() == '\'' && name.back() == '\'') || (name.front() == '"' && name.back() == '"'))) {
+            const bool was_quoted = (name.size() >= 2 &&
+                ((name.front() == '\'' && name.back() == '\'') ||
+                 (name.front() == '"' && name.back() == '"')));
+            if (was_quoted) {
                 char q = name.front();
                 std::string inner = name.substr(1, name.size() - 2);
                 if (q == '\'') {
@@ -478,6 +484,31 @@ public:
                 } else {
                     name = std::move(inner);
                 }
+            }
+            auto is_numeric_support_label = [](const std::string& s) -> bool {
+                if (s.empty()) return false;
+                size_t start = 0;
+                while (start <= s.size()) {
+                    size_t slash = s.find('/', start);
+                    std::string part = (slash == std::string::npos)
+                        ? s.substr(start)
+                        : s.substr(start, slash - start);
+                    if (part.empty() || std::isspace(static_cast<unsigned char>(part.front()))) {
+                        return false;
+                    }
+                    char* end = nullptr;
+                    double v = std::strtod(part.c_str(), &end);
+                    if (end != part.c_str() + part.size() || !std::isfinite(v)) {
+                        return false;
+                    }
+                    if (slash == std::string::npos) break;
+                    start = slash + 1;
+                }
+                return true;
+            };
+            if (!tree.nodes[target_node].is_leaf && !was_quoted && is_numeric_support_label(name)) {
+                tree.nodes[target_node].support_label = name;
+                name.clear();
             }
             tree.nodes[target_node].name = name;
             tree.nodes[target_node].branch_length = length;

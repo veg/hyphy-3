@@ -43,16 +43,25 @@ static void print_characterize_usage(const char* prog) {
               << "  " << Console::brand("--out-poa") << " <file>             Path to write Partial Order Alignment (POA) graph in GFAv1\n"
               << "  " << Console::brand("--out-tree") << " <file>            Path to write co-estimated (and labeled) Newick tree\n\n"
               << Console::bold("Parameters:") << "\n"
-              << "  " << Console::brand("--code") << " <name>                Genetic code (default: Universal)\n"
+              << "  " << Console::brand("--code") << " <name>                Genetic code (default: Universal; supports BASE+CODON=AA)\n"
+              << "  " << Console::brand("--auto-code") << "                  Auto-switch genetic code if Stage-0 64-codon audit detects dBIC >= 20\n"
+              << "  " << Console::brand("--custom-code") << " <spec>         Override codon assignments (e.g. TAG=E,TGA=W)\n"
+              << "  " << Console::brand("--domains") << " <spec|file>        Explicit domain partition for clade RELAX (e.g. N:1-80,C:81-160)\n"
+              << "  " << Console::brand("--antisense") << "                  Include antisense frames (-0/-1/-2) in synonymous-island adjudication\n"
               << "  " << Console::brand("--pvalue, -p") << " <float>         Per-test significance threshold (default: 0.10)\n"
               << "  " << Console::brand("--fdr") << " <float>                Benjamini-Hochberg / Simes FDR q-value threshold (default: 0.10)\n"
               << "  " << Console::brand("--branches, -b") << " <spec>        Foreground tag or tip list/file for RELAX/Contrast-FEL (default: BIC-gated auto)\n"
               << "  " << Console::brand("--labels") << " <csv|tsv>           2-column taxon,group label map file for multi-group RELAX/Contrast-FEL\n"
               << "  " << Console::brand("--internal-nodes") << " <strategy>  Internal branch labeling: All, Parsimony, MRCA, Paraphyletic, Only, or None (default: All)\n"
               << "  " << Console::brand("--coevolution") << "                Opt-in Tier 3 screen for epistatic co-substituting site pairs\n"
+              << "  " << Console::brand("--max-coev-pairs") << " <int>       Max coevolution pairs in JSON (default: 25, 0 = uncapped)\n"
               << "  " << Console::brand("--keep-pseudogenes") << "           Admit pseudogenized sequences (repair frameshifts & mask premature stops to NNN)\n"
               << "  " << Console::brand("--max-expansion") << " <float>      Maximum MSA length expansion ratio for Gate 4 (default: 2.0)\n"
+              << "  " << Console::brand("--min-homology-z") << " <float>     Gate 3 minimum pairwise homology Z-score (default: 3.5)\n"
+              << "  " << Console::brand("--min-cohort-z") << " <float>       Gate 3 minimum cohort median Z-score (default: 4.5)\n"
+              << "  " << Console::brand("--divergent") << "                  Relaxed Gate 3/4 preset for deep homologs (Z>=2.2, median>=2.8, ID>=12%)\n"
               << "  " << Console::brand("--no-spr") << "                     Disable coupled SPR + indel search\n"
+              << "  " << Console::brand("--spr") << "                        Force coupled SPR search even on tagged/labeled trees\n"
               << "  " << Console::brand("--threads") << " <int>              Number of OpenMP threads (0 = auto)\n"
               << "  " << Console::brand("--esm [MODEL]") << "                Add ESM-2 Selection Layer (default: esm2_t33_650M_UR50D)\n"
               << "  " << Console::brand("--site-priors") << " <json>         Use precomputed hyphy3_site_priors_v1 JSON\n"
@@ -79,6 +88,7 @@ int run_characterize(int argc, char* argv[])
     int num_threads = 0;
     bool no_html = false;
     bool html_explicit = false;
+    bool min_cohort_z_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -121,6 +131,12 @@ int run_characterize(int argc, char* argv[])
             settings.genetic_code_name = code_name;
             h_opts.code_name = code_name;
             h_opts.code_explicitly_set = true;
+        } else if (arg == "--auto-code") {
+            settings.auto_genetic_code = true;
+        } else if (arg == "--domains" && i + 1 < argc) {
+            settings.domains_spec = argv[++i];
+        } else if (arg == "--antisense") {
+            settings.include_antisense_frames = true;
         } else if ((arg == "--pvalue" || arg == "-p") && i + 1 < argc) {
             std::string val_str = argv[++i];
             try {
@@ -145,6 +161,15 @@ int run_characterize(int argc, char* argv[])
             settings.internal_nodes_mode = argv[++i];
         } else if (arg == "--coevolution") {
             settings.enable_coevolution = true;
+        } else if (arg == "--max-coev-pairs" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                settings.max_coev_pairs = static_cast<size_t>(
+                    parse_nonneg_ull("--max-coev-pairs", val_str, std::numeric_limits<size_t>::max()));
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
         } else if (arg == "--keep-pseudogenes" || arg == "--pseudogenes") {
             settings.keep_pseudogenes = true;
         } else if (arg == "--max-expansion" && i + 1 < argc) {
@@ -159,8 +184,49 @@ int run_characterize(int argc, char* argv[])
                 std::cerr << Console::danger("Error: ") << e.what() << "\n";
                 return 1;
             }
+        } else if (arg == "--min-homology-z" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--min-homology-z", val_str);
+                if (v < 0.5) {
+                    throw std::runtime_error("invalid --min-homology-z value '" + val_str + "'. Expected a finite number >= 0.5.");
+                }
+                settings.min_homology_z = static_cast<Scalar>(v);
+                if (!min_cohort_z_explicit) {
+                    settings.min_cohort_median_z = std::min<Scalar>(settings.min_cohort_median_z, static_cast<Scalar>(v + 0.5));
+                }
+                if (v < 3.5) {
+                    settings.min_edge_aa_identity = std::min<Scalar>(settings.min_edge_aa_identity, 0.12);
+                }
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
+        } else if (arg == "--min-cohort-z" && i + 1 < argc) {
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--min-cohort-z", val_str);
+                if (v < 0.5) {
+                    throw std::runtime_error("invalid --min-cohort-z value '" + val_str + "'. Expected a finite number >= 0.5.");
+                }
+                settings.min_cohort_median_z = static_cast<Scalar>(v);
+                min_cohort_z_explicit = true;
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
+        } else if (arg == "--divergent") {
+            settings.divergent_homology_mode = true;
+            settings.min_homology_z = 2.2;
+            settings.min_cohort_median_z = 2.8;
+            min_cohort_z_explicit = true;
+            settings.min_edge_aa_identity = 0.12;
+            settings.max_msa_expansion_ratio = std::max<Scalar>(settings.max_msa_expansion_ratio, 3.0);
         } else if (arg == "--no-spr") {
             settings.enable_coupled_spr = false;
+        } else if (arg == "--spr") {
+            settings.enable_coupled_spr = true;
+            settings.force_spr_on_tagged_tree = true;
         } else if (arg == "--threads" && i + 1 < argc) {
             std::string val_str = argv[++i];
             try {
@@ -273,13 +339,26 @@ int run_characterize(int argc, char* argv[])
 
     std::shared_ptr<const GeneticCode> gcode;
     try {
+        if (!h_opts.custom_code_overrides.empty()) {
+            code_name = GeneticCode::combine_code_and_overrides(code_name, h_opts.custom_code_overrides);
+            h_opts.code_name = code_name;
+            settings.genetic_code_name = code_name;
+            h_opts.custom_code_overrides.clear();
+            h_opts.code_explicitly_set = true;
+        }
         gcode = GeneticCode::from_name(code_name);
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: ") << e.what() << "\n";
         return 1;
     }
 
-    if (h_opts.esm_requested()) {
+    if (h_opts.use_hyphaeon_gen || !h_opts.landscape_file.empty()) {
+        h_opts.alignment_file = !unaligned_path.empty() ? unaligned_path : aln_path;
+        h_opts.tree_file = tree_path;
+        settings.enable_hyphaeon_gen = true;
+        settings.hyphaeon_gen_options = make_hyphaeon_bridge_options(h_opts);
+        settings.hyphaeon_gen_options.quiet = settings.quiet;
+    } else if (h_opts.esm_requested()) {
         h_opts.alignment_file = !unaligned_path.empty() ? unaligned_path : aln_path;
         settings.enable_esm = true;
         settings.esm_options = make_esm_bridge_options(h_opts);
@@ -410,7 +489,7 @@ int run_characterize(int argc, char* argv[])
 
         size_t shown = 0;
         for (const auto& s : ranked_sites) {
-            if (s.classification == "Neutral" || s.classification == "Invariant") continue;
+            if (s.classification == "Neutral" || s.classification.rfind("Invariant", 0) == 0) continue;
             if (shown >= 18) break;
             shown++;
 
@@ -495,7 +574,12 @@ int run_characterize(int argc, char* argv[])
                 s_q3_dom << "codons " << (res.synonymous_islands[i].start_codon + 1) << "-"
                          << (res.synonymous_islands[i].end_codon + 1) << " [α="
                          << std::fixed << std::setprecision(2) << res.synonymous_islands[i].mean_alpha
-                         << ", " << std::setprecision(2) << res.synonymous_islands[i].suppression_ratio << "x]";
+                         << ", " << std::setprecision(2) << res.synonymous_islands[i].suppression_ratio << "x";
+                if (!res.synonymous_islands[i].mechanism_call.empty() &&
+                    res.synonymous_islands[i].mechanism_call != "Unadjudicated") {
+                    s_q3_dom << ", " << res.synonymous_islands[i].mechanism_call;
+                }
+                s_q3_dom << "]";
             }
             s_q3_dom << ")";
         }
@@ -519,6 +603,18 @@ int run_characterize(int argc, char* argv[])
                                : res.clade_macro_regime.test_regime_label)
                         : "Homogeneous");
 
+        if (res.clade_macro_regime.domain_relax_enabled) {
+            std::ostringstream s_domr;
+            s_domr << "  │  Domain-RELAX: " << res.clade_macro_regime.domain_fits.size()
+                   << " domains (het LRT=" << std::fixed << std::setprecision(2)
+                   << res.clade_macro_regime.domain_heterogeneity_lrt
+                   << ", p=" << std::setprecision(4) << res.clade_macro_regime.domain_heterogeneity_p_value
+                   << (res.clade_macro_regime.domains_decoupled ? ", DECOUPLED" : ", shared") << ")";
+            s_q3_br << s_domr.str();
+        }
+        if (res.genetic_code_audit.conflict_detected) {
+            std::cout << Console::warning("[!] ") << res.genetic_code_audit.warning << "\n";
+        }
         s_rt << std::fixed << std::setprecision(2) << res.runtime_seconds << " s";
 
         std::vector<std::pair<std::string, std::string>> summary_items = {

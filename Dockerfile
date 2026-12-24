@@ -56,6 +56,9 @@ RUN cmake -S /src -B /build -G Ninja \
         hyphy3-esm-meme \
         hyphy3-esm-relax \
         hyphy3-esm-contrast-fel \
+        hyphy3-hyphaeon-gen \
+        hyphy3-code-scan \
+        hyphy3-dual-frame \
         hyphy3-report \
     && strip /build/hyphy3 /build/hyphy3-*
 

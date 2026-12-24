@@ -358,8 +358,9 @@ public:
     //     which is bit-identical to transition_matrix(t).cwiseMax(min_floor).col(leaf_state).
     //   - On internal/ambiguous branches, uses a thread_local SxS buffer to preserve exact entrywise non-negativity
     //     flooring before multiplying v (avoiding cancellation at t = 0 or large rate norms).
-    void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,
-                                 Vector& tmp, Vector& out, Scalar min_floor = 0.0) const {
+    template <typename VecInT, typename VecTmpT, typename VecOutT>
+    void apply_transition_to_vec(Scalar branch_length, const VecInT& v, int8_t leaf_state,
+                                 VecTmpT& tmp, VecOutT& out, Scalar min_floor = 0.0) const {
         const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
         if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
             tmp = V_pi.col(leaf_state);
@@ -591,6 +592,17 @@ struct ExpCMCodeStructure {
         int8_t aa_y = -1;
     };
 
+    struct Edge3NT {
+        int16_t x = 0;
+        int16_t y = 0;
+        std::array<int8_t, 3> from{};
+        std::array<int8_t, 3> to{};
+        std::array<int8_t, 3> pos{};
+        bool is_syn = false;
+        int8_t aa_x = -1;
+        int8_t aa_y = -1;
+    };
+
     int code_id = -1;
     int N = 0;
     std::vector<std::string> sense_codons;
@@ -599,6 +611,7 @@ struct ExpCMCodeStructure {
     std::vector<std::array<int8_t, 3>> codon_nucs;
     std::vector<Edge> edges;
     std::vector<Edge2NT> edges_2nt;
+    std::vector<Edge3NT> edges_3nt;
 
     static bool is_transition(int8_t nuc_from, int8_t nuc_to) {
         return (nuc_from == 0 && nuc_to == 2) ||
@@ -625,6 +638,8 @@ struct ExpCMCodeStructure {
         edges.reserve(static_cast<size_t>(N) * 9);
         edges_2nt.clear();
         edges_2nt.reserve(static_cast<size_t>(N) * 27);
+        edges_3nt.clear();
+        edges_3nt.reserve(static_cast<size_t>(N) * 27);
         for (int x = 0; x < N; ++x) {
             int8_t ax = codon_aa_idx[static_cast<size_t>(x)];
             for (int y = 0; y < N; ++y) {
@@ -654,6 +669,17 @@ struct ExpCMCodeStructure {
                     e2.aa_x = ax;
                     e2.aa_y = ay;
                     edges_2nt.push_back(e2);
+                } else if (diff.num_diffs == 3) {
+                    Edge3NT e3;
+                    e3.x = static_cast<int16_t>(x);
+                    e3.y = static_cast<int16_t>(y);
+                    e3.from = {diff.diff_from[0], diff.diff_from[1], diff.diff_from[2]};
+                    e3.to = {diff.diff_to[0], diff.diff_to[1], diff.diff_to[2]};
+                    e3.pos = {diff.diff_pos[0], diff.diff_pos[1], diff.diff_pos[2]};
+                    e3.is_syn = diff.synonymous;
+                    e3.aa_x = ax;
+                    e3.aa_y = ay;
+                    edges_3nt.push_back(e3);
                 }
             }
         }
@@ -1013,8 +1039,9 @@ struct ExpCMSiteEigen {
         normalize_stochastic_rows(P_out);
     }
 
-    void apply_transition_to_vec(Scalar branch_length, const Vector& v, int8_t leaf_state,
-                                 Vector& tmp, Vector& out, Scalar min_floor = 0.0) const {
+    template <typename VecInT, typename VecTmpT, typename VecOutT>
+    void apply_transition_to_vec(Scalar branch_length, const VecInT& v, int8_t leaf_state,
+                                 VecTmpT& tmp, VecOutT& out, Scalar min_floor = 0.0) const {
         const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
         if (!is_reversible) {
             Matrix61Codon P_t = matrix_exp_ss(P_fallback * branch_length).cwiseMax(eff_floor);
@@ -1041,5 +1068,313 @@ struct ExpCMSiteEigen {
         out.noalias() = P_scratch * v;
     }
 };
+
+// ---------------------------------------------------------------------------
+// HyphAeon-Gen Capped Kimura-Halpern-Bruno Link & MultiHit Neutral Matrix
+// ---------------------------------------------------------------------------
+
+inline constexpr Scalar HYPHAEON_MIN_REL_LOG_FITNESS = -70.0;
+
+/**
+ * Overflow-free 4th-order capped Kimura-Halpern-Bruno fixation factor:
+ *   phi_cap(d) / phi_cap(-d) == exp(d) everywhere, bounded for large +d.
+ */
+inline Scalar log_phi_cap(Scalar d, Scalar m_max = 15.0) {
+    const Scalar abs_d = std::abs(d);
+    const Scalar u = Scalar(0.5) * abs_d;
+    Scalar a;
+    if (u < Scalar(1e-4)) {
+        const Scalar u2 = u * u;
+        a = std::exp(-u) * (Scalar(1.0) + u2 / Scalar(6.0) + (u2 * u2) / Scalar(120.0));
+    } else if (Scalar(2.0) * u > Scalar(700.0)) {
+        a = Scalar(1.0) / (Scalar(2.0) * u);
+    } else {
+        a = -std::expm1(Scalar(-2.0) * u) / (Scalar(2.0) * u);
+    }
+    const Scalar neg_expm1_u = (u > Scalar(700.0)) ? Scalar(1.0) : -std::expm1(-u);
+    const Scalar safe_m = std::max<Scalar>(m_max, Scalar(1e-12));
+    const Scalar b = (neg_expm1_u * neg_expm1_u) / safe_m;
+    const Scalar denom_log = Scalar(0.5) * std::log(std::max<Scalar>(a * a + b * b, Scalar(1e-300)));
+    const Scalar num_log = (d >= Scalar(0.0)) ? Scalar(0.0) : d;
+    return num_log - denom_log;
+}
+
+inline Scalar phi_cap(Scalar d, Scalar m_max = 15.0) {
+    const Scalar abs_d = std::abs(d);
+    const Scalar u = Scalar(0.5) * abs_d;
+    Scalar a;
+    if (u < Scalar(1e-4)) {
+        const Scalar u2 = u * u;
+        a = std::exp(-u) * (Scalar(1.0) + u2 / Scalar(6.0) + (u2 * u2) / Scalar(120.0));
+    } else if (Scalar(2.0) * u > Scalar(700.0)) {
+        a = Scalar(1.0) / (Scalar(2.0) * u);
+    } else {
+        a = -std::expm1(Scalar(-2.0) * u) / (Scalar(2.0) * u);
+    }
+    const Scalar neg_expm1_u = (u > Scalar(700.0)) ? Scalar(1.0) : -std::expm1(-u);
+    const Scalar safe_m = std::max<Scalar>(m_max, Scalar(1e-12));
+    const Scalar b = (neg_expm1_u * neg_expm1_u) / safe_m;
+    const Scalar denom = std::sqrt(a * a + b * b);
+    if (d < Scalar(-700.0)) {
+        return std::exp(std::max<Scalar>(d - std::log(denom), Scalar(-745.0)));
+    }
+    const Scalar num = (d >= Scalar(0.0)) ? Scalar(1.0) : std::exp(d);
+    return num / denom;
+}
+
+struct HyphAeonEmpiricalCF3x4 {
+    Eigen::Matrix<Scalar, 3, 4> pi_pos_acgt = Eigen::Matrix<Scalar, 3, 4>::Zero(); // A, C, G, T
+    Eigen::Matrix<Scalar, 3, 4> pi_pos_tcag = Eigen::Matrix<Scalar, 3, 4>::Zero(); // T, C, A, G
+    std::vector<Scalar> pi_cf;
+    std::array<Scalar, 20> pi_aa{};
+};
+
+inline HyphAeonEmpiricalCF3x4 compute_hyphaeon_empirical_cf3x4_from_pos(
+    const Eigen::Matrix<Scalar, 3, 4>& raw_counts_acgt,
+    const GeneticCode& gcode
+) {
+    HyphAeonEmpiricalCF3x4 res;
+    res.pi_pos_acgt = raw_counts_acgt;
+    for (int pos = 0; pos < 3; ++pos) {
+        Scalar row_sum = res.pi_pos_acgt.row(pos).sum();
+        if (row_sum > Scalar(0.0)) {
+            res.pi_pos_acgt.row(pos) /= row_sum;
+        } else {
+            res.pi_pos_acgt.row(pos).setConstant(Scalar(0.25));
+        }
+        // ACGT: A=0, C=1, G=2, T=3 -> TCAG: T=3, C=1, A=0, G=2
+        res.pi_pos_tcag(pos, 0) = res.pi_pos_acgt(pos, 3);
+        res.pi_pos_tcag(pos, 1) = res.pi_pos_acgt(pos, 1);
+        res.pi_pos_tcag(pos, 2) = res.pi_pos_acgt(pos, 0);
+        res.pi_pos_tcag(pos, 3) = res.pi_pos_acgt(pos, 2);
+    }
+    const int S = gcode.num_sense_codons;
+    res.pi_cf.assign(static_cast<size_t>(S), Scalar(0.0));
+    Scalar cf_sum = 0.0;
+    for (int idx = 0; idx < S; ++idx) {
+        const std::string& cod = gcode.sense_codons[static_cast<size_t>(idx)];
+        int8_t n0 = char_to_nuc(cod[0]);
+        int8_t n1 = char_to_nuc(cod[1]);
+        int8_t n2 = char_to_nuc(cod[2]);
+        Scalar v = res.pi_pos_acgt(0, n0) * res.pi_pos_acgt(1, n1) * res.pi_pos_acgt(2, n2);
+        res.pi_cf[static_cast<size_t>(idx)] = v;
+        cf_sum += v;
+    }
+    if (cf_sum > Scalar(0.0)) {
+        for (Scalar& v : res.pi_cf) v /= cf_sum;
+    }
+    res.pi_aa.fill(Scalar(0.0));
+    Scalar aa_sum = 0.0;
+    for (int idx = 0; idx < S; ++idx) {
+        int8_t aa = expcm_aa_char_to_index(gcode.sense_codon_aa[static_cast<size_t>(idx)]);
+        if (aa >= 0 && aa < 20) {
+            res.pi_aa[static_cast<size_t>(aa)] += res.pi_cf[static_cast<size_t>(idx)];
+            aa_sum += res.pi_cf[static_cast<size_t>(idx)];
+        }
+    }
+    if (aa_sum > Scalar(0.0)) {
+        for (Scalar& v : res.pi_aa) v /= aa_sum;
+    }
+    return res;
+}
+
+template <typename AlnT>
+inline HyphAeonEmpiricalCF3x4 compute_hyphaeon_empirical_cf3x4_from_alignment(
+    const AlnT& aln,
+    Scalar pseudocount = Scalar(1e-3)
+) {
+    std::shared_ptr<const GeneticCode> gcode = aln.code ? aln.code : GeneticCode::universal();
+    const int S = gcode->num_sense_codons;
+    Eigen::Matrix<Scalar, 3, 4> counts_acgt = Eigen::Matrix<Scalar, 3, 4>::Constant(pseudocount);
+    std::vector<std::array<int8_t, 3>> c_nucs(static_cast<size_t>(S));
+    for (int idx = 0; idx < S; ++idx) {
+        const std::string& cod = gcode->sense_codons[static_cast<size_t>(idx)];
+        c_nucs[static_cast<size_t>(idx)] = {char_to_nuc(cod[0]), char_to_nuc(cod[1]), char_to_nuc(cod[2])};
+    }
+    for (const auto& seq : aln.sequences) {
+        for (int8_t c : seq.codons) {
+            if (c >= 0 && c < S) {
+                const auto& cn = c_nucs[static_cast<size_t>(c)];
+                counts_acgt(0, cn[0]) += Scalar(1.0);
+                counts_acgt(1, cn[1]) += Scalar(1.0);
+                counts_acgt(2, cn[2]) += Scalar(1.0);
+            }
+        }
+    }
+    return compute_hyphaeon_empirical_cf3x4_from_pos(counts_acgt, *gcode);
+}
+
+struct HyphAeonMultiHitQMut {
+    Matrix61Codon Q_mut;
+    Matrix61Codon Q_syn;
+    Matrix61Codon Q_nsyn;
+    Vector61Codon pi_cf;
+    Scalar db_err = 0.0;
+};
+
+/**
+ * Build exact reversible 1H+2H+3H neutral codon mutation matrix (expected neutral flux = 3.0)
+ * in `code_struct` codon ordering, multiplying by target-position nucleotide product.
+ */
+inline HyphAeonMultiHitQMut build_hyphaeon_multihit_qmut(
+    const ExpCMCodeStructure& code_struct,
+    const Eigen::Matrix<Scalar, 3, 4>& pi_pos_acgt,
+    const std::vector<Scalar>& pi_cf_vec,
+    Scalar kappa,
+    Scalar delta_2h = Scalar(0.02),
+    Scalar delta_3h = Scalar(0.002)
+) {
+    const int N = code_struct.N;
+    if (static_cast<int>(pi_cf_vec.size()) != N) {
+        throw std::invalid_argument("build_hyphaeon_multihit_qmut: pi_cf size mismatch");
+    }
+    HyphAeonMultiHitQMut out;
+    out.Q_mut = Matrix61Codon::Zero(N, N);
+    out.Q_syn = Matrix61Codon::Zero(N, N);
+    out.Q_nsyn = Matrix61Codon::Zero(N, N);
+    out.pi_cf = Vector61Codon::Zero(N);
+    for (int i = 0; i < N; ++i) {
+        out.pi_cf(i) = pi_cf_vec[static_cast<size_t>(i)];
+    }
+
+    const Scalar d2 = std::max<Scalar>(Scalar(0.0), delta_2h);
+    const Scalar d3 = std::max<Scalar>(Scalar(0.0), delta_3h);
+    const Scalar k1 = kappa;
+    const Scalar k2 = kappa * kappa;
+    const Scalar k3 = k2 * kappa;
+
+    for (const auto& e : code_struct.edges) {
+        const Scalar tgt = pi_pos_acgt(e.nuc_pos, e.nuc_to);
+        const Scalar kpow = e.is_ts ? k1 : Scalar(1.0);
+        out.Q_mut(e.x, e.y) = kpow * tgt;
+    }
+    if (d2 > Scalar(0.0)) {
+        for (const auto& e2 : code_struct.edges_2nt) {
+            const int n_ti = (ExpCMCodeStructure::is_transition(e2.from[0], e2.to[0]) ? 1 : 0) +
+                             (ExpCMCodeStructure::is_transition(e2.from[1], e2.to[1]) ? 1 : 0);
+            const Scalar kpow = (n_ti == 0) ? Scalar(1.0) : (n_ti == 1 ? k1 : k2);
+            const Scalar tgt = pi_pos_acgt(e2.pos[0], e2.to[0]) * pi_pos_acgt(e2.pos[1], e2.to[1]);
+            out.Q_mut(e2.x, e2.y) = d2 * kpow * tgt;
+        }
+    }
+    if (d3 > Scalar(0.0)) {
+        for (const auto& e3 : code_struct.edges_3nt) {
+            const int n_ti = (ExpCMCodeStructure::is_transition(e3.from[0], e3.to[0]) ? 1 : 0) +
+                             (ExpCMCodeStructure::is_transition(e3.from[1], e3.to[1]) ? 1 : 0) +
+                             (ExpCMCodeStructure::is_transition(e3.from[2], e3.to[2]) ? 1 : 0);
+            const Scalar kpow = (n_ti == 0) ? Scalar(1.0) : (n_ti == 1 ? k1 : (n_ti == 2 ? k2 : k3));
+            const Scalar tgt = pi_pos_acgt(e3.pos[0], e3.to[0]) *
+                               pi_pos_acgt(e3.pos[1], e3.to[1]) *
+                               pi_pos_acgt(e3.pos[2], e3.to[2]);
+            out.Q_mut(e3.x, e3.y) = d3 * kpow * tgt;
+        }
+    }
+
+    const Vector61Codon row_sums = out.Q_mut.rowwise().sum();
+    const Scalar mean_rate = out.pi_cf.dot(row_sums);
+    const Scalar scale = Scalar(3.0) / std::max<Scalar>(mean_rate, Scalar(1e-15));
+    out.Q_mut *= scale;
+
+    for (const auto& e : code_struct.edges) {
+        if (e.is_syn) out.Q_syn(e.x, e.y) = out.Q_mut(e.x, e.y);
+        else out.Q_nsyn(e.x, e.y) = out.Q_mut(e.x, e.y);
+    }
+    if (d2 > Scalar(0.0)) {
+        for (const auto& e2 : code_struct.edges_2nt) {
+            if (e2.is_syn) out.Q_syn(e2.x, e2.y) = out.Q_mut(e2.x, e2.y);
+            else out.Q_nsyn(e2.x, e2.y) = out.Q_mut(e2.x, e2.y);
+        }
+    }
+    if (d3 > Scalar(0.0)) {
+        for (const auto& e3 : code_struct.edges_3nt) {
+            if (e3.is_syn) out.Q_syn(e3.x, e3.y) = out.Q_mut(e3.x, e3.y);
+            else out.Q_nsyn(e3.x, e3.y) = out.Q_mut(e3.x, e3.y);
+        }
+    }
+
+    Scalar max_db = 0.0;
+    for (int x = 0; x < N; ++x) {
+        for (int y = x + 1; y < N; ++y) {
+            Scalar err = std::abs(out.pi_cf(x) * out.Q_mut(x, y) - out.pi_cf(y) * out.Q_mut(y, x));
+            if (err > max_db) max_db = err;
+        }
+    }
+    out.db_err = max_db;
+    return out;
+}
+
+using HyphAeonSiteEigen = ExpCMSiteEigen;
+
+/**
+ * Build sitewise reversible HyphAeon-Gen generator and eigendecomposition
+ * with soft-floor MIN_REL_LOG_FITNESS = -70.0 and NO per-site avg_rate division.
+ */
+template <typename Derived>
+inline void build_hyphaeon_site_eigen(
+    const ExpCMCodeStructure& code_struct,
+    const HyphAeonMultiHitQMut& qmut,
+    const Eigen::MatrixBase<Derived>& w_aa,
+    Scalar alpha_i,
+    Scalar omega_i,
+    Scalar m_max,
+    HyphAeonSiteEigen& out_eigen
+) {
+    const int N = code_struct.N;
+    Vector61Codon w_c(N);
+    Scalar max_w = -std::numeric_limits<Scalar>::infinity();
+    for (int x = 0; x < N; ++x) {
+        const int8_t aa = code_struct.codon_aa_idx[static_cast<size_t>(x)];
+        const Scalar wv = (aa >= 0 && aa < 20) ? static_cast<Scalar>(w_aa(aa)) : Scalar(0.0);
+        w_c(x) = wv;
+        if (wv > max_w) max_w = wv;
+    }
+    Vector61Codon w_shift(N);
+    Vector61Codon pi_site(N);
+    Scalar z_sum = 0.0;
+    for (int x = 0; x < N; ++x) {
+        const Scalar ws = std::max<Scalar>(w_c(x) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
+        w_shift(x) = ws;
+        const Scalar p = qmut.pi_cf(x) * std::exp(ws);
+        pi_site(x) = p;
+        z_sum += p;
+    }
+    if (z_sum > Scalar(0.0)) {
+        pi_site /= z_sum;
+    } else {
+        pi_site = qmut.pi_cf;
+    }
+
+    Vector61Codon sqrt_p(N);
+    Vector61Codon inv_sqrt_p(N);
+    for (int x = 0; x < N; ++x) {
+        const Scalar sp = std::sqrt(std::max<Scalar>(pi_site(x), Scalar(1e-300)));
+        sqrt_p(x) = sp;
+        inv_sqrt_p(x) = Scalar(1.0) / sp;
+    }
+
+    Matrix61Codon Q = Matrix61Codon::Zero(N, N);
+    auto add_edges = [&](const auto& edge_list, Scalar omega_scale) {
+        for (const auto& e : edge_list) {
+            if (e.is_syn) {
+                Q(e.x, e.y) = alpha_i * qmut.Q_syn(e.x, e.y);
+            } else if (omega_scale > Scalar(0.0)) {
+                const Scalar delta = w_shift(e.y) - w_shift(e.x);
+                Q(e.x, e.y) = alpha_i * omega_scale * qmut.Q_nsyn(e.x, e.y) * phi_cap(delta, m_max);
+            }
+        }
+    };
+    add_edges(code_struct.edges, omega_i);
+    if ((qmut.Q_syn.cwiseAbs().maxCoeff() > Scalar(0.0) || qmut.Q_nsyn.cwiseAbs().maxCoeff() > Scalar(0.0))) {
+        add_edges(code_struct.edges_2nt, omega_i);
+        add_edges(code_struct.edges_3nt, omega_i);
+    }
+    for (int x = 0; x < N; ++x) {
+        Q(x, x) = -Q.row(x).sum();
+    }
+
+    Matrix61Codon::Base S = sqrt_p.asDiagonal() * Q * inv_sqrt_p.asDiagonal();
+    S = Scalar(0.5) * (S + S.transpose());
+    out_eigen.decompose_symmetric(S, pi_site, sqrt_p, inv_sqrt_p);
+}
 
 } // namespace hyphy::core

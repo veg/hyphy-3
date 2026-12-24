@@ -819,56 +819,23 @@ public:
     }
 
     void prepare_branch_lengths() {
-        size_t num_nodes = tree.num_nodes();
-        is_test_branch.assign(num_nodes, true);
-        test_branch_names.clear();
-        bg_branch_names.clear();
-
-        std::unordered_set<std::string> explicit_names(
-            settings.test_branch_names.begin(),
-            settings.test_branch_names.end()
+        auto sel = tree.select_branches(
+            settings.test_branches,
+            settings.test_branch_regex,
+            settings.test_branch_names,
+            /*auto_detect_test_tags_when_all=*/true,
+            /*throw_on_empty=*/true
         );
-        std::regex b_regex;
-        bool use_regex = !settings.test_branch_regex.empty();
-        if (use_regex) {
-            b_regex = std::regex(settings.test_branch_regex);
-        }
-
-        for (size_t i = 0; i < num_nodes; ++i) {
-            const auto& node = tree.nodes[i];
-            if (node.id == tree.root_id) {
-                is_test_branch[i] = false;
-                continue;
-            }
-
-            bool is_test = true;
-            if (!explicit_names.empty()) {
-                is_test = explicit_names.count(node.name) > 0;
-            } else if (use_regex) {
-                is_test = std::regex_search(node.name, b_regex);
-            } else if (settings.test_branches == "Internal") {
-                is_test = !node.is_leaf;
-            } else if (settings.test_branches == "Leaves") {
-                is_test = node.is_leaf;
-            } else if (settings.test_branches != "All") {
-                is_test = (node.name.find(settings.test_branches) != std::string::npos);
-            }
-
-            is_test_branch[i] = is_test;
-            if (is_test) {
-                test_branch_names.push_back(node.name);
-            } else {
-                bg_branch_names.push_back(node.name);
-            }
-        }
-
-        num_tested = test_branch_names.size();
-        num_background = bg_branch_names.size();
+        is_test_branch = std::move(sel.is_selected);
+        test_branch_names = std::move(sel.selected_names);
+        bg_branch_names = std::move(sel.unselected_names);
+        num_tested = sel.num_selected;
+        num_background = sel.num_unselected;
 
         baseline_tree_length = 0.0;
         baseline_tested_tree_length = 0.0;
         baseline_bg_tree_length = 0.0;
-        for (size_t i = 0; i < num_nodes; ++i) {
+        for (size_t i = 0; i < tree.num_nodes(); ++i) {
             if (tree.nodes[i].id != tree.root_id) {
                 Scalar bl = tree.nodes[i].branch_length;
                 baseline_tree_length += bl;
@@ -913,18 +880,32 @@ public:
         gtr_log_l = gtr_res.log_likelihood;
         gtr_aicc = gtr_res.aicc;
 
-        for (const auto& node : gtr_res.tree.nodes) {
-            if (node.id != gtr_res.tree.root_id) {
-                gtr_branch_lengths[node.name] = node.branch_length;
+        if (gtr_res.tree.num_nodes() == tree.num_nodes()) {
+            for (size_t i = 0; i < tree.nodes.size(); ++i) {
+                if (tree.nodes[i].id != tree.root_id) {
+                    tree.nodes[i].branch_length = gtr_res.tree.nodes[i].branch_length;
+                }
+                if (!tree.nodes[i].name.empty()) {
+                    gtr_branch_lengths[tree.nodes[i].name] = tree.nodes[i].branch_length;
+                }
             }
-        }
+            if (gtr_res.tree.bridges.size() == tree.bridges.size()) {
+                tree.bridges = gtr_res.tree.bridges;
+            }
+        } else {
+            for (const auto& node : gtr_res.tree.nodes) {
+                if (node.id != gtr_res.tree.root_id && !node.name.empty()) {
+                    gtr_branch_lengths[node.name] = node.branch_length;
+                }
+            }
 
-        // Update tree branch lengths from GTR fit
-        for (auto& node : tree.nodes) {
-            if (node.id != tree.root_id) {
-                auto it = gtr_branch_lengths.find(node.name);
-                if (it != gtr_branch_lengths.end()) {
-                    node.branch_length = it->second;
+            // Update tree branch lengths from GTR fit
+            for (auto& node : tree.nodes) {
+                if (node.id != tree.root_id && !node.name.empty()) {
+                    auto it = gtr_branch_lengths.find(node.name);
+                    if (it != gtr_branch_lengths.end()) {
+                        node.branch_length = it->second;
+                    }
                 }
             }
         }
@@ -1058,8 +1039,15 @@ public:
             return -eval_alignment_lnl(x);
         };
 
+        // Evaluate exact nested MG94 point (lambda = 0) to guarantee G-PRIME log-L >= MG94 log-L
+        const Scalar ll_null_init = eval_alignment_lnl(init_x);
+
         // Quick optimization using Nelder-Mead Dynamic
         auto pt = NelderMeadDynamic::minimize(obj, init_x, lb, ub, 1e-3, 60);
+        if (!std::isfinite(pt.f) || -pt.f < ll_null_init) {
+            pt.x = init_x;
+            pt.f = -ll_null_init;
+        }
 
         global_fit.beta = pt.x[0];
         global_fit.alpha = 1.0;

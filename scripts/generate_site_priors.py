@@ -436,13 +436,58 @@ def compute_masked_marginals(
     return potentials, windowed
 
 
+def compute_k4_pooled_marginals(
+    medoids_payload: dict,
+    backend_tuple,
+    device_str: str,
+    batch_size: int,
+) -> Tuple[List[List[float]], bool, str]:
+    meds = medoids_payload.get("medoids", [])
+    site_weights = medoids_payload.get("site_weights", [])
+    ref_aa = medoids_payload.get("reference_sequence_aa", "")
+    if not meds or not site_weights:
+        raise ValueError("--medoids-json must contain non-empty 'medoids' and 'site_weights'")
+    n_sites = len(site_weights)
+    if not ref_aa:
+        ref_aa = meds[0]["aa_seq"]
+    accum = [[0.0] * 20 for _ in range(n_sites)]
+    w_tot = [0.0] * n_sites
+    any_windowed = False
+    for m_idx, med in enumerate(meds):
+        m_seq = med["aa_seq"].strip().upper()
+        pots_m, win_m = compute_masked_marginals(m_seq, backend_tuple, device_str, batch_size)
+        any_windowed = any_windowed or win_m
+        for s in range(min(n_sites, len(pots_m))):
+            if m_seq[s] not in ALPHABET:
+                continue
+            w = float(site_weights[s][m_idx])
+            if w <= 0.0:
+                continue
+            w_tot[s] += w
+            row_m = pots_m[s]
+            for a in range(20):
+                accum[s][a] += w * float(row_m[a])
+
+    out: List[List[float]] = []
+    for s in range(n_sites):
+        wt = w_tot[s]
+        if wt <= 0.0:
+            out.append([0.0] * 20)
+            continue
+        row = [accum[s][a] / wt for a in range(20)]
+        mu = sum(row) / 20.0
+        out.append([round(row[a] - mu, 6) for a in range(20)])
+    return out, any_windowed, ref_aa
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate ESM-2 hyphy3_site_priors_v1 JSON.")
+    ap = argparse.ArgumentParser(description="Generate hyphy3_site_priors_v1 JSON.")
     ap.add_argument("--alignment", help="Path to codon alignment (FASTA or NEXUS)")
     ap.add_argument("--output", help="Path to output site_priors_v1 JSON")
     ap.add_argument("--model", default="esm2_t33_650M_UR50D", help="ESM-2 model name")
     ap.add_argument("--ref-aa", default=None, help="Pre-reconstructed amino-acid string (gaps as '-')")
     ap.add_argument("--ref-aa-file", default=None, help="File containing pre-reconstructed reference AA string")
+    ap.add_argument("--medoids-json", default=None, help="JSON with K<=4 dispersed medoids and per-site ACL weights")
     ap.add_argument("--ref-mode", default="consensus", help="Reference mode metadata tag")
     ap.add_argument("--code", default="Universal", help="Genetic code for standalone FASTA/NEXUS translation")
     ap.add_argument("--alignment-sha256", default=None, help="Optional SHA-256 override of input alignment")
@@ -463,19 +508,26 @@ def main() -> int:
         eprint("ERROR: --alignment and --output are required unless --check is set")
         return EXIT_BAD_ARGS
 
-    ref_aa = args.ref_aa
-    if args.ref_aa_file:
-        with open(args.ref_aa_file, "r", encoding="utf-8") as fh:
-            ref_aa = "".join(fh.read().split()).upper()
-
-    if ref_aa is None:
-        names, seqs = load_codon_alignment(args.alignment)
-        ref_aa = build_reference_aa(names, seqs, args.ref_mode, args.code)
-    else:
-        ref_aa = ref_aa.strip().upper()
-
     aln_sha = args.alignment_sha256 or compute_sha256(args.alignment)
-    potentials, windowed = compute_masked_marginals(ref_aa, backend, args.device, args.batch_size)
+    if args.medoids_json:
+        with open(args.medoids_json, "r", encoding="utf-8") as mf:
+            medoids_payload = json.load(mf)
+        potentials, windowed, ref_aa = compute_k4_pooled_marginals(
+            medoids_payload, backend, args.device, args.batch_size
+        )
+    else:
+        ref_aa = args.ref_aa
+        if args.ref_aa_file:
+            with open(args.ref_aa_file, "r", encoding="utf-8") as fh:
+                ref_aa = "".join(fh.read().split()).upper()
+
+        if ref_aa is None:
+            names, seqs = load_codon_alignment(args.alignment)
+            ref_aa = build_reference_aa(names, seqs, args.ref_mode, args.code)
+        else:
+            ref_aa = ref_aa.strip().upper()
+
+        potentials, windowed = compute_masked_marginals(ref_aa, backend, args.device, args.batch_size)
 
     payload = {
         "schema": "hyphy3_site_priors_v1",

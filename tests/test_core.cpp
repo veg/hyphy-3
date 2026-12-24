@@ -321,7 +321,9 @@ END;
 
     bool found_internal_bootstrap = false;
     for (const auto& nd : edge_tree.nodes) {
-        if (!nd.is_leaf && nd.name == "1") found_internal_bootstrap = true;
+        if (!nd.is_leaf && nd.support_label == "1" && nd.name != "Canis lupus" && nd.name.rfind("Node", 0) == 0) {
+            found_internal_bootstrap = true;
+        }
     }
     CHECK(found_internal_bootstrap);
 }

@@ -11,6 +11,7 @@
 #include "hyphy/core/provenance.hpp"
 #include "hyphy/core/json_output.hpp"
 #include "hyphy/core/esm_bridge.hpp"
+#include "hyphy/core/hyphaeon_gen_bridge.hpp"
 #if __has_include("hyphy/report/viewer_assets.hpp")
 // viewer_assets.hpp is generated into the build tree by hyphy3_viewer_assets and
 // is only on the include path of targets linking hyphy3_report. html_report.hpp
@@ -48,6 +49,7 @@ struct CommonCLIOptions {
     std::string output_file;
     std::string html_file;
     std::string code_name = "Universal";
+    std::string custom_code_overrides;
     std::string branches = "All";
     std::string branch_regex;
     std::string label_map_file;
@@ -63,6 +65,11 @@ struct CommonCLIOptions {
     bool auto_align = false;
     bool keep_pseudogenes = false;
     Scalar max_msa_expansion_ratio = 2.0;
+    Scalar min_homology_z = 3.5;
+    Scalar min_cohort_median_z = 4.5;
+    bool min_cohort_z_explicit = false;
+    Scalar min_edge_aa_identity = 0.18;
+    bool divergent_homology_mode = false;
     bool use_ohmic = false;
     bool use_hyphaeon = false;
     bool full_model = true;
@@ -88,7 +95,7 @@ struct CommonCLIOptions {
     std::string partition_branches = "proportional";
     bool include_bubbles = true;
 
-    // ESM-2 protein language model site priors options
+    // ESM-2 protein language model & HyphAeon-Gen landscape options
     bool use_esm = false;
     std::string esm_model = "esm2_t33_650M_UR50D";
     std::string site_priors_file;
@@ -96,8 +103,17 @@ struct CommonCLIOptions {
     bool esm_allow_download = false;
     bool esm_forbid_download = false;
     std::string esm_device = "auto";
+    Scalar esm_beta_fixed = -1.0;
 
-    bool esm_requested() const { return use_esm || !site_priors_file.empty(); }
+    bool use_hyphaeon_gen = false;
+    std::string landscape_file;
+    std::string landscape_field = "w_r3";
+    std::string hyphaeon_checkpoint;
+    std::string depth_gate_pairs = "off";
+
+    bool esm_requested() const {
+        return use_esm || !site_priors_file.empty() || use_hyphaeon_gen || !landscape_file.empty();
+    }
 
     // Populated by parse_common_cli_arg if an invalid --json-format was supplied
     bool has_error = false;
@@ -282,6 +298,56 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         }
         return CommonArgParseStatus::Handled;
     }
+    if (arg == "--min-homology-z") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        try {
+            double v = parse_double_full("--min-homology-z", val);
+            if (v < 0.5) {
+                throw std::runtime_error("invalid --min-homology-z value '" + val + "'. Expected a finite number >= 0.5.");
+            }
+            opts.min_homology_z = static_cast<Scalar>(v);
+            if (!opts.min_cohort_z_explicit) {
+                opts.min_cohort_median_z = std::min<Scalar>(opts.min_cohort_median_z, static_cast<Scalar>(v + 0.5));
+            }
+            if (v < 3.5) {
+                opts.min_edge_aa_identity = std::min<Scalar>(opts.min_edge_aa_identity, 0.12);
+            }
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--min-cohort-z") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        try {
+            double v = parse_double_full("--min-cohort-z", val);
+            if (v < 0.5) {
+                throw std::runtime_error("invalid --min-cohort-z value '" + val + "'. Expected a finite number >= 0.5.");
+            }
+            opts.min_cohort_median_z = static_cast<Scalar>(v);
+            opts.min_cohort_z_explicit = true;
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--divergent") {
+        opts.divergent_homology_mode = true;
+        opts.min_homology_z = 2.2;
+        opts.min_cohort_median_z = 2.8;
+        opts.min_cohort_z_explicit = true;
+        opts.min_edge_aa_identity = 0.12;
+        opts.max_msa_expansion_ratio = std::max<Scalar>(opts.max_msa_expansion_ratio, 3.0);
+        return CommonArgParseStatus::Handled;
+    }
     if (arg == "--tree" || arg == "-t") {
         if (!require_value()) return CommonArgResult::Error;
         opts.tree_file = argv[++i];
@@ -322,7 +388,13 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         opts.code_explicitly_set = true;
         return CommonArgParseStatus::Handled;
     }
-    if (arg == "--branches" || arg == "--test-branches") {
+    if (arg == "--custom-code") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.custom_code_overrides = argv[++i];
+        opts.code_explicitly_set = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--branches" || arg == "-b" || arg == "--test-branches") {
         if (!require_value()) return CommonArgResult::Error;
         opts.branches = argv[++i];
         return CommonArgParseStatus::Handled;
@@ -360,6 +432,10 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         } else {
             opts.html_file = "__auto__";
         }
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--no-html") {
+        opts.html_file.clear();
         return CommonArgParseStatus::Handled;
     }
     if (arg == "--pvalue" || arg == "-p") {
@@ -564,17 +640,74 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         opts.use_esm = true;
         return CommonArgParseStatus::Handled;
     }
-    if (arg == "--esm-ref") {
+    if (arg == "--esm-ref" || arg == "--ref-mode") {
         if (!require_value()) return CommonArgResult::Error;
         std::string val = argv[++i];
-        if (val != "map_root" && val != "consensus" && val.rfind("taxon:", 0) != 0) {
+        if (val != "map_root" && val != "consensus" && val != "k4_dispersed" && val.rfind("taxon:", 0) != 0) {
             opts.has_error = true;
-            opts.error_message = "Error: invalid --esm-ref '" + val +
-                "'. Expected 'map_root', 'consensus', or 'taxon:<NAME>'.";
+            opts.error_message = "Error: invalid " + arg + " '" + val +
+                "'. Expected 'map_root', 'consensus', 'k4_dispersed', or 'taxon:<NAME>'.";
             std::cerr << Console::danger(opts.error_message) << "\n";
             return CommonArgParseStatus::Error;
         }
         opts.esm_ref_mode = val;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--hyphaeon-gen") {
+        opts.use_hyphaeon_gen = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--landscape") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.landscape_file = argv[++i];
+        opts.use_hyphaeon_gen = true;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--landscape-field") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        if (val != "w_r3" && val != "w_eff_medoid" && val != "medoid" &&
+            val != "w_r4_unary" && val != "w_esm" && val != "coupled_focal") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --landscape-field '" + val +
+                "'. Expected 'w_r3', 'w_eff_medoid', 'w_r4_unary', 'w_esm', or 'coupled_focal'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.landscape_field = val;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--hyphaeon-checkpoint") {
+        if (!require_value()) return CommonArgResult::Error;
+        opts.hyphaeon_checkpoint = argv[++i];
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--depth-gate-pairs") {
+        if (!require_value()) return CommonArgResult::Error;
+        std::string val = argv[++i];
+        std::string low = val;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low != "off" && low != "auto" && low != "on") {
+            opts.has_error = true;
+            opts.error_message = "Error: invalid --depth-gate-pairs '" + val +
+                "'. Expected 'off', 'auto', or 'on'.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.depth_gate_pairs = low;
+        return CommonArgParseStatus::Handled;
+    }
+    if (arg == "--esm-beta") {
+        if (!require_value()) return CommonArgResult::Error;
+        double v = parse_double_full("--esm-beta", argv[++i]);
+        if (v < 0.0) {
+            opts.has_error = true;
+            opts.error_message = "Error: --esm-beta must be >= 0.";
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
+        opts.esm_beta_fixed = static_cast<Scalar>(v);
         return CommonArgParseStatus::Handled;
     }
     if (arg == "--esm-download") {
@@ -612,8 +745,49 @@ inline ESMBridgeOptions make_esm_bridge_options(const CommonCLIOptions& opts) {
     bo.allow_download = opts.esm_allow_download;
     bo.forbid_download = opts.esm_forbid_download;
     bo.quiet = opts.quiet;
+    bo.use_medoid_coupled_field = (opts.landscape_field == "w_eff_medoid" || opts.landscape_field == "medoid");
     bo.alignment_filepath = opts.alignment_file;
     return bo;
+}
+
+inline hyphaeon_gen::BridgeOptions make_hyphaeon_bridge_options(const CommonCLIOptions& opts) {
+    hyphaeon_gen::BridgeOptions bo;
+    bo.landscape_path = opts.landscape_file;
+    bo.alignment_filepath = opts.alignment_file;
+    bo.tree_filepath = opts.tree_file;
+    bo.checkpoint_path = opts.hyphaeon_checkpoint;
+    bo.device = opts.esm_device;
+    bo.field = (opts.landscape_field == "coupled_focal") ? std::string{"w_eff_medoid"} : opts.landscape_field;
+    bo.depth_gate_pairs = opts.depth_gate_pairs;
+    bo.quiet = opts.quiet;
+    return bo;
+}
+
+inline Preferences resolve_cli_site_priors(
+    const Alignment& aln,
+    const Tree* tree,
+    const GeneticCode& gcode,
+    const CommonCLIOptions& opts,
+    Scalar& inout_beta_fixed,
+    LandscapePriors* out_land = nullptr
+) {
+    Preferences priors;
+    const bool from_hyphaeon = opts.use_hyphaeon_gen || !opts.landscape_file.empty();
+    if (from_hyphaeon) {
+        priors = hyphaeon_gen::resolve_landscape_preferences(
+            aln, tree, make_hyphaeon_bridge_options(opts), out_land
+        );
+    } else {
+        priors = ESMBridge::resolve_site_priors(aln, tree, gcode, make_esm_bridge_options(opts));
+    }
+    if (opts.esm_beta_fixed >= 0.0) {
+        inout_beta_fixed = opts.esm_beta_fixed;
+    } else if (inout_beta_fixed < 0.0 &&
+               (from_hyphaeon || priors.metadata().schema == "hyphy3_landscape_v1")) {
+        // Pre-calibrated HyphAeon-Gen landscapes live in evolutionary log-fitness units (beta = 1.0)
+        inout_beta_fixed = 1.0;
+    }
+    return priors;
 }
 
 inline std::string invoked_command_label(const char* prog) {
@@ -667,6 +841,11 @@ inline void finalize_common_cli_options(CommonCLIOptions& opts, const std::strin
     }
     if (opts.html_file == "__auto__" && !opts.output_file.empty()) {
         opts.html_file = opts.output_file + ".html";
+    }
+    if (!opts.custom_code_overrides.empty()) {
+        opts.code_name = GeneticCode::combine_code_and_overrides(opts.code_name, opts.custom_code_overrides);
+        opts.custom_code_overrides.clear();
+        opts.code_explicitly_set = true;
     }
 }
 

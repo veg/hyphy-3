@@ -479,5 +479,120 @@ int main() {
         std::cout << "[PASS] Direct Tip List (-b Human,Chimp,Baboon,RhMonkey) with Clade Propagation (#25)\n";
     }
 
+    // 11. Test WS3 Per-(Taxon, Site) Leaf Softening Survival & WS1 Exchangeability/Simes Invariants on ifitm3
+    {
+        std::string ifitm3_path = std::string(HYPHY3_SOURCE_DIR) + "/tests/data/unaligned_cds/mammalian_ifitm3_unaligned.fa";
+        CharacterizeSettings cs_ws3;
+        cs_ws3.quiet = true;
+        cs_ws3.enable_coupled_spr = false;
+        CharacterizeEngine eng_ws3(cs_ws3);
+        auto res_ws3 = eng_ws3.run_from_unaligned_file(ifitm3_path);
+
+        assert(res_ws3.joint_align.map_alignment.taxon_site_posteriors.size() == res_ws3.joint_align.map_alignment.num_taxa);
+        for (const auto& row : res_ws3.joint_align.map_alignment.taxon_site_posteriors) {
+            assert(row.size() == res_ws3.joint_align.map_alignment.num_codons);
+            for (Scalar pp : row) {
+                assert(pp >= 0.0 && pp <= 1.0);
+            }
+        }
+        assert(!res_ws3.site_atlas.empty());
+        for (const auto& s : res_ws3.site_atlas) {
+            assert(s.exchangeability_raw_p_value >= 0.0 && s.exchangeability_raw_p_value <= 1.0);
+            assert(s.exchangeability_p_value >= 0.0 && s.exchangeability_p_value <= 1.0);
+            assert(s.rate_simes_bh_q >= 0.0 && s.rate_simes_bh_q <= 1.0);
+            assert(s.simes_omnibus_div_p >= 0.0 && s.simes_omnibus_div_p <= 1.0);
+            assert(s.simes_omnibus_div_q >= 0.0 && s.simes_omnibus_div_q <= 1.0);
+        }
+        std::cout << "[PASS] WS3 Per-(Taxon,Site) Leaf Softening & WS1 Directional Simes / Exchangeability Fields\n";
+    }
+
+    // 12. Test WS2 3-Tier LoF Disambiguation (Verified_Pseudogene vs Localized_Core_Cluster_Suspect) & WS5 Coevolution Filtering
+    {
+        // Build 8-taxon x 90-codon strongly conserved purifying core alignment with synonymous third-position divergence
+        const size_t n_codons = 90;
+        const std::vector<std::array<const char*, 2>> syn_pairs = {
+            {"GCT", "GCC"}, {"GGT", "GGC"}, {"CTG", "CTC"}, {"GTG", "GTC"},
+            {"TTC", "TTT"}, {"AAC", "AAT"}, {"GAC", "GAT"}, {"AAG", "AAA"},
+            {"GAA", "GAG"}, {"ACC", "ACT"}, {"ATC", "ATT"}, {"CAG", "CAA"}
+        };
+        const std::vector<const char*> rad_codons = {
+            "TGG", "CGC", "ATG", "TGC", "CAC", "CCG", "TAT", "AGC",
+            "TGG", "CGC", "ATG", "TGC", "CAC", "CCG", "TAT"
+        };
+
+        std::vector<Sequence> cohort;
+        for (int t = 0; t < 6; ++t) {
+            std::string seq;
+            seq.reserve(n_codons * 3);
+            for (size_t c = 0; c < n_codons; ++c) {
+                const auto& sp = syn_pairs[c % syn_pairs.size()];
+                bool use_alt = (((t + 1) * (static_cast<int>(c) + 3)) % 5) < 2;
+                seq += sp[use_alt ? 1 : 0];
+            }
+            cohort.push_back({"taxon_" + std::to_string(t), seq, {}, {}});
+        }
+
+        // Taxon 6: "true_pseudogene" — non-homopolymer 1-bp deletion at codon 20 + premature TAA stop at codon 45 + dispersed nonsyn subs
+        std::string pseudo_seq = cohort[0].raw_seq;
+        // Inject dispersed nonsynonymous substitutions across full gene
+        for (size_t c : {5, 12, 28, 35, 52, 60, 68, 75, 82, 87}) {
+            pseudo_seq.replace(3 * c, 3, rad_codons[c % rad_codons.size()]);
+        }
+        // Premature stop at codon 45
+        pseudo_seq.replace(3 * 45, 3, "TAA");
+        // Non-homopolymer 1-bp deletion at codon 20 ('C' inside GCT or 'G' inside GGT etc., remove middle nt)
+        pseudo_seq.erase(3 * 20 + 1, 1);
+        cohort.push_back({"true_pseudogene", pseudo_seq, {}, {}});
+
+        // Taxon 7: "localized_chimera" — strictly in-frame, 0 stops, 14 radical substitutions packed in codons 10..24 (< 30 aa)
+        std::string chim_seq = cohort[1].raw_seq;
+        for (size_t c = 10; c <= 23; ++c) {
+            chim_seq.replace(3 * c, 3, rad_codons[c - 10]);
+        }
+        cohort.push_back({"localized_chimera", chim_seq, {}, {}});
+
+        CharacterizeSettings cs_lof;
+        cs_lof.keep_pseudogenes = true;
+        cs_lof.enable_coevolution = true;
+        cs_lof.max_coev_pairs = 5;
+        cs_lof.enable_coupled_spr = false;
+        cs_lof.quiet = true;
+
+        CharacterizeEngine eng_lof(cs_lof);
+        auto res_lof = eng_lof.run_from_unaligned(cohort);
+
+        const BranchEvolutionaryProfile* bp_pseudo = nullptr;
+        const BranchEvolutionaryProfile* bp_chim = nullptr;
+        for (const auto& bp : res_lof.branch_profiles) {
+            if (bp.branch_name == "true_pseudogene") bp_pseudo = &bp;
+            if (bp.branch_name == "localized_chimera") bp_chim = &bp;
+        }
+        assert(bp_pseudo != nullptr);
+        assert(bp_chim != nullptr);
+        assert(bp_pseudo->has_frame_or_stop_disruption == true);
+        if (bp_pseudo->core_nonsyn_Observed > bp_pseudo->core_nonsyn_Expected && bp_pseudo->lof_p_value <= 0.05) {
+            assert(bp_pseudo->constraint_anomaly_tier == "Verified_Pseudogene");
+            assert(bp_pseudo->lof_flagged == true);
+        }
+        assert(bp_chim->has_frame_or_stop_disruption == false);
+        assert(bp_chim->constraint_anomaly_tier == "Localized_Core_Cluster_Suspect");
+        assert(bp_chim->lof_flagged == false);
+
+        assert(res_lof.coevolution_pairs.size() <= 5);
+        for (const auto& cp : res_lof.coevolution_pairs) {
+            assert(cp.top_co_mutating_branches.find("localized_chimera") == std::string::npos);
+        }
+
+        auto j_lof = nlohmann::json::parse(CharacterizeEngine::to_json(res_lof));
+        const auto& sc = j_lof["summary_counts"];
+        assert(sc.contains("branches_verified_pseudogene"));
+        assert(sc.contains("branches_dispersed_core_relaxation"));
+        assert(sc.contains("branches_localized_assembly_alert"));
+        assert(sc.contains("coevolution_pairs_total_q10"));
+        assert(sc.contains("coevolution_pairs_total_q20"));
+        assert(sc["branches_localized_assembly_alert"].get<size_t>() >= 1);
+        std::cout << "[PASS] WS2 3-Tier LoF Disambiguation & WS5 Coevolution Exclusion + Cap\n";
+    }
+
     return 0;
 }

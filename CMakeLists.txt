@@ -406,6 +406,22 @@ if(HYPHY3_BUILD_TESTS)
     list(APPEND _hyphy3_test_targets hyphy_esm_selection_test)
     add_test(NAME ESMSelectionTest COMMAND hyphy_esm_selection_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+    add_executable(hyphy_hyphaeon_gen_test tests/hyphy_hyphaeon_gen_test.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_hyphaeon_gen_test)
+    add_test(NAME HyphaeonGenTest COMMAND hyphy_hyphaeon_gen_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_wave1_code_scan_test tests/test_wave1_and_code_scan.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_wave1_code_scan_test)
+    add_test(NAME Wave1AndCodeScanTest COMMAND hyphy_wave1_code_scan_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_wave3_audit_fixes_test tests/test_wave3_audit_fixes.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_wave3_audit_fixes_test)
+    add_test(NAME Wave3AuditFixesTests COMMAND hyphy_wave3_audit_fixes_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_wave4_extensions_test tests/test_wave4_extensions.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_wave4_extensions_test)
+    add_test(NAME Wave4ExtensionsTests COMMAND hyphy_wave4_extensions_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
     foreach(_test_tgt IN LISTS _hyphy3_test_targets)
         target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
         if(HYPHY3_PCH AND NOT "${_test_tgt}" STREQUAL "hyphy_mss_test")
@@ -472,6 +488,9 @@ add_library(hyphy3_apps STATIC
     src/apps/hyphy_joint_align.cpp
     src/apps/hyphy_characterize.cpp
     src/apps/hyphy_expcm.cpp
+    src/apps/hyphy_hyphaeon_gen.cpp
+    src/apps/hyphy_code_scan.cpp
+    src/apps/hyphy_dual_frame.cpp
     src/apps/hyphy_report.cpp
 )
 target_link_libraries(hyphy3_apps PUBLIC hyphy3_core hyphy3_report hyphy3_emitters hyphy3_expcm_opt)
@@ -519,6 +538,9 @@ set(_hyphy3_subcommands
     esm-meme:run_esm_meme
     esm-relax:run_esm_relax
     esm-contrast-fel:run_esm_contrast_fel
+    hyphaeon-gen:run_hyphaeon_gen
+    code-scan:run_code_scan
+    dual-frame:run_dual_frame
     report:run_report
 )
 set(_hyphy3_subcommand_aliases "")

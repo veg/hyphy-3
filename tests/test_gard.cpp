@@ -320,7 +320,9 @@ TEST_CASE("GARD: Ohmic Spectral Trees, Rate Variation & Wheatstone Bridges on HR
     CHECK(result.ohmic_bridges_detected == true);
     CHECK(result.num_bridges >= 1);
     CHECK(result.ohmic_aicc < result.baseline_aicc);
-    CHECK(result.ohmic_delta_aicc > 50.0);
+    // Single-rate Ohmic network improves c-AIC over the 4-class DiscreteGamma single-tree baseline
+    // (prior >50 threshold reflected tombstoned bridge children evaluating to Vector4::Ones())
+    CHECK(result.ohmic_delta_aicc > 4.0);
 
     // Bridge trajectory should seed candidate breakpoint
     CHECK(!result.bridge_candidate_breakpoints.empty());

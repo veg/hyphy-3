@@ -2951,6 +2951,11 @@ public:
 
         // 1. Explicit Ohmic network requested (--ohmic, --tree ohmic, or embeddings provided)
         if (force_ohmic || is_ohmic || !embeddings_file.empty()) {
+            if (!quiet && !tree_file.empty() && !is_auto && !is_ohmic) {
+                std::cout << Console::muted(
+                    "[Phylogeny] --ohmic specified alongside --tree '" + tree_file +
+                    "'; inferring an Ohmic Wheatstone phylogenetic network from the alignment.\n");
+            }
             return hyphy::core::OhmicNetwork::resolve_tree(
                 aln, "", true, use_hyphaeon, embeddings_file, out_net, out_source_desc
             );

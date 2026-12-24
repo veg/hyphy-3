@@ -86,13 +86,444 @@ inline Preferences slice_priors_for_alignment(const Preferences& priors, const A
 struct ESMBridgeOptions {
     std::string model_name = "esm2_t33_650M_UR50D";
     std::string site_priors_path;
-    std::string ref_mode = "map_root"; // "map_root", "consensus", or "taxon:<name>"
+    std::string ref_mode = "map_root"; // "map_root", "consensus", "k4_dispersed", or "taxon:<name>"
     std::string device = "auto";       // "auto", "cuda", "mps", "cpu"
     bool allow_download = false;
     bool forbid_download = false;
     bool quiet = false;
+    bool use_medoid_coupled_field = false;
     std::string alignment_filepath;
 };
+
+namespace hyphaeon_sel {
+
+/**
+ * Pure-C++20 RFC 7693 BLAKE2b with 8-byte digest, returned as unsigned little-endian 64-bit integer.
+ * Matches Python `int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little", signed=False)`.
+ */
+inline uint64_t blake2b_64_le(const uint8_t* data, size_t len) {
+    static constexpr uint64_t IV[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+        0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+        0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    static constexpr uint8_t SIGMA[12][16] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
+        {14,10, 4, 8, 9,15,13, 6, 1,12, 0, 2,11, 7, 5, 3},
+        {11, 8,12, 0, 5, 2,15,13,10,14, 3, 6, 7, 1, 9, 4},
+        { 7, 9, 3, 1,13,12,11,14, 2, 6, 5,10, 4, 0,15, 8},
+        { 9, 0, 5, 7, 2, 4,10,15,14, 1,11,12, 6, 8, 3,13},
+        { 2,12, 6,10, 0,11, 8, 3, 4,13, 7, 5,15,14, 1, 9},
+        {12, 5, 1,15,14,13, 4,10, 0, 7, 6, 3, 9, 2, 8,11},
+        {13,11, 7,14,12, 1, 3, 9, 5, 0,15, 4, 8, 6, 2,10},
+        { 6,15,14, 9,11, 3, 0, 8,12, 2,13, 7, 1, 4,10, 5},
+        {10, 2, 8, 4, 7, 6, 1, 5,15,11, 9,14, 3,12,13, 0},
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
+        {14,10, 4, 8, 9,15,13, 6, 1,12, 0, 2,11, 7, 5, 3}
+    };
+    auto rotr64 = [](uint64_t x, unsigned n) -> uint64_t {
+        return (x >> n) | (x << (64U - n));
+    };
+    auto load64_le = [](const uint8_t* p) -> uint64_t {
+        return static_cast<uint64_t>(p[0])
+             | (static_cast<uint64_t>(p[1]) << 8)
+             | (static_cast<uint64_t>(p[2]) << 16)
+             | (static_cast<uint64_t>(p[3]) << 24)
+             | (static_cast<uint64_t>(p[4]) << 32)
+             | (static_cast<uint64_t>(p[5]) << 40)
+             | (static_cast<uint64_t>(p[6]) << 48)
+             | (static_cast<uint64_t>(p[7]) << 56);
+    };
+
+    uint64_t h[8];
+    for (int i = 0; i < 8; ++i) h[i] = IV[i];
+    h[0] ^= 0x01010008ULL; // fanout=1, depth=1, keylen=0, outlen=8
+
+    auto compress = [&](const uint8_t block[128], uint64_t t_lo, bool is_last) {
+        uint64_t m[16];
+        for (int i = 0; i < 16; ++i) m[i] = load64_le(block + 8 * i);
+        uint64_t v[16];
+        for (int i = 0; i < 8; ++i) {
+            v[i] = h[i];
+            v[i + 8] = IV[i];
+        }
+        v[12] ^= t_lo;
+        if (is_last) v[14] = ~v[14];
+
+        auto G = [&](int a, int b, int c, int d, uint64_t x, uint64_t y) {
+            v[a] = v[a] + v[b] + x;
+            v[d] = rotr64(v[d] ^ v[a], 32);
+            v[c] = v[c] + v[d];
+            v[b] = rotr64(v[b] ^ v[c], 24);
+            v[a] = v[a] + v[b] + y;
+            v[d] = rotr64(v[d] ^ v[a], 16);
+            v[c] = v[c] + v[d];
+            v[b] = rotr64(v[b] ^ v[c], 63);
+        };
+        for (int r = 0; r < 12; ++r) {
+            const uint8_t* s = SIGMA[r];
+            G(0, 4,  8, 12, m[s[ 0]], m[s[ 1]]);
+            G(1, 5,  9, 13, m[s[ 2]], m[s[ 3]]);
+            G(2, 6, 10, 14, m[s[ 4]], m[s[ 5]]);
+            G(3, 7, 11, 15, m[s[ 6]], m[s[ 7]]);
+            G(0, 5, 10, 15, m[s[ 8]], m[s[ 9]]);
+            G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+            G(2, 7,  8, 13, m[s[12]], m[s[13]]);
+            G(3, 4,  9, 14, m[s[14]], m[s[15]]);
+        }
+        for (int i = 0; i < 8; ++i) h[i] ^= v[i] ^ v[i + 8];
+    };
+
+    size_t offset = 0;
+    uint64_t total = 0;
+    while (len - offset > 128) {
+        total += 128;
+        compress(data + offset, total, false);
+        offset += 128;
+    }
+    uint8_t last[128] = {};
+    const size_t rem = len - offset;
+    if (rem > 0) std::memcpy(last, data + offset, rem);
+    total += static_cast<uint64_t>(rem);
+    compress(last, total, true);
+    return h[0];
+}
+
+inline uint64_t det_seq_hash(const std::vector<std::vector<int64_t>>& enc_codons_LxN_tcag, size_t taxon_col) {
+    const size_t L = enc_codons_LxN_tcag.size();
+    std::vector<uint8_t> bytes(L * 8, 0);
+    for (size_t i = 0; i < L; ++i) {
+        uint64_t v = static_cast<uint64_t>(enc_codons_LxN_tcag[i][taxon_col]);
+        for (size_t b = 0; b < 8; ++b) {
+            bytes[8 * i + b] = static_cast<uint8_t>((v >> (8 * b)) & 0xFFULL);
+        }
+    }
+    return blake2b_64_le(bytes.data(), bytes.size());
+}
+
+inline const std::array<std::string, 61>& tcag_sense_codons() {
+    static const std::array<std::string, 61> cods = []() {
+        static constexpr char TCAG[4] = {'T', 'C', 'A', 'G'};
+        std::array<std::string, 61> out;
+        size_t idx = 0;
+        for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < 4; ++b) {
+                for (int c = 0; c < 4; ++c) {
+                    std::string s{TCAG[a], TCAG[b], TCAG[c]};
+                    if (s == "TAA" || s == "TAG" || s == "TGA") continue;
+                    out[idx++] = std::move(s);
+                }
+            }
+        }
+        return out;
+    }();
+    return cods;
+}
+
+inline std::vector<int64_t> build_gcode_to_tcag61_map(const GeneticCode& gcode) {
+    const auto& tcag = tcag_sense_codons();
+    std::unordered_map<std::string, int64_t> lut;
+    lut.reserve(61);
+    for (int64_t i = 0; i < 61; ++i) lut[tcag[static_cast<size_t>(i)]] = i;
+    std::vector<int64_t> m(static_cast<size_t>(gcode.num_sense_codons), 61);
+    for (int s = 0; s < gcode.num_sense_codons; ++s) {
+        auto it = lut.find(gcode.sense_codons[static_cast<size_t>(s)]);
+        if (it != lut.end()) m[static_cast<size_t>(s)] = it->second;
+    }
+    return m;
+}
+
+/**
+ * Encode Alignment codons as [L][N] matrix of int64_t TCAG sense indices (0..60),
+ * mapping stops/gaps/ambiguous codons to 61 to match hyphaeon_gen.primitives._det_seq_hash.
+ */
+inline std::vector<std::vector<int64_t>> encode_alignment_tcag_codons(
+    const Alignment& aln,
+    const GeneticCode& gcode
+) {
+    const size_t L = aln.num_codons;
+    const size_t N = aln.sequences.size();
+    const auto g2t = build_gcode_to_tcag61_map(gcode);
+    const int S = gcode.num_sense_codons;
+    std::vector<std::vector<int64_t>> enc(L, std::vector<int64_t>(N, 61));
+    for (size_t t = 0; t < N; ++t) {
+        const auto& cods = aln.sequences[t].codons;
+        const size_t nc = std::min(L, cods.size());
+        for (size_t i = 0; i < nc; ++i) {
+            int8_t st = cods[i];
+            if (st >= 0 && st < S) {
+                enc[i][t] = g2t[static_cast<size_t>(st)];
+            }
+        }
+    }
+    return enc;
+}
+
+/**
+ * Exact O(N^2) patristic distance matrix in `taxa_order` across leaf nodes of `tree`.
+ */
+inline Eigen::MatrixXd compute_tree_patristic_matrix(
+    const Tree& tree,
+    const std::vector<std::string>& taxa_order
+) {
+    const size_t N = taxa_order.size();
+    Eigen::MatrixXd D = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(N), static_cast<Eigen::Index>(N));
+    if (N <= 1 || tree.nodes.empty()) return D;
+
+    std::vector<int> leaf_taxon(tree.nodes.size(), -1);
+    for (size_t t = 0; t < N; ++t) {
+        auto it = tree.leaf_name_to_id.find(taxa_order[t]);
+        if (it == tree.leaf_name_to_id.end()) {
+            throw std::runtime_error("compute_tree_patristic_matrix: taxon '" + taxa_order[t] + "' not found in tree");
+        }
+        leaf_taxon[static_cast<size_t>(it->second)] = static_cast<int>(t);
+    }
+
+    struct LeafDist { int taxon; double dist; };
+    std::vector<std::vector<LeafDist>> sub(tree.nodes.size());
+    for (int uid : tree.post_order) {
+        const auto& node = tree.nodes[static_cast<size_t>(uid)];
+        if (node.is_leaf || node.children.empty()) {
+            if (leaf_taxon[static_cast<size_t>(uid)] >= 0) {
+                sub[static_cast<size_t>(uid)].push_back({leaf_taxon[static_cast<size_t>(uid)], 0.0});
+            }
+            continue;
+        }
+        const size_t n_ch = node.children.size();
+        for (size_t ca = 0; ca < n_ch; ++ca) {
+            int cid_a = node.children[ca];
+            double bl_a = std::max(0.0, tree.nodes[static_cast<size_t>(cid_a)].branch_length);
+            for (size_t cb = ca + 1; cb < n_ch; ++cb) {
+                int cid_b = node.children[cb];
+                double bl_b = std::max(0.0, tree.nodes[static_cast<size_t>(cid_b)].branch_length);
+                for (const auto& la : sub[static_cast<size_t>(cid_a)]) {
+                    for (const auto& lb : sub[static_cast<size_t>(cid_b)]) {
+                        double d = la.dist + bl_a + lb.dist + bl_b;
+                        D(la.taxon, lb.taxon) = d;
+                        D(lb.taxon, la.taxon) = d;
+                    }
+                }
+            }
+        }
+        for (int cid : node.children) {
+            double bl = std::max(0.0, tree.nodes[static_cast<size_t>(cid)].branch_length);
+            for (const auto& ld : sub[static_cast<size_t>(cid)]) {
+                sub[static_cast<size_t>(uid)].push_back({ld.taxon, ld.dist + bl});
+            }
+            std::vector<LeafDist>().swap(sub[static_cast<size_t>(cid)]);
+        }
+    }
+    return D;
+}
+
+inline int64_t round_1e8(double v) {
+    return static_cast<int64_t>(std::llround(v * 1e8));
+}
+
+/**
+ * Deterministic taxon-order-invariant MaxMin phylogenetic medoid selection (zero Taxon-0 privilege).
+ */
+inline std::vector<size_t> select_k_dispersed_medoids(
+    const Eigen::MatrixXd& dist_mat,
+    const std::vector<std::vector<int64_t>>& enc_codons_LxN_tcag,
+    size_t k = 4
+) {
+    const size_t N = static_cast<size_t>(dist_mat.rows());
+    const size_t L = enc_codons_LxN_tcag.size();
+    if (N == 0 || k == 0) return {};
+
+    std::vector<size_t> eligible;
+    eligible.reserve(N);
+    for (size_t t = 0; t < N; ++t) {
+        size_t gaps = 0;
+        for (size_t i = 0; i < L; ++i) {
+            if (enc_codons_LxN_tcag[i][t] >= 61) ++gaps;
+        }
+        double gf = (L > 0) ? static_cast<double>(gaps) / static_cast<double>(L) : 0.0;
+        if (gf <= 0.15) eligible.push_back(t);
+    }
+    if (eligible.size() < std::min(k, N)) {
+        eligible.resize(N);
+        for (size_t t = 0; t < N; ++t) eligible[t] = t;
+    }
+
+    const size_t E = eligible.size();
+    std::vector<int64_t> tot_d_r(E);
+    std::vector<uint64_t> hashes(E);
+    for (size_t idx = 0; idx < E; ++idx) {
+        size_t t = eligible[idx];
+        tot_d_r[idx] = round_1e8(dist_mat.row(static_cast<Eigen::Index>(t)).sum());
+        hashes[idx] = det_seq_hash(enc_codons_LxN_tcag, t);
+    }
+
+    size_t first_local = 0;
+    for (size_t idx = 1; idx < E; ++idx) {
+        if (tot_d_r[idx] < tot_d_r[first_local] ||
+            (tot_d_r[idx] == tot_d_r[first_local] && hashes[idx] < hashes[first_local])) {
+            first_local = idx;
+        }
+    }
+
+    std::vector<size_t> chosen;
+    const size_t target_k = std::min(k, E);
+    chosen.reserve(target_k);
+    chosen.push_back(eligible[first_local]);
+
+    while (chosen.size() < target_k) {
+        size_t best_local = 0;
+        int64_t best_d = std::numeric_limits<int64_t>::min();
+        uint64_t best_h = 0;
+        bool has_best = false;
+        for (size_t idx = 0; idx < E; ++idx) {
+            size_t t = eligible[idx];
+            double min_d = 0.0;
+            if (std::find(chosen.begin(), chosen.end(), t) != chosen.end()) {
+                min_d = -1.0;
+            } else {
+                min_d = dist_mat(static_cast<Eigen::Index>(t), static_cast<Eigen::Index>(chosen[0]));
+                for (size_t c = 1; c < chosen.size(); ++c) {
+                    double d = dist_mat(static_cast<Eigen::Index>(t), static_cast<Eigen::Index>(chosen[c]));
+                    if (d < min_d) min_d = d;
+                }
+            }
+            int64_t rd = round_1e8(min_d);
+            if (!has_best || rd > best_d || (rd == best_d && hashes[idx] > best_h)) {
+                best_local = idx;
+                best_d = rd;
+                best_h = hashes[idx];
+                has_best = true;
+            }
+        }
+        chosen.push_back(eligible[best_local]);
+    }
+    return chosen;
+}
+
+/**
+ * Compute permutation-equivariant leaf-rooted Altschul-Carroll-Lipman tree weights [L][N].
+ * Matches `hyphaeon_gen.primitives.compute_site_acl_tree_weights` bit-for-bit.
+ */
+inline std::vector<std::vector<double>> compute_site_acl_tree_weights(
+    const Eigen::MatrixXd& dist_mat,
+    const std::vector<std::vector<uint8_t>>& valid_mask_LxN,
+    double eps_rel = 0.02,
+    const std::vector<std::vector<int64_t>>* enc_codons_LxN_tcag = nullptr
+) {
+    const size_t L = valid_mask_LxN.size();
+    const size_t N = (L > 0) ? valid_mask_LxN[0].size() : static_cast<size_t>(dist_mat.rows());
+    std::vector<std::vector<double>> weights(L, std::vector<double>(N, 0.0));
+    if (L == 0 || N == 0) return weights;
+    if (N == 1) {
+        for (size_t i = 0; i < L; ++i) weights[i][0] = valid_mask_LxN[i][0] ? 1.0 : 0.0;
+        return weights;
+    }
+
+    std::vector<int64_t> tot_d_r(N);
+    std::vector<uint64_t> seq_h(N, 0);
+    std::vector<std::vector<int64_t>> sorted_d_r;
+    if (enc_codons_LxN_tcag == nullptr) sorted_d_r.resize(N);
+
+    for (size_t t = 0; t < N; ++t) {
+        tot_d_r[t] = round_1e8(dist_mat.row(static_cast<Eigen::Index>(t)).sum());
+        if (enc_codons_LxN_tcag != nullptr) {
+            seq_h[t] = det_seq_hash(*enc_codons_LxN_tcag, t);
+        } else {
+            sorted_d_r[t].resize(N);
+            for (size_t j = 0; j < N; ++j) {
+                sorted_d_r[t][j] = static_cast<int64_t>(std::llround(
+                    dist_mat(static_cast<Eigen::Index>(t), static_cast<Eigen::Index>(j)) * 1e7));
+            }
+            std::sort(sorted_d_r[t].begin(), sorted_d_r[t].end());
+        }
+    }
+
+    size_t r_star = 0;
+    for (size_t t = 1; t < N; ++t) {
+        if (tot_d_r[t] < tot_d_r[r_star]) {
+            r_star = t;
+        } else if (tot_d_r[t] == tot_d_r[r_star]) {
+            if (enc_codons_LxN_tcag != nullptr ? (seq_h[t] < seq_h[r_star]) : (sorted_d_r[t] < sorted_d_r[r_star])) {
+                r_star = t;
+            }
+        }
+    }
+
+    const Eigen::Index eN = static_cast<Eigen::Index>(N);
+    const Eigen::Index er = static_cast<Eigen::Index>(r_star);
+    Eigen::MatrixXd V(eN, eN);
+    for (Eigen::Index a = 0; a < eN; ++a) {
+        for (Eigen::Index b = a; b < eN; ++b) {
+            double v = 0.5 * (dist_mat(er, a) + dist_mat(er, b) - dist_mat(a, b));
+            v = std::max(0.0, v);
+            V(a, b) = v;
+            V(b, a) = v;
+        }
+    }
+    const double diag_mean = std::max(V.diagonal().mean(), 1e-4);
+    const Eigen::MatrixXd V_reg = V + (eps_rel * diag_mean) * Eigen::MatrixXd::Identity(eN, eN);
+
+    std::map<std::vector<uint8_t>, std::vector<double>> cache;
+    for (size_t i = 0; i < L; ++i) {
+        const auto& v = valid_mask_LxN[i];
+        auto it = cache.find(v);
+        if (it == cache.end()) {
+            std::vector<Eigen::Index> idx;
+            for (size_t t = 0; t < N; ++t) {
+                if (v[t] != 0) idx.push_back(static_cast<Eigen::Index>(t));
+            }
+            std::vector<double> w_full(N, 0.0);
+            if (idx.empty()) {
+                std::fill(w_full.begin(), w_full.end(), 1.0 / static_cast<double>(N));
+            } else if (idx.size() == 1) {
+                w_full[static_cast<size_t>(idx[0])] = 1.0;
+            } else {
+                const Eigen::Index m = static_cast<Eigen::Index>(idx.size());
+                Eigen::MatrixXd V_sub(m, m);
+                for (Eigen::Index a = 0; a < m; ++a) {
+                    for (Eigen::Index b = 0; b < m; ++b) {
+                        V_sub(a, b) = V_reg(idx[static_cast<size_t>(a)], idx[static_cast<size_t>(b)]);
+                    }
+                }
+                Eigen::VectorXd ones = Eigen::VectorXd::Ones(m);
+                Eigen::VectorXd raw = V_sub.ldlt().solve(ones);
+                if (!raw.allFinite()) {
+                    raw = V_sub.colPivHouseholderQr().solve(ones);
+                }
+                double s = 0.0;
+                for (Eigen::Index a = 0; a < m; ++a) {
+                    raw(a) = std::max(0.0, raw(a));
+                    s += raw(a);
+                }
+                if (s <= 1e-15) {
+                    for (Eigen::Index a = 0; a < m; ++a) {
+                        w_full[static_cast<size_t>(idx[static_cast<size_t>(a)])] = 1.0 / static_cast<double>(m);
+                    }
+                } else {
+                    for (Eigen::Index a = 0; a < m; ++a) {
+                        w_full[static_cast<size_t>(idx[static_cast<size_t>(a)])] = raw(a) / s;
+                    }
+                }
+            }
+            it = cache.emplace(v, std::move(w_full)).first;
+        }
+        weights[i] = it->second;
+    }
+    return weights;
+}
+
+inline std::vector<double> compute_global_acl_tree_weights(
+    const Eigen::MatrixXd& sub_dist_mat,
+    double eps_rel = 0.02,
+    const std::vector<std::vector<int64_t>>* sub_enc_codons_tcag = nullptr
+) {
+    const size_t K = static_cast<size_t>(sub_dist_mat.rows());
+    std::vector<std::vector<uint8_t>> mask(1, std::vector<uint8_t>(K, 1));
+    auto res = compute_site_acl_tree_weights(sub_dist_mat, mask, eps_rel, sub_enc_codons_tcag);
+    return res.empty() ? std::vector<double>{} : res[0];
+}
+
+} // namespace hyphaeon_sel
 
 namespace esm_detail {
 
@@ -387,7 +818,7 @@ public:
     ) {
         // 1. Explicit precomputed file path (works identically natively & in WASM)
         if (!opts.site_priors_path.empty() && std::filesystem::exists(opts.site_priors_path)) {
-            Preferences p = Preferences::load_auto(opts.site_priors_path);
+            Preferences p = Preferences::load_auto(opts.site_priors_path, Preferences::MIN_PREF_DEFAULT, opts.use_medoid_coupled_field);
             return slice_priors_for_alignment(p, aln);
         }
 
@@ -403,13 +834,17 @@ public:
         // 2. Cached sibling file check
         if (!cache_path.empty() && std::filesystem::exists(cache_path)) {
             try {
-                Preferences cached = Preferences::from_site_priors_json(cache_path);
+                Preferences cached = Preferences::from_site_priors_json(cache_path, opts.use_medoid_coupled_field);
                 const auto& meta = cached.metadata();
                 bool model_ok = meta.model_name.empty() || meta.model_name == opts.model_name;
+                bool ref_ok = (meta.schema == "hyphy3_landscape_v1") ||
+                              opts.ref_mode.empty() ||
+                              meta.reference_mode.empty() ||
+                              meta.reference_mode == opts.ref_mode;
                 bool sha_ok = meta.alignment_sha256.empty() ||
                               meta.alignment_sha256 == mat_sha ||
                               (!file_sha.empty() && meta.alignment_sha256 == file_sha);
-                if (model_ok && sha_ok) {
+                if (model_ok && ref_ok && sha_ok) {
                     Preferences sliced = slice_priors_for_alignment(cached, aln);
                     if (!opts.quiet) {
                         std::cout << Console::info("ℹ") << " "
@@ -498,7 +933,7 @@ public:
                 esm_detail::tail_of_file(log_path));
         }
 
-        // Write reference AA sequence + optional FASTA of aligned codons cleanly to temp files
+        // Write reference AA sequence + optional K=4 medoids JSON + FASTA cleanly to temp files
         const std::string ref_aa = reconstruct_esm_reference_aa(aln, tree, gcode, opts.ref_mode);
         {
             std::ofstream rf(ref_path);
@@ -507,6 +942,83 @@ public:
             }
             rf << ref_aa << "\n";
         }
+
+        std::string medoids_arg;
+        if (opts.ref_mode == "k4_dispersed") {
+            const size_t N = aln.sequences.size();
+            const size_t L = aln.num_codons;
+            auto enc_tcag = hyphaeon_sel::encode_alignment_tcag_codons(aln, gcode);
+            Eigen::MatrixXd dmat;
+            if (tree != nullptr && !tree->nodes.empty()) {
+                std::vector<std::string> taxa_order(N);
+                for (size_t t = 0; t < N; ++t) {
+                    taxa_order[t] = (t < aln.taxon_names.size()) ? aln.taxon_names[t] : aln.sequences[t].name;
+                }
+                dmat = hyphaeon_sel::compute_tree_patristic_matrix(*tree, taxa_order);
+            } else {
+                dmat = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(N), static_cast<Eigen::Index>(N));
+                for (size_t a = 0; a < N; ++a) {
+                    for (size_t b = a + 1; b < N; ++b) {
+                        size_t diff = 0, cnt = 0;
+                        for (size_t i = 0; i < L; ++i) {
+                            if (enc_tcag[i][a] < 61 && enc_tcag[i][b] < 61) {
+                                ++cnt;
+                                if (enc_tcag[i][a] != enc_tcag[i][b]) ++diff;
+                            }
+                        }
+                        double d = (cnt > 0) ? (static_cast<double>(diff) / static_cast<double>(cnt)) : 1.0;
+                        dmat(static_cast<Eigen::Index>(a), static_cast<Eigen::Index>(b)) = d;
+                        dmat(static_cast<Eigen::Index>(b), static_cast<Eigen::Index>(a)) = d;
+                    }
+                }
+            }
+            auto medoids = hyphaeon_sel::select_k_dispersed_medoids(dmat, enc_tcag, 4);
+            const size_t K = medoids.size();
+            Eigen::MatrixXd sub_d = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(K), static_cast<Eigen::Index>(K));
+            std::vector<std::vector<int64_t>> sub_enc(L, std::vector<int64_t>(K, 61));
+            std::vector<std::vector<uint8_t>> sub_mask(L, std::vector<uint8_t>(K, 0));
+            for (size_t a = 0; a < K; ++a) {
+                for (size_t b = 0; b < K; ++b) {
+                    sub_d(static_cast<Eigen::Index>(a), static_cast<Eigen::Index>(b)) =
+                        dmat(static_cast<Eigen::Index>(medoids[a]), static_cast<Eigen::Index>(medoids[b]));
+                }
+                for (size_t i = 0; i < L; ++i) {
+                    sub_enc[i][a] = enc_tcag[i][medoids[a]];
+                    sub_mask[i][a] = (sub_enc[i][a] < 61) ? 1 : 0;
+                }
+            }
+            auto site_w = hyphaeon_sel::compute_site_acl_tree_weights(sub_d, sub_mask, 0.02, &sub_enc);
+
+            nlohmann::json mj;
+            mj["reference_sequence_aa"] = ref_aa;
+            mj["medoids"] = nlohmann::json::array();
+            for (size_t a = 0; a < K; ++a) {
+                size_t tidx = medoids[a];
+                std::string m_aa(L, '-');
+                const auto& seq = aln.sequences[tidx];
+                for (size_t c = 0; c < L && c < seq.codons.size(); ++c) {
+                    int8_t st = seq.codons[c];
+                    if (st >= 0 && st < gcode.num_sense_codons) {
+                        char ch = gcode.sense_codon_aa[static_cast<size_t>(st)];
+                        if (Preferences::aa_to_index(ch) >= 0) m_aa[c] = ch;
+                    }
+                }
+                mj["medoids"].push_back({
+                    {"taxon_index", tidx},
+                    {"name", (tidx < aln.taxon_names.size()) ? aln.taxon_names[tidx] : seq.name},
+                    {"aa_seq", m_aa}
+                });
+            }
+            mj["site_weights"] = site_w;
+            const auto medoids_path = tmp.path / "medoids.json";
+            std::ofstream mf(medoids_path);
+            if (!mf.is_open()) {
+                throw std::runtime_error("ESMBridge: failed to write temp medoids JSON file");
+            }
+            mf << mj.dump() << "\n";
+            medoids_arg = medoids_path.string();
+        }
+
         std::string aln_arg = opts.alignment_filepath;
         if (aln_arg.empty() || !std::filesystem::exists(aln_arg)) {
             const auto tmp_fa = tmp.path / "aligned_codons.fna";
@@ -536,6 +1048,10 @@ public:
             "--alignment-sha256", mat_sha,
             "--device", opts.device
         };
+        if (!medoids_arg.empty()) {
+            run_args.push_back("--medoids-json");
+            run_args.push_back(medoids_arg);
+        }
         if (!allow_dl) {
             run_args.push_back("--no-download");
         }
@@ -547,7 +1063,7 @@ public:
                 esm_detail::tail_of_file(log_path));
         }
 
-        Preferences loaded = Preferences::from_site_priors_json(target_out);
+        Preferences loaded = Preferences::from_site_priors_json(target_out, opts.use_medoid_coupled_field);
         if (!opts.quiet) {
             std::cout << Console::success("✔") << " "
                       << Console::bold("Cached ESM-2 site priors to: ")

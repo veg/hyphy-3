@@ -41,6 +41,7 @@ generated/
 !benchmarks/ground_truth/*.json
 !examples/**/*.json
 !tests/data/*.json
+!tests/data/hyphaeon_gen/**/*.json
 tests/data/*.GARD.json
 !schemas/**/*.json
 !viz/**/*.json

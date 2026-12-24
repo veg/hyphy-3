@@ -11,6 +11,7 @@
 #include "nlohmann/json.hpp"
 #include "hyphy/core/provenance.hpp"
 #include "hyphy/core/json_output.hpp"
+#include "hyphy/core/stats.hpp"
 
 #include <vector>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -83,10 +85,66 @@ enum class RELAXMixtureLevel {
     BranchSite
 };
 
+enum class RELAXBranchLengthMode {
+    Auto,
+    Joint,
+    Scaled,
+    Fixed
+};
+
+enum class RELAXDomainOmegaMode {
+    Auto,           // SharedSupport if min domain codons < 80, else Independent
+    SharedSupport,  // Shared 3-class omegas_R across domains, per-domain weights w_{R,d}
+    Independent     // Full per-domain (omegas_{R,d}, w_{R,d})
+};
+
+struct RELAXDomainSpec {
+    std::string name;
+    std::vector<std::pair<size_t, size_t>> ranges_0based; // inclusive 0-based [start, end]
+    std::vector<size_t> site_indices;                     // sorted unique 0-based codon indices
+};
+
+struct RELAXDomainFitRow {
+    std::string name;
+    std::string range_1based;
+    size_t num_codons = 0;
+    Scalar k = 1.0;
+    Scalar log_l_null = 0.0;
+    Scalar log_l_alt = 0.0;
+    Scalar lrt = 0.0;
+    Scalar p_value = 1.0;
+    Scalar holm_p_value = 1.0;
+    std::string call = "Baseline";
+    RELAXRateDistribution reference_distribution;
+    RELAXRateDistribution test_distribution;
+    Scalar mean_test_coverage = 1.0;
+    Scalar mean_reference_coverage = 1.0;
+    Scalar test_to_ref_coverage_ratio = 1.0;
+    bool truncation_flag = false;
+};
+
+struct RELAXDomainAnalysis {
+    bool enabled = false;
+    std::string omega_mode = "shared";
+    size_t num_domains = 0;
+    Scalar log_l_h0_all_k1 = 0.0;
+    Scalar log_l_h1_shared_k = 0.0;
+    Scalar shared_k = 1.0;
+    Scalar log_l_h2_domain_k = 0.0;
+    Scalar shared_vs_null_lrt = 0.0;
+    Scalar shared_vs_null_p_value = 1.0;
+    Scalar heterogeneity_lrt = 0.0;
+    size_t heterogeneity_df = 0;
+    Scalar heterogeneity_p_value = 1.0;
+    bool domains_decoupled = false;
+    std::vector<RELAXDomainFitRow> domains;
+};
+
 struct RELAXSettings {
     Scalar p_value_threshold = 0.05;
     RELAXNormalization normalization = RELAXNormalization::SharedMixture;
     RELAXMixtureLevel mixture_level = RELAXMixtureLevel::BranchSite;
+    RELAXBranchLengthMode branch_length_mode = RELAXBranchLengthMode::Auto;
     // Branch-set specifications. Resolution order (see RELAXAnalyzer::resolve_branch_spec):
     // explicit name list -> keyword (all/internal/leaves/unlabeled) -> tag present in the tree ->
     // comma-separated exact branch names -> regex (explicit via *_is_regex or a "regex:" prefix;
@@ -103,7 +161,22 @@ struct RELAXSettings {
     Scalar joint_tolerance = 1e-3;
     int grid_size = 0;       // 0 = default curated grid (8 null / 12 alt); > base size appends Halton points
     int starting_points = 1; // Number of top-ranked initial seeds refined via Nelder-Mead
+    Scalar min_taxon_coverage = 0.0; // Optional hard floor on per-leaf sense-codon coverage in [0, 1]
+    std::string domains_spec = "";   // Optional inline "Name:1-80,Name2:81-160" or BED/TSV file
+    bool domains_only = false;       // Exclude unannotated remainder sites when true
+    RELAXDomainOmegaMode domain_omega_mode = RELAXDomainOmegaMode::Auto;
     bool verbose = false;
+};
+
+struct RELAXQualityAudit {
+    Scalar min_test_coverage = 1.0;
+    Scalar min_reference_coverage = 1.0;
+    std::vector<std::string> low_coverage_test_taxa;       // Test leaf sense-codon coverage < 0.50
+    std::vector<std::string> low_coverage_reference_taxa;  // Ref leaf sense-codon coverage < 0.50
+    std::vector<std::string> internal_stop_taxa;           // Leaves with internal raw stop triplets
+    std::vector<std::string> suspect_frameshift_test_taxa; // Test leaves with localized out-of-frame divergence run
+    bool mirage_risk = false;
+    std::vector<std::string> warnings;
 };
 
 struct RELAXResult {
@@ -143,6 +216,8 @@ struct RELAXResult {
     std::vector<std::string> test_branches;
     std::vector<std::string> reference_branches;
     std::unordered_map<std::string, std::string> branch_class; // name -> "Test" / "Reference"
+    RELAXQualityAudit quality_audit;
+    RELAXDomainAnalysis domain_analysis;
 
     double runtime_seconds = 0.0;
 
@@ -558,12 +633,42 @@ public:
             test_sel = resolve_branch_spec(settings.test_branch_regex, settings.test_branch_names,
                                            settings.test_is_regex, "--test");
         }
-        if (explicit_ref) {
-            ref_sel = resolve_branch_spec(settings.reference_branch_regex, settings.reference_branch_names,
-                                          settings.reference_is_regex, "--reference");
+        std::vector<bool> prelim_is_test(tree.num_nodes(), false);
+        for (const auto& node : tree.nodes) {
+            if (node.id == tree.root_id) continue;
+            std::string tl = to_lower(trim(node.model_tag));
+            std::string grp = canonical_group(tl);
+            if (explicit_test) {
+                prelim_is_test[node.id] = test_sel[node.id];
+            } else if (has_tagged_test) {
+                prelim_is_test[node.id] = (grp == "__test__");
+            } else if (!auto_test_group.empty()) {
+                prelim_is_test[node.id] = (grp == auto_test_group);
+            }
         }
-
         const bool multi_group_tree = (distinct_tag_groups.size() > 2);
+
+        if (explicit_ref) {
+            bool ref_is_bg_alias = !settings.reference_is_regex && settings.reference_branch_names.empty() &&
+                                   canonical_group(to_lower(trim(settings.reference_branch_regex))) == "__ref__";
+            bool used_untagged_complement = false;
+            if (ref_is_bg_alias && !has_tagged_ref && !multi_group_tree) {
+                ref_sel.assign(tree.num_nodes(), false);
+                size_t untagged_comp = 0;
+                for (const auto& node : tree.nodes) {
+                    if (node.id == tree.root_id) continue;
+                    if (!prelim_is_test[node.id] && node.model_tag.empty()) {
+                        ref_sel[node.id] = true;
+                        untagged_comp++;
+                    }
+                }
+                used_untagged_complement = (untagged_comp > 0);
+            }
+            if (!used_untagged_complement) {
+                ref_sel = resolve_branch_spec(settings.reference_branch_regex, settings.reference_branch_names,
+                                              settings.reference_is_regex, "--reference");
+            }
+        }
 
         for (const auto& node : tree.nodes) {
             if (node.id == tree.root_id) continue;
@@ -661,7 +766,8 @@ public:
         const std::vector<Scalar>* custom_branch_lengths = nullptr,
         const MG94Parameters* custom_base_params = nullptr,
         const std::vector<Scalar>* custom_omegas_uncl = nullptr,
-        const std::vector<Scalar>* custom_weights_uncl = nullptr
+        const std::vector<Scalar>* custom_weights_uncl = nullptr,
+        const std::vector<size_t>* custom_pattern_weights = nullptr
     ) const {
         size_t num_patterns = aln.patterns.size();
         size_t num_nodes = t.num_nodes();
@@ -838,6 +944,13 @@ public:
             for (size_t tile = 0; tile < num_tiles; ++tile) {
                 size_t p_start = tile * tile_size;
                 size_t p_end = std::min(num_patterns, p_start + tile_size);
+                if (custom_pattern_weights) {
+                    bool any_nonzero = false;
+                    for (size_t p = p_start; p < p_end; ++p) {
+                        if ((*custom_pattern_weights)[p] > 0) { any_nonzero = true; break; }
+                    }
+                    if (!any_nonzero) continue;
+                }
                 Eigen::Index B = static_cast<Eigen::Index>(p_end - p_start);
 
                 if (branch_site) {
@@ -848,7 +961,10 @@ public:
                     for (Eigen::Index b = 0; b < B; ++b) {
                         size_t p = p_start + b;
                         Scalar pll = ws.root_log_L(b);
-                        weighted_pattern_ll[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * pll;
+                        Scalar pw = custom_pattern_weights
+                            ? static_cast<Scalar>((*custom_pattern_weights)[p])
+                            : LikelihoodEngine::pattern_weight(aln.patterns[p]);
+                        weighted_pattern_ll[p] = pw * pll;
                         if (out_site_ll) pattern_ll[p] = pll;
                     }
                 } else {
@@ -881,7 +997,10 @@ public:
                             }
                         }
                         size_t p = p_start + b;
-                        weighted_pattern_ll[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]) * pll;
+                        Scalar pw = custom_pattern_weights
+                            ? static_cast<Scalar>((*custom_pattern_weights)[p])
+                            : LikelihoodEngine::pattern_weight(aln.patterns[p]);
+                        weighted_pattern_ll[p] = pw * pll;
                         if (out_site_ll) pattern_ll[p] = pll;
                     }
                 }
@@ -1828,6 +1947,7 @@ public:
 
     static constexpr Scalar kMinK = 1e-5;
     static constexpr Scalar kMaxK = 50.0;
+    static constexpr Scalar kMaxPurifyingW1 = 0.95;
     static constexpr Scalar kMaxOmega = 10000.0;
 
     static RELAXDist make_dist(Scalar w0, Scalar w1, Scalar w2, Scalar p0, Scalar p1, Scalar k = 1.0) {
@@ -1851,7 +1971,7 @@ public:
 
     static std::vector<Scalar> encode_theta(const RELAXDist& d, bool has_k) {
         std::vector<Scalar> th(has_k ? 6 : 5, 0.0);
-        Scalar w1 = std::clamp(d.omegas[1], 0.0, 1.0);
+        Scalar w1 = std::clamp(d.omegas[1], 0.0, kMaxPurifyingW1);
         th[0] = (w1 > 1e-12) ? std::clamp(d.omegas[0] / w1, 0.0, 1.0) : 0.0;
         th[1] = w1;
         th[2] = std::log(std::clamp(d.omegas[2], 1.0, kMaxOmega));
@@ -1865,7 +1985,7 @@ public:
     static void theta_bounds(bool has_k, std::vector<Scalar>& lb, std::vector<Scalar>& ub,
                              Scalar min_k = kMinK, Scalar max_k = kMaxK) {
         lb = {0.0, 0.0, 0.0, 0.0, 0.0};
-        ub = {1.0, 1.0, std::log(kMaxOmega), 1.0, 1.0};
+        ub = {1.0, kMaxPurifyingW1, std::log(kMaxOmega), 1.0, 1.0};
         if (has_k) {
             lb.push_back(std::log(min_k));
             ub.push_back(std::log(max_k));
@@ -1992,7 +2112,9 @@ public:
         const std::vector<Scalar>* init_om_u = nullptr,
         const std::vector<Scalar>* init_wt_u = nullptr,
         Scalar min_k = kMinK,
-        Scalar max_k = kMaxK
+        Scalar max_k = kMaxK,
+        RELAXBranchLengthMode bl_mode = RELAXBranchLengthMode::Joint,
+        int max_cycles_override = 0
     ) const {
         RELAXJointFit J;
         J.theta = std::move(th);
@@ -2008,12 +2130,32 @@ public:
         J.ll = loglik_at(decode_theta(J.theta, has_k), J.bl, nullptr,
                          &J.fit_base, &J.omegas_uncl, &J.weights_uncl);
 
-        const int cycles = settings.refine_branch_lengths
+        const bool do_per_branch = (bl_mode == RELAXBranchLengthMode::Joint);
+        const bool do_part_scale = (bl_mode == RELAXBranchLengthMode::Scaled);
+        int cycles = (do_per_branch)
             ? std::max(1, settings.max_joint_cycles)
-            : std::max(3, settings.max_joint_cycles);
+            : (do_part_scale
+                ? std::min(4, std::max(2, settings.max_joint_cycles))
+                : std::max(3, settings.max_joint_cycles));
+        if (max_cycles_override > 0) cycles = max_cycles_override;
+
+        auto apply_part_scales = [&](const std::vector<Scalar>& base_bl, Scalar sR, Scalar sT, Scalar sU) {
+            std::vector<Scalar> out = base_bl;
+            for (size_t nid = 0; nid < out.size(); ++nid) {
+                if (static_cast<int32_t>(nid) == tree.root_id) continue;
+                Scalar s = sR;
+                if (nid < branch_partition.size()) {
+                    if (branch_partition[nid] == 1) s = sT;
+                    else if (branch_partition[nid] == 2) s = sU;
+                }
+                out[nid] = std::clamp(base_bl[nid] * s, Scalar(1e-6), Scalar(100.0));
+            }
+            return out;
+        };
+
         for (int cycle = 0; cycle < cycles; ++cycle) {
             Scalar start_ll = J.ll;
-            if (settings.refine_branch_lengths) {
+            if (do_per_branch) {
                 RELAXDist d = decode_theta(J.theta, has_k);
                 auto nbl = refine_branch_lengths(J.bl, d.omegas, d.weights, d.k, 30,
                                                  &J.fit_base, &J.omegas_uncl, &J.weights_uncl);
@@ -2021,6 +2163,30 @@ public:
                 if (nll > J.ll) {
                     J.bl = std::move(nbl);
                     J.ll = nll;
+                }
+            } else if (do_part_scale) {
+                RELAXDist d = decode_theta(J.theta, has_k);
+                const Scalar lo_s = std::log(0.05), hi_s = std::log(20.0);
+                if (has_unclassified) {
+                    auto f_sc = [&](const std::array<Scalar, 3>& lx) -> Scalar {
+                        auto cbl = apply_part_scales(J.bl, std::exp(lx[0]), std::exp(lx[1]), std::exp(lx[2]));
+                        return -loglik_at(d, cbl, nullptr, &J.fit_base, &J.omegas_uncl, &J.weights_uncl);
+                    };
+                    auto o_sc = NelderMeadND<3>::minimize(f_sc, {0.0, 0.0, 0.0}, {lo_s, lo_s, lo_s}, {hi_s, hi_s, hi_s}, 1e-4, 150);
+                    if (-o_sc.f > J.ll) {
+                        J.bl = apply_part_scales(J.bl, std::exp(o_sc.x[0]), std::exp(o_sc.x[1]), std::exp(o_sc.x[2]));
+                        J.ll = -o_sc.f;
+                    }
+                } else {
+                    auto f_sc = [&](const std::array<Scalar, 2>& lx) -> Scalar {
+                        auto cbl = apply_part_scales(J.bl, std::exp(lx[0]), std::exp(lx[1]), 1.0);
+                        return -loglik_at(d, cbl, nullptr, &J.fit_base, &J.omegas_uncl, &J.weights_uncl);
+                    };
+                    auto o_sc = NelderMeadND<2>::minimize(f_sc, {0.0, 0.0}, {lo_s, lo_s}, {hi_s, hi_s}, 1e-4, 120);
+                    if (-o_sc.f > J.ll) {
+                        J.bl = apply_part_scales(J.bl, std::exp(o_sc.x[0]), std::exp(o_sc.x[1]), 1.0);
+                        J.ll = -o_sc.f;
+                    }
                 }
             }
             J.theta = optimize_theta(J.theta, has_k, J.bl, J.ll,
@@ -2092,13 +2258,211 @@ public:
 
             J.cycles = cycle + 1;
             Scalar gain = J.ll - start_ll;
-            const int min_conv_cycle = settings.refine_branch_lengths ? 2 : 1;
-            if (cycle >= min_conv_cycle && gain < settings.joint_tolerance) {
+            const int min_conv_cycle = do_per_branch ? 2 : 1;
+            const Scalar rel_tol = 1e-6 * std::max<Scalar>(1.0, std::abs(J.ll));
+            if (cycle >= min_conv_cycle && gain < std::max(settings.joint_tolerance, rel_tol)) {
                 J.converged = true;
                 break;
             }
+            if (cycle + 1 == cycles && gain < std::max<Scalar>(5.0 * settings.joint_tolerance, Scalar(5e-3))) {
+                J.converged = true;
+            }
         }
         return J;
+    }
+
+    RELAXQualityAudit audit_alignment_quality() const {
+        RELAXQualityAudit qa;
+        const size_t n_codons = aln.num_codons;
+        if (n_codons == 0 || aln.num_taxa == 0) return qa;
+
+        std::vector<int> taxon_part(aln.num_taxa, 2); // 0 = Reference, 1 = Test, 2 = Unclassified
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf || node.id < 0 || static_cast<size_t>(node.id) >= leaf_to_taxon.size()) continue;
+            size_t t_idx = leaf_to_taxon[node.id];
+            if (t_idx < aln.num_taxa && static_cast<size_t>(node.id) < branch_partition.size()) {
+                taxon_part[t_idx] = branch_partition[node.id];
+            }
+        }
+
+        const GeneticCode& gcode = *(code ? code : GeneticCode::universal());
+        std::vector<size_t> ref_taxa;
+        std::vector<size_t> test_taxa;
+        for (size_t t = 0; t < aln.num_taxa; ++t) {
+            const auto& seq = aln.sequences[t];
+            size_t valid_cods = 0;
+            for (size_t c = 0; c < n_codons && c < seq.codons.size(); ++c) {
+                if (seq.codons[c] >= 0) valid_cods++;
+            }
+            Scalar cov = static_cast<Scalar>(valid_cods) / static_cast<Scalar>(n_codons);
+            if (taxon_part[t] == 1) {
+                test_taxa.push_back(t);
+                qa.min_test_coverage = std::min(qa.min_test_coverage, cov);
+                if (cov < 0.50) qa.low_coverage_test_taxa.push_back(seq.name);
+            } else if (taxon_part[t] == 0) {
+                ref_taxa.push_back(t);
+                qa.min_reference_coverage = std::min(qa.min_reference_coverage, cov);
+                if (cov < 0.50) qa.low_coverage_reference_taxa.push_back(seq.name);
+            }
+            if (settings.min_taxon_coverage > 0.0 && (taxon_part[t] == 0 || taxon_part[t] == 1) &&
+                cov + 1e-12 < settings.min_taxon_coverage) {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(1)
+                    << "RELAX --min-taxon-coverage gate failed: taxon '" << seq.name
+                    << "' has sense-codon coverage " << (cov * 100.0) << "% (" << valid_cods << "/" << n_codons
+                    << " codons), below required " << (settings.min_taxon_coverage * 100.0) << "%.";
+                throw std::runtime_error(oss.str());
+            }
+
+            if (n_codons >= 2 && seq.raw_seq.size() >= 3 * n_codons) {
+                for (size_t c = 0; c + 1 < n_codons; ++c) {
+                    char c1 = seq.raw_seq[3 * c];
+                    char c2 = seq.raw_seq[3 * c + 1];
+                    char c3 = seq.raw_seq[3 * c + 2];
+                    if (c1 == '-' || c2 == '-' || c3 == '-' || c1 == 'N' || c2 == 'N' || c3 == 'N' ||
+                        c1 == '?' || c2 == '?' || c3 == '?' || c1 == '!' || c2 == '!' || c3 == '!') {
+                        continue;
+                    }
+                    if (gcode.is_stop_triplet(c1, c2, c3)) {
+                        qa.internal_stop_taxa.push_back(seq.name);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Localized frameshift mirage detector: >= 8 Reference-conserved anchor columns where a Test leaf
+        // has contiguous sense codons with <= 15% AA consensus identity yet >= 50% raw nucleotide identity.
+        if (n_codons >= 12 && ref_taxa.size() >= 2 && !test_taxa.empty()) {
+            std::vector<char> ref_cons_aa(n_codons, '\0');
+            std::vector<size_t> ref_anchor_cols;
+            for (size_t c = 0; c < n_codons; ++c) {
+                std::array<size_t, 26> aa_cnt{};
+                size_t obs = 0;
+                for (size_t rt : ref_taxa) {
+                    if (c >= aln.sequences[rt].codons.size()) continue;
+                    int8_t st = aln.sequences[rt].codons[c];
+                    if (st >= 0 && st < gcode.num_sense_codons) {
+                        char aa = gcode.sense_codon_aa[static_cast<size_t>(st)];
+                        if (aa >= 'A' && aa <= 'Z') {
+                            aa_cnt[static_cast<size_t>(aa - 'A')]++;
+                            obs++;
+                        }
+                    }
+                }
+                if (obs >= 2) {
+                    size_t best_c = 0;
+                    char best_aa = '\0';
+                    for (size_t i = 0; i < 26; ++i) {
+                        if (aa_cnt[i] > best_c) {
+                            best_c = aa_cnt[i];
+                            best_aa = static_cast<char>('A' + i);
+                        }
+                    }
+                    if (best_c * 4 >= obs * 3) { // >= 75% Reference consensus
+                        ref_cons_aa[c] = best_aa;
+                        ref_anchor_cols.push_back(c);
+                    }
+                }
+            }
+
+            if (ref_anchor_cols.size() >= 8) {
+                auto norm_nt = [](char ch) -> char {
+                    char u = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                    return (u == 'U') ? 'T' : u;
+                };
+                for (size_t tt : test_taxa) {
+                    const auto& tseq = aln.sequences[tt];
+                    if (tseq.raw_seq.size() < 3 * n_codons) continue;
+                    bool flagged = false;
+                    // Build list of anchor positions where this Test leaf has a sense codon
+                    std::vector<size_t> t_anchors;
+                    t_anchors.reserve(ref_anchor_cols.size());
+                    for (size_t c : ref_anchor_cols) {
+                        if (c < tseq.codons.size() && tseq.codons[c] >= 0 &&
+                            tseq.codons[c] < gcode.num_sense_codons) {
+                            t_anchors.push_back(c);
+                        }
+                    }
+                    for (size_t i = 0; i + 8 <= t_anchors.size() && !flagged; ++i) {
+                        size_t aa_match = 0;
+                        std::array<size_t, 5> nt_match{}; // shifts -2, -1, 0, +1, +2
+                        std::array<size_t, 5> nt_comp{};
+                        const size_t wlen = 8;
+                        // Require reasonably localized span (not separated by huge missing blocks)
+                        if (t_anchors[i + wlen - 1] - t_anchors[i] > 24) continue;
+                        for (size_t k = 0; k < wlen; ++k) {
+                            size_t c = t_anchors[i + k];
+                            if (gcode.sense_codon_aa[static_cast<size_t>(tseq.codons[c])] == ref_cons_aa[c]) {
+                                aa_match++;
+                            }
+                            size_t rt_use = aln.num_taxa;
+                            for (size_t rt : ref_taxa) {
+                                if (c < aln.sequences[rt].codons.size() && aln.sequences[rt].codons[c] >= 0 &&
+                                    aln.sequences[rt].raw_seq.size() >= 3 * (c + 1)) {
+                                    rt_use = rt;
+                                    break;
+                                }
+                            }
+                            if (rt_use < aln.num_taxa) {
+                                const auto& rseq = aln.sequences[rt_use].raw_seq;
+                                for (size_t b = 0; b < 3; ++b) {
+                                    size_t pt = 3 * c + b;
+                                    char nt_t = norm_nt(tseq.raw_seq[pt]);
+                                    if (nt_t != 'A' && nt_t != 'C' && nt_t != 'G' && nt_t != 'T') continue;
+                                    for (int si = 0; si < 5; ++si) {
+                                        int shift = si - 2; // -2, -1, 0, +1, +2
+                                        long long pr = static_cast<long long>(pt) + shift;
+                                        if (pr < 0 || static_cast<size_t>(pr) >= rseq.size()) continue;
+                                        char nt_r = norm_nt(rseq[static_cast<size_t>(pr)]);
+                                        if (nt_r == 'A' || nt_r == 'C' || nt_r == 'G' || nt_r == 'T') {
+                                            nt_comp[static_cast<size_t>(si)]++;
+                                            if (nt_t == nt_r) nt_match[static_cast<size_t>(si)]++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Scalar aa_id = static_cast<Scalar>(aa_match) / static_cast<Scalar>(wlen);
+                        Scalar nt_id0 = (nt_comp[2] > 0) ? (static_cast<Scalar>(nt_match[2]) / static_cast<Scalar>(nt_comp[2])) : 0.0;
+                        Scalar best_shift_id = 0.0;
+                        for (int si = 0; si < 5; ++si) {
+                            if (si == 2 || nt_comp[static_cast<size_t>(si)] < 18) continue;
+                            Scalar id_s = static_cast<Scalar>(nt_match[static_cast<size_t>(si)]) /
+                                          static_cast<Scalar>(nt_comp[static_cast<size_t>(si)]);
+                            best_shift_id = std::max(best_shift_id, id_s);
+                        }
+                        if (aa_id <= 0.15 &&
+                            (nt_id0 >= 0.50 || (best_shift_id >= 0.65 && best_shift_id >= nt_id0 + 0.25))) {
+                            qa.suspect_frameshift_test_taxa.push_back(tseq.name);
+                            flagged = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!qa.low_coverage_test_taxa.empty()) {
+            qa.warnings.push_back(
+                std::to_string(qa.low_coverage_test_taxa.size()) +
+                " Test taxon(s) have <50% sense-codon coverage (min=" +
+                std::to_string(static_cast<int>(std::round(qa.min_test_coverage * 100.0))) +
+                "%), e.g. '" + qa.low_coverage_test_taxa[0] +
+                "'. Truncated ORFs can induce spurious relaxation (consider --min-taxon-coverage 0.5).");
+        }
+        if (!qa.suspect_frameshift_test_taxa.empty()) {
+            qa.warnings.push_back(
+                std::to_string(qa.suspect_frameshift_test_taxa.size()) +
+                " Test taxon(s) show localized frameshift-like divergence (<=15% AA vs >=50% nt identity), e.g. '" +
+                qa.suspect_frameshift_test_taxa[0] + "'. Re-align in codon frame before interpreting K < 1.");
+        }
+        if (!qa.internal_stop_taxa.empty()) {
+            qa.warnings.push_back(
+                std::to_string(qa.internal_stop_taxa.size()) +
+                " taxon(s) contain internal stop triplets in frame +0, e.g. '" +
+                qa.internal_stop_taxa[0] + "'.");
+        }
+        return qa;
     }
 
     RELAXResult run(
@@ -2112,6 +2476,16 @@ public:
         result.test_branches = test_branch_names;
         result.reference_branches = ref_branch_names;
         result.branch_class = branch_class;
+        result.quality_audit = audit_alignment_quality();
+
+        RELAXBranchLengthMode eff_mode = settings.branch_length_mode;
+        if (!settings.refine_branch_lengths) {
+            eff_mode = RELAXBranchLengthMode::Fixed;
+        } else if (eff_mode == RELAXBranchLengthMode::Auto) {
+            eff_mode = (aln.num_taxa >= 120)
+                ? RELAXBranchLengthMode::Scaled
+                : RELAXBranchLengthMode::Joint;
+        }
 
         std::unique_ptr<ProgressBar> pbar;
         if (show_progress || force_progress) {
@@ -2146,7 +2520,7 @@ public:
         // Polish the GTR fit. GTRFitter estimates the exchangeabilities once, from the initial
         // branch lengths; here rates and branch lengths are alternated to convergence to provide
         // high-accuracy starting values before Phase 2/3/4 refine them under the codon models.
-        if (settings.refine_branch_lengths && gtr_res.tree.bridges.empty()) {
+        if (eff_mode != RELAXBranchLengthMode::Fixed && gtr_res.tree.bridges.empty()) {
             const Alignment& nuc = gtr_fitter.nuc_aln;
             const std::vector<size_t> l2t = LikelihoodEngine::build_leaf_to_taxon_map(gtr_res.tree, nuc);
             auto eval_gtr = [&](const Tree& t, const GTRParameters& p) -> Scalar {
@@ -2165,7 +2539,8 @@ public:
             };
             Scalar cur = eval_gtr(gtr_res.tree, gtr_res.params);
             const Scalar lo = std::log(1e-4), hi = std::log(1e4);
-            for (int cycle = 0; cycle < 10; ++cycle) {
+            const int max_gtr_cycles = (eff_mode == RELAXBranchLengthMode::Scaled) ? 3 : 10;
+            for (int cycle = 0; cycle < max_gtr_cycles; ++cycle) {
                 const Scalar start_ll = cur;
                 std::array<Scalar, 5> x0 = {
                     std::log(std::clamp(gtr_res.params.theta_AC, 1e-4, 1e4)), std::log(std::clamp(gtr_res.params.theta_AT, 1e-4, 1e4)),
@@ -2286,9 +2661,11 @@ public:
 
         // Per-branch refinement of the MG94 fit, alternating with (omega_R, omega_T[, omega_U]).
         // The RELAX fits below start from these branch lengths.
-        if (settings.refine_branch_lengths) {
+        if (eff_mode != RELAXBranchLengthMode::Fixed) {
             update_progress("Phase 2: Refining MG94 branch lengths", 0.35);
-            const int cycles = std::max(1, settings.max_joint_cycles);
+            const int cycles = (eff_mode == RELAXBranchLengthMode::Scaled)
+                ? std::min(2, std::max(1, settings.max_joint_cycles))
+                : std::max(1, settings.max_joint_cycles);
             for (int cycle = 0; cycle < cycles; ++cycle) {
                 Scalar start_ll = mg_ll;
                 Scalar kk = mg94_k(mg_wR, mg_wT);
@@ -2441,7 +2818,7 @@ public:
         };
         for (size_t g_idx = null_starts.size(); static_cast<int>(g_idx) < settings.grid_size; ++g_idx) {
             size_t h_id = g_idx + 1;
-            Scalar w1_h = std::clamp(0.02 + 0.96 * halton(h_id, 2), 1e-3, 0.99);
+            Scalar w1_h = std::clamp(0.02 + 0.96 * halton(h_id, 2), 1e-3, kMaxPurifyingW1);
             Scalar w0_h = std::clamp(w1_h * halton(h_id, 3), 0.0, w1_h);
             Scalar w2_h = std::clamp(std::exp(std::log(1.01) + std::log(kMaxOmega / 1.01) * halton(h_id, 5)), 1.01, kMaxOmega);
             Scalar p0_h = std::clamp(0.05 + 0.80 * halton(h_id, 7), 0.01, 0.90);
@@ -2453,7 +2830,8 @@ public:
         Scalar null_s = scaled_null.first[0];
         RELAXJointFit J_null = joint_optimize(
             std::vector<Scalar>(scaled_null.first.begin() + 1, scaled_null.first.end()),
-            scale_bl(mg_bl, null_s), false);
+            scale_bl(mg_bl, null_s), false,
+            nullptr, nullptr, nullptr, kMinK, kMaxK, eff_mode);
 
         update_progress(with_stats("Phase 3: RELAX null fit complete", J_null.ll), 0.60);
 
@@ -2473,7 +2851,7 @@ public:
         // F-014: Expanded data-scaled starting grid covering K in {0.0, 0.05, 0.25, 0.5, 0.8, 1.0, 1.25, 2.0, 5.0, 15.0, 50.0}
         RELAXDist d_null_mle = decode_theta(J_null.theta, false);
         Scalar w0_n = std::clamp(d_null_mle.omegas[0], 0.0, 0.9);
-        Scalar w1_n = std::clamp(d_null_mle.omegas[1], 1e-3, 0.99);
+        Scalar w1_n = std::clamp(d_null_mle.omegas[1], 1e-3, kMaxPurifyingW1);
         Scalar w2_n = std::clamp(d_null_mle.omegas[2], 1.01, kMaxOmega);
         Scalar p0_n = std::clamp(d_null_mle.weights[0], 0.01, 0.95);
         Scalar p1_n = std::clamp(d_null_mle.weights[1], 0.01, 0.98 - p0_n);
@@ -2494,7 +2872,7 @@ public:
         };
         for (size_t g_idx = alt_starts.size(); static_cast<int>(g_idx) < settings.grid_size; ++g_idx) {
             size_t h_id = g_idx + 1;
-            Scalar w1_h = std::clamp(0.02 + 0.96 * halton(h_id, 2), 1e-3, 0.99);
+            Scalar w1_h = std::clamp(0.02 + 0.96 * halton(h_id, 2), 1e-3, kMaxPurifyingW1);
             Scalar w0_h = std::clamp(w1_h * halton(h_id, 3), 0.0, w1_h);
             Scalar w2_h = std::clamp(std::exp(std::log(1.01) + std::log(kMaxOmega / 1.01) * halton(h_id, 5)), 1.01, kMaxOmega);
             Scalar p0_h = std::clamp(0.05 + 0.80 * halton(h_id, 7), 0.01, 0.90);
@@ -2508,20 +2886,34 @@ public:
         Scalar alt_s = scaled_alt.first[0];
         RELAXJointFit J_alt = joint_optimize(
             std::vector<Scalar>(scaled_alt.first.begin() + 1, scaled_alt.first.end()),
-            scale_bl(mg_bl, alt_s), true);
+            scale_bl(mg_bl, alt_s), true,
+            nullptr, nullptr, nullptr, kMinK, kMaxK, eff_mode);
 
         // Start B: the null MLE with K = 1 (guarantees alt >= null for a monotone optimizer)
         update_progress(with_stats("Phase 4: Alternative model from null MLE; grid start reached", J_alt.ll), 0.75);
         RELAXJointFit J_alt_b = joint_optimize(
             add_k(J_null.theta, 1.0), J_null.bl, true,
-            &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl);
+            &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
+            kMinK, kMaxK, eff_mode);
         if (J_alt_b.ll > J_alt.ll) J_alt = std::move(J_alt_b);
+
+        // Wave 4E-1: Guard against flat likelihood ridge pushing K to the kMaxK=50 upper boundary
+        if (decode_theta(J_alt.theta, true).k >= 0.96 * kMaxK) {
+            RELAXJointFit J_int = joint_optimize(
+                add_k(J_null.theta, 4.0), J_null.bl, true,
+                &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
+                kMinK, 25.0, eff_mode);
+            if (J_int.ll >= J_alt.ll - 0.25) {
+                J_alt = std::move(J_int);
+            }
+        }
 
         // HyPhy-style null check: re-fit the null from the alternative MLE with K := 1.
         update_progress(with_stats("Phase 4: Null model from alternative MLE; alternative at", J_alt.ll), 0.82);
         RELAXJointFit J_null_b = joint_optimize(
             drop_k(J_alt.theta), J_alt.bl, false,
-            &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl);
+            &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl,
+            kMinK, kMaxK, eff_mode);
         if (J_null_b.ll > J_null.ll) J_null = std::move(J_null_b);
 
         // F-047: Opposite-side K direction stability check when |alt_ll - null_ll| < 5.0
@@ -2541,14 +2933,41 @@ public:
                     RELAXJointFit J_opp = joint_optimize(
                         add_k(J_null.theta, seed_k), J_null.bl, true,
                         &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
-                        opp_min_k, opp_max_k);
+                        opp_min_k, opp_max_k, eff_mode);
                     if (J_opp.ll > J_alt.ll) {
                         J_alt = std::move(J_opp);
                         RELAXJointFit J_null_opp = joint_optimize(
                             drop_k(J_alt.theta), J_alt.bl, false,
-                            &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl);
+                            &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl,
+                            kMinK, kMaxK, eff_mode);
                         if (J_null_opp.ll > J_null.ll) J_null = std::move(J_null_opp);
                     }
+                }
+            }
+        }
+
+        // Auto mode borderline LRT polish on large trees (N >= 120): run 1 per-branch cycle
+        if (settings.branch_length_mode == RELAXBranchLengthMode::Auto &&
+            eff_mode == RELAXBranchLengthMode::Scaled && aln.num_taxa >= 120) {
+            const Scalar prelim_lrt = std::max<Scalar>(0.0, 2.0 * (J_alt.ll - J_null.ll));
+            if (prelim_lrt >= 1.5 && prelim_lrt <= 8.0) {
+                update_progress("Phase 4: Borderline LRT polish (per-branch cycle)", 0.87);
+                RELAXJointFit J_null_p = joint_optimize(
+                    J_null.theta, J_null.bl, false,
+                    &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
+                    kMinK, kMaxK, RELAXBranchLengthMode::Joint, 1);
+                if (J_null_p.ll > J_null.ll) J_null = std::move(J_null_p);
+                RELAXJointFit J_alt_p = joint_optimize(
+                    J_alt.theta, J_alt.bl, true,
+                    &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl,
+                    kMinK, kMaxK, RELAXBranchLengthMode::Joint, 1);
+                if (J_alt_p.ll > J_alt.ll) J_alt = std::move(J_alt_p);
+                if (J_alt.ll < J_null.ll) {
+                    RELAXJointFit J_alt_r0 = joint_optimize(
+                        add_k(J_null.theta, 1.0), J_null.bl, true,
+                        &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
+                        kMinK, kMaxK, RELAXBranchLengthMode::Joint, 1);
+                    if (J_alt_r0.ll > J_alt.ll) J_alt = std::move(J_alt_r0);
                 }
             }
         }
@@ -2557,12 +2976,14 @@ public:
         for (int retry = 0; retry < 5 && J_alt.ll < J_null.ll; ++retry) {
             RELAXJointFit J_alt_r = joint_optimize(
                 add_k(J_null.theta, 1.0), J_null.bl, true,
-                &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl);
+                &J_null.fit_base, &J_null.omegas_uncl, &J_null.weights_uncl,
+                kMinK, kMaxK, eff_mode);
             if (J_alt_r.ll > J_alt.ll) J_alt = std::move(J_alt_r);
             if (J_alt.ll > J_null.ll + 1e-3) {
                 RELAXJointFit J_null_r = joint_optimize(
                     drop_k(J_alt.theta), J_alt.bl, false,
-                    &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl);
+                    &J_alt.fit_base, &J_alt.omegas_uncl, &J_alt.weights_uncl,
+                    kMinK, kMaxK, eff_mode);
                 if (J_null_r.ll > J_null.ll) J_null = std::move(J_null_r);
             }
         }
@@ -2668,6 +3089,22 @@ public:
                 }
             }
         }
+        result.quality_audit.mirage_risk =
+            (result.is_relaxed && result.is_significant) &&
+            (!result.quality_audit.low_coverage_test_taxa.empty() ||
+             !result.quality_audit.suspect_frameshift_test_taxa.empty() ||
+             !result.quality_audit.internal_stop_taxa.empty());
+
+        // Wave 4A: Optional domain-partitioned RELAX decoupling analysis
+        if (!result.is_failed && !settings.domains_spec.empty()) {
+            update_progress("Phase 6: Running domain-partitioned RELAX decoupling tests", 0.97);
+            result.domain_analysis = run_domain_analysis(
+                J_alt.bl, J_alt.fit_base, J_alt.omegas_uncl, J_alt.weights_uncl,
+                result.alternative_fit.reference_distribution.omegas,
+                result.alternative_fit.reference_distribution.weights,
+                result.k
+            );
+        }
 
         auto end_time = std::chrono::high_resolution_clock::now();
         result.runtime_seconds = std::chrono::duration<double>(end_time - start_time).count();
@@ -2675,6 +3112,566 @@ public:
         update_progress("RELAX analysis complete", 1.0);
 
         return result;
+    }
+
+    static std::vector<RELAXDomainSpec> parse_domains_spec(
+        const std::string& spec,
+        size_t num_codons,
+        bool domains_only = false
+    ) {
+        auto trim = [](std::string s) {
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return std::string{};
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+        };
+        auto parse_uint = [](const std::string& s, size_t& out) -> bool {
+            std::string t = s;
+            size_t a = t.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return false;
+            size_t b = t.find_last_not_of(" \t\r\n");
+            t = t.substr(a, b - a + 1);
+            if (t.empty()) return false;
+            for (char ch : t) {
+                if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+            }
+            try {
+                out = static_cast<size_t>(std::stoull(t));
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+
+        std::vector<std::tuple<std::string, size_t, size_t>> raw_entries; // (name, start_1b, end_1b)
+        std::string trimmed_spec = trim(spec);
+        if (trimmed_spec.empty()) {
+            throw std::runtime_error("RELAX --domains specification is empty.");
+        }
+
+        std::error_code ec;
+        if (std::filesystem::exists(trimmed_spec, ec) && std::filesystem::is_regular_file(trimmed_spec, ec)) {
+            std::ifstream ifs(trimmed_spec);
+            if (!ifs.is_open()) {
+                throw std::runtime_error("Cannot open RELAX --domains file: " + trimmed_spec);
+            }
+            std::string line;
+            std::vector<std::tuple<std::string, size_t, size_t, bool>> file_rows; // (name, a, b, is_bed)
+            size_t max_bed_end = 0;
+            bool any_bed = false;
+            while (std::getline(ifs, line)) {
+                line = trim(line);
+                if (line.empty() || line[0] == '#') continue;
+                std::vector<std::string> toks;
+                std::string cur;
+                for (char ch : line) {
+                    if (ch == '\t' || ch == ' ' || ch == ',') {
+                        if (!cur.empty()) { toks.push_back(cur); cur.clear(); }
+                    } else {
+                        cur.push_back(ch);
+                    }
+                }
+                if (!cur.empty()) toks.push_back(cur);
+                size_t a = 0, b = 0;
+                if (toks.size() >= 4 && parse_uint(toks[1], a) && parse_uint(toks[2], b)) {
+                    file_rows.emplace_back(toks[3], a, b, true);
+                    any_bed = true;
+                    max_bed_end = std::max(max_bed_end, b);
+                } else if (toks.size() >= 3 && parse_uint(toks[1], a) && parse_uint(toks[2], b)) {
+                    file_rows.emplace_back(toks[0], a, b, false);
+                } else {
+                    throw std::runtime_error("Unrecognized line in RELAX --domains file '" + trimmed_spec + "': " + line);
+                }
+            }
+            bool bed_is_nt = false;
+            if (any_bed && max_bed_end > num_codons && max_bed_end <= 3 * num_codons) {
+                bool all_mod3 = true;
+                for (const auto& [nm, a, b, is_bed] : file_rows) {
+                    if (is_bed && (a % 3 != 0 || b % 3 != 0)) { all_mod3 = false; break; }
+                }
+                bed_is_nt = all_mod3;
+            }
+            for (const auto& [nm, a, b, is_bed] : file_rows) {
+                if (is_bed) {
+                    size_t ca = bed_is_nt ? (a / 3) : a;
+                    size_t cb = bed_is_nt ? (b / 3) : b;
+                    if (cb <= ca) {
+                        throw std::runtime_error("Invalid BED domain range for '" + nm + "': [" + std::to_string(a) + "," + std::to_string(b) + ")");
+                    }
+                    raw_entries.emplace_back(nm, ca + 1, cb);
+                } else {
+                    raw_entries.emplace_back(nm, a, b);
+                }
+            }
+        } else {
+            // Inline "Name:start-end[+s2-e2],Name2:start3-end3"
+            std::string item;
+            std::stringstream ss(trimmed_spec);
+            auto split_items = [&](const std::string& src) {
+                std::vector<std::string> parts;
+                std::string buf;
+                for (char ch : src) {
+                    if (ch == ',' || ch == ';') {
+                        if (!trim(buf).empty()) parts.push_back(trim(buf));
+                        buf.clear();
+                    } else {
+                        buf.push_back(ch);
+                    }
+                }
+                if (!trim(buf).empty()) parts.push_back(trim(buf));
+                return parts;
+            };
+            (void)ss;
+            for (const auto& part : split_items(trimmed_spec)) {
+                size_t colon = part.find(':');
+                if (colon == std::string::npos) {
+                    throw std::runtime_error("Invalid --domains entry '" + part + "'. Expected 'Name:start-end'.");
+                }
+                std::string dname = trim(part.substr(0, colon));
+                std::string ranges_str = trim(part.substr(colon + 1));
+                if (dname.empty() || ranges_str.empty()) {
+                    throw std::runtime_error("Invalid --domains entry '" + part + "'. Expected 'Name:start-end'.");
+                }
+                std::stringstream rss(ranges_str);
+                std::string rseg;
+                while (std::getline(rss, rseg, '+')) {
+                    rseg = trim(rseg);
+                    size_t dash = rseg.find('-');
+                    size_t a = 0, b = 0;
+                    if (dash == std::string::npos ||
+                        !parse_uint(rseg.substr(0, dash), a) ||
+                        !parse_uint(rseg.substr(dash + 1), b)) {
+                        throw std::runtime_error("Invalid codon range '" + rseg + "' in domain '" + dname + "'.");
+                    }
+                    raw_entries.emplace_back(dname, a, b);
+                }
+            }
+        }
+
+        std::vector<RELAXDomainSpec> domains;
+        std::unordered_map<std::string, size_t> name_to_idx;
+        std::vector<int> site_owner(num_codons, -1);
+
+        for (const auto& [dname, s1, e1] : raw_entries) {
+            if (s1 < 1 || e1 < s1 || e1 > num_codons) {
+                throw std::runtime_error(
+                    "RELAX domain '" + dname + "' range " + std::to_string(s1) + "-" + std::to_string(e1) +
+                    " is out of bounds for " + std::to_string(num_codons) + "-codon alignment.");
+            }
+            size_t didx = 0;
+            auto it = name_to_idx.find(dname);
+            if (it == name_to_idx.end()) {
+                didx = domains.size();
+                name_to_idx[dname] = didx;
+                RELAXDomainSpec ds;
+                ds.name = dname;
+                domains.push_back(std::move(ds));
+            } else {
+                didx = it->second;
+            }
+            size_t s0 = s1 - 1;
+            size_t e0 = e1 - 1;
+            domains[didx].ranges_0based.emplace_back(s0, e0);
+            for (size_t c = s0; c <= e0; ++c) {
+                if (site_owner[c] >= 0 && static_cast<size_t>(site_owner[c]) != didx) {
+                    throw std::runtime_error(
+                        "RELAX domains overlap at codon " + std::to_string(c + 1) +
+                        " ('" + domains[site_owner[c]].name + "' vs '" + dname + "').");
+                }
+                if (site_owner[c] == -1) {
+                    site_owner[c] = static_cast<int>(didx);
+                    domains[didx].site_indices.push_back(c);
+                }
+            }
+        }
+
+        if (!domains_only) {
+            std::vector<size_t> rem_sites;
+            for (size_t c = 0; c < num_codons; ++c) {
+                if (site_owner[c] == -1) rem_sites.push_back(c);
+            }
+            if (rem_sites.size() >= 5) {
+                RELAXDomainSpec rem;
+                rem.name = "Remainder";
+                rem.site_indices = rem_sites;
+                size_t rs = rem_sites[0], re = rem_sites[0];
+                for (size_t i = 1; i < rem_sites.size(); ++i) {
+                    if (rem_sites[i] == re + 1) {
+                        re = rem_sites[i];
+                    } else {
+                        rem.ranges_0based.emplace_back(rs, re);
+                        rs = re = rem_sites[i];
+                    }
+                }
+                rem.ranges_0based.emplace_back(rs, re);
+                domains.push_back(std::move(rem));
+            }
+        }
+
+        for (auto& d : domains) {
+            std::sort(d.site_indices.begin(), d.site_indices.end());
+            std::sort(d.ranges_0based.begin(), d.ranges_0based.end());
+        }
+        if (domains.size() < 2) {
+            throw std::runtime_error(
+                "RELAX --domains requires at least 2 non-overlapping domains (or 1 domain plus >= 5 remainder codons).");
+        }
+        return domains;
+    }
+
+    RELAXDomainAnalysis run_domain_analysis(
+        const std::vector<Scalar>& fixed_bl,
+        const MG94Parameters& fixed_base,
+        const std::vector<Scalar>& fixed_om_u,
+        const std::vector<Scalar>& fixed_wt_u,
+        const std::vector<Scalar>& init_om_r,
+        const std::vector<Scalar>& init_wt_r,
+        Scalar init_k
+    ) const {
+        RELAXDomainAnalysis out;
+        auto specs = parse_domains_spec(settings.domains_spec, aln.num_codons, settings.domains_only);
+        const size_t D = specs.size();
+        const size_t P = aln.patterns.size();
+        out.enabled = true;
+        out.num_domains = D;
+        out.heterogeneity_df = (D > 0) ? (D - 1) : 0;
+
+        size_t min_dom_len = std::numeric_limits<size_t>::max();
+        std::vector<std::vector<size_t>> dom_pat_w(D, std::vector<size_t>(P, 0));
+        for (size_t d = 0; d < D; ++d) {
+            min_dom_len = std::min(min_dom_len, specs[d].site_indices.size());
+            for (size_t s : specs[d].site_indices) {
+                dom_pat_w[d][aln.site_to_pattern[s]]++;
+            }
+        }
+
+        const bool use_independent =
+            (settings.domain_omega_mode == RELAXDomainOmegaMode::Independent) ||
+            (settings.domain_omega_mode == RELAXDomainOmegaMode::Auto && min_dom_len >= 80);
+        out.omega_mode = use_independent ? "independent" : "shared";
+
+        auto eval_dom = [&](size_t d, const std::vector<Scalar>& om, const std::vector<Scalar>& wt, Scalar k) -> Scalar {
+            return evaluate_relax_mixture(
+                tree, om, wt, k, 1.0, nullptr, &fixed_bl, &fixed_base, &fixed_om_u, &fixed_wt_u, &dom_pat_w[d]);
+        };
+        auto decode_w = [](Scalar u0, Scalar u1) -> std::vector<Scalar> {
+            Scalar p0 = std::clamp<Scalar>(u0, 0.0, 1.0);
+            Scalar p1 = (1.0 - p0) * std::clamp<Scalar>(u1, 0.0, 1.0);
+            return {p0, p1, std::max<Scalar>(0.0, 1.0 - p0 - p1)};
+        };
+        auto encode_w = [](const std::vector<Scalar>& wt) -> std::array<Scalar, 2> {
+            Scalar p0 = std::clamp<Scalar>(wt[0], 0.0, 1.0);
+            Scalar rest = 1.0 - p0;
+            Scalar u1 = (rest > 1e-12) ? std::clamp<Scalar>(wt[1] / rest, 0.0, 1.0) : Scalar(0.5);
+            return {p0, u1};
+        };
+        auto decode_om = [](Scalar a0, Scalar a1, Scalar a2) -> std::vector<Scalar> {
+            Scalar w1 = std::clamp<Scalar>(a1, 1e-4, kMaxPurifyingW1);
+            Scalar w0 = std::clamp<Scalar>(a0, 0.0, 1.0) * w1;
+            Scalar w2 = std::exp(std::clamp<Scalar>(a2, 0.0, std::log(kMaxOmega)));
+            return {w0, w1, w2};
+        };
+        auto encode_om = [](const std::vector<Scalar>& om) -> std::array<Scalar, 3> {
+            Scalar w1 = std::clamp<Scalar>(om[1], 1e-4, kMaxPurifyingW1);
+            Scalar a0 = (w1 > 1e-12) ? std::clamp<Scalar>(om[0] / w1, 0.0, 1.0) : 0.0;
+            Scalar a2 = std::log(std::clamp<Scalar>(om[2], 1.0, kMaxOmega));
+            return {a0, w1, a2};
+        };
+        auto opt_w_dom = [&](size_t d, const std::vector<Scalar>& om, Scalar k, const std::vector<Scalar>& w_init) {
+            std::array<Scalar, 2> x0 = encode_w(w_init);
+            auto fn = [&](const std::array<Scalar, 2>& x) -> Scalar {
+                return -eval_dom(d, om, decode_w(x[0], x[1]), k);
+            };
+            auto o = NelderMeadND<2>::minimize(fn, x0, {0.0, 0.0}, {1.0, 1.0}, 1e-4, 120);
+            std::vector<Scalar> w_out = decode_w(o.x[0], o.x[1]);
+            Scalar ll_out = -o.f;
+            Scalar ll_init = eval_dom(d, om, w_init, k);
+            if (ll_init > ll_out) { w_out = w_init; ll_out = ll_init; }
+            return std::make_pair(w_out, ll_out);
+        };
+        auto opt_wk_dom = [&](size_t d, const std::vector<Scalar>& om, const std::vector<Scalar>& w_init, Scalar k_seed,
+                              Scalar min_k = kMinK, Scalar max_k = 25.0) {
+            std::vector<Scalar> k_grid = {k_seed, 0.15, 0.5, 1.0, 2.0, 5.0};
+            std::array<Scalar, 2> wi = encode_w(w_init);
+            std::array<Scalar, 3> best_x = {wi[0], wi[1], std::log(std::clamp(k_seed, min_k, max_k))};
+            Scalar best_f = -eval_dom(d, om, w_init, std::exp(best_x[2]));
+            for (Scalar ks : k_grid) {
+                Scalar lk = std::log(std::clamp(ks, min_k, max_k));
+                Scalar f0 = -eval_dom(d, om, w_init, std::exp(lk));
+                if (f0 < best_f) { best_f = f0; best_x = {wi[0], wi[1], lk}; }
+            }
+            auto fn = [&](const std::array<Scalar, 3>& x) -> Scalar {
+                return -eval_dom(d, om, decode_w(x[0], x[1]), std::exp(x[2]));
+            };
+            auto o = NelderMeadND<3>::minimize(fn, best_x, {0.0, 0.0, std::log(min_k)}, {1.0, 1.0, std::log(max_k)}, 1e-4, 160);
+            if (o.f < best_f) { best_f = o.f; best_x = o.x; }
+            // Also check best k=1 strictly
+            auto [w1, ll1] = opt_w_dom(d, om, 1.0, decode_w(best_x[0], best_x[1]));
+            if (-ll1 < best_f) {
+                return std::make_tuple(w1, Scalar(1.0), ll1);
+            }
+            return std::make_tuple(decode_w(best_x[0], best_x[1]), std::exp(best_x[2]), -best_f);
+        };
+
+        out.domains.resize(D);
+        std::vector<std::vector<Scalar>> dom_om_R(D, init_om_r);
+        std::vector<std::vector<Scalar>> dom_wt_R(D, init_wt_r);
+        std::vector<Scalar> dom_k(D, std::clamp<Scalar>(init_k, kMinK, 25.0));
+        std::vector<Scalar> dom_ll_null(D, 0.0), dom_ll_alt(D, 0.0);
+
+        if (!use_independent) {
+            std::vector<Scalar> om_h0 = init_om_r;
+            std::vector<std::vector<Scalar>> w_h0(D, init_wt_r);
+            for (int cyc = 0; cyc < 2; ++cyc) {
+                for (size_t d = 0; d < D; ++d) {
+                    auto [wd, lld] = opt_w_dom(d, om_h0, 1.0, w_h0[d]);
+                    w_h0[d] = wd;
+                    dom_ll_null[d] = lld;
+                }
+                auto x0 = encode_om(om_h0);
+                auto fn = [&](const std::array<Scalar, 3>& x) -> Scalar {
+                    auto om = decode_om(x[0], x[1], x[2]);
+                    Scalar s = 0.0;
+                    for (size_t d = 0; d < D; ++d) s += eval_dom(d, om, w_h0[d], 1.0);
+                    return -s;
+                };
+                auto o = NelderMeadND<3>::minimize(fn, x0, {0.0, 1e-4, 0.0}, {1.0, kMaxPurifyingW1, std::log(kMaxOmega)}, 1e-4, 150);
+                om_h0 = decode_om(o.x[0], o.x[1], o.x[2]);
+            }
+            Scalar ll_h0 = 0.0;
+            for (size_t d = 0; d < D; ++d) {
+                auto [wd, lld] = opt_w_dom(d, om_h0, 1.0, w_h0[d]);
+                w_h0[d] = wd;
+                ll_h0 += lld;
+            }
+            out.log_l_h0_all_k1 = ll_h0;
+
+            // H1: shared K across all domains with per-domain weights
+            std::vector<Scalar> om_h1 = om_h0;
+            std::vector<std::vector<Scalar>> w_h1 = w_h0;
+            Scalar k_h1 = std::clamp<Scalar>(init_k, 0.05, 10.0);
+            Scalar ll_h1 = ll_h0;
+            for (Scalar k_seed : {Scalar(1.0), k_h1, Scalar(0.35), Scalar(2.5)}) {
+                Scalar s = 0.0;
+                for (size_t d = 0; d < D; ++d) s += eval_dom(d, om_h1, w_h1[d], k_seed);
+                if (s > ll_h1) { ll_h1 = s; k_h1 = k_seed; }
+            }
+            for (int cyc = 0; cyc < 2; ++cyc) {
+                auto eo = encode_om(om_h1);
+                std::vector<Scalar> x0 = {eo[0], eo[1], eo[2], std::log(std::clamp(k_h1, kMinK, 25.0))};
+                std::vector<Scalar> lb = {0.0, 1e-4, 0.0, std::log(kMinK)};
+                std::vector<Scalar> ub = {1.0, kMaxPurifyingW1, std::log(kMaxOmega), std::log(25.0)};
+                auto fn = [&](const std::vector<Scalar>& x) -> Scalar {
+                    auto om = decode_om(x[0], x[1], x[2]);
+                    Scalar kv = std::exp(x[3]);
+                    Scalar s = 0.0;
+                    for (size_t d = 0; d < D; ++d) s += eval_dom(d, om, w_h1[d], kv);
+                    return -s;
+                };
+                auto o = NelderMeadDynamic::minimize(fn, x0, lb, ub, 1e-4, 180);
+                if (-o.f > ll_h1) {
+                    om_h1 = decode_om(o.x[0], o.x[1], o.x[2]);
+                    k_h1 = std::exp(o.x[3]);
+                }
+                Scalar s = 0.0;
+                for (size_t d = 0; d < D; ++d) {
+                    auto [wd, lld] = opt_w_dom(d, om_h1, k_h1, w_h1[d]);
+                    w_h1[d] = wd;
+                    s += lld;
+                }
+                ll_h1 = s;
+            }
+            if (ll_h1 < ll_h0) { ll_h1 = ll_h0; k_h1 = 1.0; om_h1 = om_h0; w_h1 = w_h0; }
+            out.log_l_h1_shared_k = ll_h1;
+            out.shared_k = k_h1;
+
+            // H2: free K_d per domain with shared omegas_R and per-domain weights w_{R,d}
+            std::vector<Scalar> om_h2 = om_h1;
+            std::vector<std::vector<Scalar>> w_h2 = w_h1;
+            std::vector<Scalar> k_h2(D, k_h1);
+            Scalar ll_h2 = ll_h1;
+            for (int cyc = 0; cyc < 2; ++cyc) {
+                Scalar s_tot = 0.0;
+                for (size_t d = 0; d < D; ++d) {
+                    auto [wd, kd, lld] = opt_wk_dom(d, om_h2, w_h2[d], k_h2[d]);
+                    w_h2[d] = wd;
+                    k_h2[d] = kd;
+                    s_tot += lld;
+                }
+                ll_h2 = s_tot;
+                auto x0 = encode_om(om_h2);
+                auto fn = [&](const std::array<Scalar, 3>& x) -> Scalar {
+                    auto om = decode_om(x[0], x[1], x[2]);
+                    Scalar s = 0.0;
+                    for (size_t d = 0; d < D; ++d) s += eval_dom(d, om, w_h2[d], k_h2[d]);
+                    return -s;
+                };
+                auto o = NelderMeadND<3>::minimize(fn, x0, {0.0, 1e-4, 0.0}, {1.0, kMaxPurifyingW1, std::log(kMaxOmega)}, 1e-4, 150);
+                if (-o.f > ll_h2) {
+                    om_h2 = decode_om(o.x[0], o.x[1], o.x[2]);
+                    ll_h2 = -o.f;
+                }
+            }
+            if (ll_h2 < ll_h1) {
+                om_h2 = om_h1; w_h2 = w_h1; k_h2.assign(D, k_h1); ll_h2 = ll_h1;
+            }
+            out.log_l_h2_domain_k = ll_h2;
+            for (size_t d = 0; d < D; ++d) {
+                dom_om_R[d] = om_h2;
+                dom_wt_R[d] = w_h2[d];
+                dom_k[d] = k_h2[d];
+                dom_ll_alt[d] = eval_dom(d, om_h2, w_h2[d], k_h2[d]);
+                auto [w_n, ll_n] = opt_w_dom(d, om_h2, 1.0, w_h2[d]);
+                (void)w_n;
+                dom_ll_null[d] = ll_n;
+                if (dom_ll_alt[d] < dom_ll_null[d]) {
+                    dom_ll_alt[d] = dom_ll_null[d];
+                    dom_k[d] = 1.0;
+                }
+            }
+        } else {
+            // Independent mode: full per-domain (omegas_{R,d}, weights_{R,d})
+            auto opt_dom_full = [&](size_t d, bool free_k, Scalar fixed_k,
+                                    const std::vector<Scalar>& om0, const std::vector<Scalar>& wt0, Scalar k0) {
+                std::vector<Scalar> lb, ub;
+                theta_bounds(free_k, lb, ub, kMinK, 25.0);
+                RELAXDist di; di.omegas = om0; di.weights = wt0; di.k = free_k ? std::clamp(k0, kMinK, 25.0) : fixed_k;
+                std::vector<Scalar> x0 = encode_theta(di, free_k);
+                if (free_k) x0[5] = std::log(di.k);
+                auto fn = [&](const std::vector<Scalar>& x) -> Scalar {
+                    RELAXDist dc = decode_theta(x, free_k);
+                    Scalar kv = free_k ? dc.k : fixed_k;
+                    return -eval_dom(d, dc.omegas, dc.weights, kv);
+                };
+                auto o = NelderMeadDynamic::minimize(fn, x0, lb, ub, 1e-4, 220);
+                RELAXDist best_d = decode_theta(o.x, free_k);
+                if (!free_k) best_d.k = fixed_k;
+                return std::make_pair(best_d, -o.f);
+            };
+            Scalar ll_h0 = 0.0, ll_h2 = 0.0;
+            for (size_t d = 0; d < D; ++d) {
+                auto [dn, lln] = opt_dom_full(d, false, 1.0, init_om_r, init_wt_r, 1.0);
+                dom_ll_null[d] = lln;
+                ll_h0 += lln;
+                RELAXDist best_a = dn;
+                Scalar best_lla = lln;
+                for (Scalar ks : {Scalar(0.25), Scalar(0.6), Scalar(1.0), std::clamp(init_k, kMinK, 25.0), Scalar(2.0), Scalar(5.0)}) {
+                    auto [da, lla] = opt_dom_full(d, true, ks, dn.omegas, dn.weights, ks);
+                    if (lla > best_lla) { best_lla = lla; best_a = da; }
+                }
+                dom_om_R[d] = best_a.omegas;
+                dom_wt_R[d] = best_a.weights;
+                dom_k[d] = best_a.k;
+                dom_ll_alt[d] = best_lla;
+                ll_h2 += best_lla;
+            }
+            out.log_l_h0_all_k1 = ll_h0;
+            out.log_l_h2_domain_k = ll_h2;
+
+            // H1: 1D shared K over independent domain distributions
+            auto h1_obj = [&](Scalar log_k) -> Scalar {
+                Scalar kv = std::exp(log_k);
+                Scalar s = 0.0;
+                for (size_t d = 0; d < D; ++d) {
+                    auto [dm, llm] = opt_dom_full(d, false, kv, dom_om_R[d], dom_wt_R[d], kv);
+                    (void)dm;
+                    s += llm;
+                }
+                return -s;
+            };
+            Scalar k_h1 = 1.0, ll_h1 = ll_h0;
+            for (Scalar ks : {Scalar(0.25), Scalar(0.6), std::clamp(init_k, 0.05, 10.0), Scalar(2.0)}) {
+                Scalar v = -h1_obj(std::log(ks));
+                if (v > ll_h1) { ll_h1 = v; k_h1 = ks; }
+            }
+            auto [opt_lk, opt_nll] = Brent1D::minimize(
+                h1_obj, std::log(0.05), std::log(k_h1), std::log(25.0), 1e-2, 14);
+            if (-opt_nll > ll_h1) { ll_h1 = -opt_nll; k_h1 = std::exp(opt_lk); }
+            ll_h1 = std::clamp(ll_h1, ll_h0, ll_h2);
+            out.log_l_h1_shared_k = ll_h1;
+            out.shared_k = k_h1;
+        }
+
+        out.shared_vs_null_lrt = std::max<Scalar>(0.0, 2.0 * (out.log_l_h1_shared_k - out.log_l_h0_all_k1));
+        out.shared_vs_null_p_value = stats::chi2_p_value(out.shared_vs_null_lrt, 1.0);
+        out.heterogeneity_lrt = std::max<Scalar>(0.0, 2.0 * (out.log_l_h2_domain_k - out.log_l_h1_shared_k));
+        out.heterogeneity_p_value = (out.heterogeneity_df > 0)
+            ? stats::chi2_p_value(out.heterogeneity_lrt, static_cast<Scalar>(out.heterogeneity_df))
+            : 1.0;
+        out.domains_decoupled = (out.heterogeneity_p_value <= settings.p_value_threshold);
+
+        // Per-leaf partition map for coverage / truncation audit
+        std::vector<size_t> test_leaves, ref_leaves;
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf || node.id < 0 || static_cast<size_t>(node.id) >= leaf_to_taxon.size()) continue;
+            size_t tid = leaf_to_taxon[node.id];
+            if (tid >= aln.num_taxa) continue;
+            if (branch_partition[node.id] == 1) test_leaves.push_back(tid);
+            else if (branch_partition[node.id] == 0) ref_leaves.push_back(tid);
+        }
+
+        std::vector<size_t> p_order(D);
+        std::iota(p_order.begin(), p_order.end(), 0);
+        for (size_t d = 0; d < D; ++d) {
+            RELAXDomainFitRow row;
+            row.name = specs[d].name;
+            std::ostringstream rss;
+            for (size_t ri = 0; ri < specs[d].ranges_0based.size(); ++ri) {
+                if (ri > 0) rss << "+";
+                rss << (specs[d].ranges_0based[ri].first + 1) << "-" << (specs[d].ranges_0based[ri].second + 1);
+            }
+            row.range_1based = rss.str();
+            row.num_codons = specs[d].site_indices.size();
+            row.k = dom_k[d];
+            row.log_l_null = dom_ll_null[d];
+            row.log_l_alt = dom_ll_alt[d];
+            row.lrt = std::max<Scalar>(0.0, 2.0 * (row.log_l_alt - row.log_l_null));
+            row.p_value = stats::chi2_p_value(row.lrt, 1.0);
+            row.reference_distribution.omegas = dom_om_R[d];
+            row.reference_distribution.weights = dom_wt_R[d];
+            row.test_distribution.weights = dom_wt_R[d];
+            row.test_distribution.omegas.resize(3);
+            for (int c = 0; c < 3; ++c) {
+                row.test_distribution.omegas[c] = (dom_om_R[d][c] <= 1e-12)
+                    ? ((row.k > 0) ? 0.0 : 1.0)
+                    : std::clamp<Scalar>(std::pow(dom_om_R[d][c], row.k), 1e-6, kMaxOmega);
+            }
+            auto avg_cov = [&](const std::vector<size_t>& tids) -> Scalar {
+                if (tids.empty() || row.num_codons == 0) return 1.0;
+                Scalar tot = 0.0;
+                for (size_t tid : tids) {
+                    size_t ok = 0;
+                    for (size_t s : specs[d].site_indices) {
+                        if (s < aln.sequences[tid].codons.size() && aln.sequences[tid].codons[s] >= 0) ok++;
+                    }
+                    tot += static_cast<Scalar>(ok) / static_cast<Scalar>(row.num_codons);
+                }
+                return tot / static_cast<Scalar>(tids.size());
+            };
+            row.mean_test_coverage = avg_cov(test_leaves);
+            row.mean_reference_coverage = avg_cov(ref_leaves);
+            row.test_to_ref_coverage_ratio = (row.mean_reference_coverage > 1e-6)
+                ? (row.mean_test_coverage / row.mean_reference_coverage) : 1.0;
+            row.truncation_flag = (row.mean_test_coverage < 0.50 && row.mean_reference_coverage >= 0.75);
+            out.domains[d] = std::move(row);
+        }
+
+        std::sort(p_order.begin(), p_order.end(), [&](size_t a, size_t b) {
+            return out.domains[a].p_value < out.domains[b].p_value;
+        });
+        Scalar run_max = 0.0;
+        for (size_t rank = 0; rank < D; ++rank) {
+            size_t idx = p_order[rank];
+            Scalar adj = std::min<Scalar>(1.0, out.domains[idx].p_value * static_cast<Scalar>(D - rank));
+            run_max = std::max(run_max, adj);
+            out.domains[idx].holm_p_value = run_max;
+            if (out.domains[idx].holm_p_value <= settings.p_value_threshold) {
+                out.domains[idx].call = (out.domains[idx].k < 1.0) ? "Relaxed" : "Intensified";
+            } else {
+                out.domains[idx].call = "Baseline";
+            }
+        }
+        return out;
     }
 };
 

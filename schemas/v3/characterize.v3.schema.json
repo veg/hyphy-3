@@ -16,6 +16,7 @@
     "coevolution_pairs",
     "compositional_audit",
     "gene_wide_selection",
+    "genetic_code_audit",
     "input_admission_audit",
     "mutational_context_alert",
     "recombination_bridges",
@@ -104,6 +105,8 @@
               "raw_nt_length": { "type": "integer", "minimum": 0 },
               "codon_length": { "type": "integer", "minimum": 0 },
               "internal_stops_frame0": { "type": "integer", "minimum": 0 },
+              "repaired_frameshifts": { "type": "integer", "minimum": 0 },
+              "masked_internal_stops": { "type": "integer", "minimum": 0 },
               "max_homology_z": { "type": "number" },
               "max_aa_identity": { "type": "number", "minimum": 0, "maximum": 1 }
             },
@@ -116,6 +119,8 @@
               "raw_nt_length",
               "codon_length",
               "internal_stops_frame0",
+              "repaired_frameshifts",
+              "masked_internal_stops",
               "max_homology_z",
               "max_aa_identity"
             ]
@@ -185,6 +190,11 @@
           "peak_end_codon": { "type": "integer", "minimum": 1 },
           "segment_delta_log_l": { "type": "number" },
           "p_value": { "type": "number", "minimum": 0, "maximum": 1 },
+          "p_value_raw": { "type": "number", "minimum": 0, "maximum": 1 },
+          "network_bridges_total": { "type": "integer", "minimum": 0 },
+          "proposals_tested_bonferroni_m": { "type": "integer", "minimum": 0 },
+          "permutation_replicates_b": { "type": "integer", "minimum": 0 },
+          "permutation_exceedances": { "type": "integer", "minimum": 0 },
           "routed_to_spr_tree": { "type": "boolean" }
         },
         "required": [
@@ -195,9 +205,48 @@
           "peak_end_codon",
           "segment_delta_log_l",
           "p_value",
+          "p_value_raw",
+          "network_bridges_total",
+          "proposals_tested_bonferroni_m",
+          "permutation_replicates_b",
+          "permutation_exceedances",
           "routed_to_spr_tree"
         ]
       }
+    },
+    "genetic_code_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evaluated": { "type": "boolean" },
+        "conflict_detected": { "type": "boolean" },
+        "auto_switched": { "type": "boolean" },
+        "requested_code": { "type": "string" },
+        "active_code": { "type": "string" },
+        "recommended_code": { "type": "string" },
+        "internal_base_stops": { "type": "integer", "minimum": 0 },
+        "taxa_with_internal_base_stops": { "type": "integer", "minimum": 0 },
+        "base_m0_log_l": { "type": ["number", "null"] },
+        "best_m0_log_l": { "type": ["number", "null"] },
+        "delta_log_l": { "type": ["number", "null"] },
+        "delta_bic": { "type": ["number", "null"] },
+        "warning": { "type": "string" }
+      },
+      "required": [
+        "evaluated",
+        "conflict_detected",
+        "auto_switched",
+        "requested_code",
+        "active_code",
+        "recommended_code",
+        "internal_base_stops",
+        "taxa_with_internal_base_stops",
+        "base_m0_log_l",
+        "best_m0_log_l",
+        "delta_log_l",
+        "delta_bic",
+        "warning"
+      ]
     },
     "compositional_audit": {
       "type": "object",
@@ -297,6 +346,50 @@
               "relax_call"
             ]
           }
+        },
+        "domain_relax_enabled": { "type": "boolean" },
+        "domain_omega_mode": { "type": "string" },
+        "domain_heterogeneity_lrt": { "type": ["number", "null"], "minimum": 0 },
+        "domain_heterogeneity_p_value": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "domains_decoupled": { "type": "boolean" },
+        "domain_fits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "range_1based": { "type": "string" },
+              "num_codons": { "type": "integer", "minimum": 0 },
+              "k": { "type": ["number", "null"], "minimum": 0 },
+              "log_l_null": { "type": ["number", "null"] },
+              "log_l_alt": { "type": ["number", "null"] },
+              "lrt": { "type": ["number", "null"], "minimum": 0 },
+              "p_value": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "holm_p_value": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "call": { "type": "string" },
+              "mean_test_coverage": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "mean_reference_coverage": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "test_to_ref_coverage_ratio": { "type": ["number", "null"], "minimum": 0 },
+              "truncation_flag": { "type": "boolean" }
+            },
+            "required": [
+              "name",
+              "range_1based",
+              "num_codons",
+              "k",
+              "log_l_null",
+              "log_l_alt",
+              "lrt",
+              "p_value",
+              "holm_p_value",
+              "call",
+              "mean_test_coverage",
+              "mean_reference_coverage",
+              "test_to_ref_coverage_ratio",
+              "truncation_flag"
+            ]
+          }
         }
       },
       "required": [
@@ -312,7 +405,13 @@
         "clade_relax_p_value",
         "clade_relax_call",
         "contrast_fel_differing_sites",
-        "regime_groups"
+        "regime_groups",
+        "domain_relax_enabled",
+        "domain_omega_mode",
+        "domain_heterogeneity_lrt",
+        "domain_heterogeneity_p_value",
+        "domains_decoupled",
+        "domain_fits"
       ]
     },
     "spatial_domains": {
@@ -354,7 +453,15 @@
           "gene_mean_alpha": { "type": "number", "minimum": 0 },
           "suppression_ratio": { "type": "number", "minimum": 0 },
           "z_score": { "type": "number" },
-          "p_value": { "type": "number", "minimum": 0, "maximum": 1 }
+          "p_value": { "type": "number", "minimum": 0, "maximum": 1 },
+          "mechanism_call": { "type": "string" },
+          "best_alt_frame": { "type": "string" },
+          "rho_rna": { "type": ["number", "null"] },
+          "omega_alt": { "type": ["number", "null"] },
+          "alt_stop_free_fraction": { "type": ["number", "null"] },
+          "dll_rna_vs_f0": { "type": ["number", "null"] },
+          "dll_dual_vs_rna": { "type": ["number", "null"] },
+          "dll_dual_vs_stopfree": { "type": ["number", "null"] }
         },
         "required": [
           "start_codon",
@@ -363,7 +470,15 @@
           "gene_mean_alpha",
           "suppression_ratio",
           "z_score",
-          "p_value"
+          "p_value",
+          "mechanism_call",
+          "best_alt_frame",
+          "rho_rna",
+          "omega_alt",
+          "alt_stop_free_fraction",
+          "dll_rna_vs_f0",
+          "dll_dual_vs_rna",
+          "dll_dual_vs_stopfree"
         ]
       }
     },
@@ -406,7 +521,12 @@
           "cosine_similarity": { "type": "number", "minimum": -1, "maximum": 1 },
           "p_value": { "type": "number", "minimum": 0, "maximum": 1 },
           "bh_q_value": { "type": "number", "minimum": 0, "maximum": 1 },
-          "top_co_mutating_branches": { "type": "string" }
+          "top_co_mutating_branches": { "type": "string" },
+          "j_frobenius": { "type": "number", "minimum": 0 },
+          "j_ref_pair": { "type": "number" },
+          "esm2_contact_prob": { "type": "number", "minimum": 0, "maximum": 1 },
+          "top_favorable_pairs": { "type": "string" },
+          "top_clash_pairs": { "type": "string" }
         },
         "required": [
           "site_i",
@@ -458,6 +578,19 @@
           "lof_bayes_factor": { "type": "number", "minimum": 0 },
           "lof_p_value": { "type": "number", "minimum": 0, "maximum": 1 },
           "lof_flagged": { "type": "boolean" },
+          "has_frame_or_stop_disruption": { "type": "boolean" },
+          "repaired_frameshifts": { "type": "integer", "minimum": 0 },
+          "masked_internal_stops": { "type": "integer", "minimum": 0 },
+          "all_descendants_frame_disrupted": { "type": "boolean" },
+          "constraint_anomaly_tier": {
+            "type": "string",
+            "enum": [
+              "None",
+              "Verified_Pseudogene",
+              "Dispersed_Core_Relaxation",
+              "Localized_Core_Cluster_Suspect"
+            ]
+          },
           "core_invaded_sites": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
           "episodic_site_count": { "type": "integer", "minimum": 0 }
         },
@@ -489,6 +622,11 @@
           "lof_bayes_factor",
           "lof_p_value",
           "lof_flagged",
+          "has_frame_or_stop_disruption",
+          "repaired_frameshifts",
+          "masked_internal_stops",
+          "all_descendants_frame_disrupted",
+          "constraint_anomaly_tier",
           "core_invaded_sites",
           "episodic_site_count"
         ]
@@ -509,6 +647,8 @@
           "active_topology_label": { "type": "string" },
           "spatial_domain": { "type": "string" },
           "in_synonymous_island": { "type": "boolean" },
+          "invariant_aa_zero_ds": { "type": "boolean" },
+          "expected_neutral_nonsyn": { "type": ["number", "null"], "minimum": 0 },
           "alpha": { "type": "number", "minimum": 0 },
           "beta_pervasive": { "type": "number", "minimum": 0 },
           "fel_lrt": { "type": "number", "minimum": 0 },
@@ -544,6 +684,7 @@
           "max_convergent_transitions": { "type": "integer", "minimum": 0 },
           "dominant_target_aa": { "type": "string" },
           "exchangeability_stat": { "type": "number", "minimum": 0 },
+          "exchangeability_raw_p_value": { "type": "number", "minimum": 0, "maximum": 1 },
           "exchangeability_p_value": { "type": "number", "minimum": 0, "maximum": 1 },
           "exchangeability_bh_q": { "type": "number", "minimum": 0, "maximum": 1 },
           "exchangeability_mode": { "type": "string" },
@@ -564,8 +705,11 @@
           "toggle_regime": { "type": "string" },
           "cpg_hypermutable_context": { "type": "boolean" },
           "apobec_motif_context": { "type": "boolean" },
+          "rate_simes_bh_q": { "type": "number", "minimum": 0, "maximum": 1 },
           "simes_omnibus_p": { "type": "number", "minimum": 0, "maximum": 1 },
           "simes_omnibus_q": { "type": "number", "minimum": 0, "maximum": 1 },
+          "simes_omnibus_div_p": { "type": "number", "minimum": 0, "maximum": 1 },
+          "simes_omnibus_div_q": { "type": "number", "minimum": 0, "maximum": 1 },
           "classification": { "type": "string" },
           "artifact_eliminated": { "type": "boolean" },
           "expected_omega_esm": { "type": ["number", "null"] },
@@ -597,6 +741,8 @@
           "active_topology_label",
           "spatial_domain",
           "in_synonymous_island",
+          "invariant_aa_zero_ds",
+          "expected_neutral_nonsyn",
           "alpha",
           "beta_pervasive",
           "fel_lrt",
@@ -629,14 +775,18 @@
           "max_convergent_transitions",
           "dominant_target_aa",
           "exchangeability_stat",
+          "exchangeability_raw_p_value",
           "exchangeability_p_value",
           "exchangeability_bh_q",
           "exchangeability_mode",
           "key_property_driver",
           "cpg_hypermutable_context",
           "apobec_motif_context",
+          "rate_simes_bh_q",
           "simes_omnibus_p",
           "simes_omnibus_q",
+          "simes_omnibus_div_p",
+          "simes_omnibus_div_q",
           "classification",
           "artifact_eliminated"
         ]
@@ -661,6 +811,11 @@
         "branches_intensified": { "type": "integer", "minimum": 0 },
         "branches_relaxed": { "type": "integer", "minimum": 0 },
         "branches_loss_of_constraint": { "type": "integer", "minimum": 0 },
+        "branches_verified_pseudogene": { "type": "integer", "minimum": 0 },
+        "branches_dispersed_core_relaxation": { "type": "integer", "minimum": 0 },
+        "branches_localized_assembly_alert": { "type": "integer", "minimum": 0 },
+        "coevolution_pairs_total_q10": { "type": "integer", "minimum": 0 },
+        "coevolution_pairs_total_q20": { "type": "integer", "minimum": 0 },
         "false_positive_sites_eliminated": { "type": "integer", "minimum": 0 },
         "true_positive_sites_rescued": { "type": "integer", "minimum": 0 },
         "sites_esm_pervasive_diversifying": { "type": "integer", "minimum": 0 },
@@ -685,6 +840,11 @@
         "branches_intensified",
         "branches_relaxed",
         "branches_loss_of_constraint",
+        "branches_verified_pseudogene",
+        "branches_dispersed_core_relaxation",
+        "branches_localized_assembly_alert",
+        "coevolution_pairs_total_q10",
+        "coevolution_pairs_total_q20",
         "false_positive_sites_eliminated",
         "true_positive_sites_rescued"
       ]
