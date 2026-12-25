@@ -137,7 +137,8 @@ int run_forecast(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".FORECAST.json");
-    print_forecast_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_forecast_banner();
 
     LoadedCodonDataset ds;
     if (!load_codon_dataset(cli, ds, false)) {

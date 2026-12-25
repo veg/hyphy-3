@@ -111,7 +111,8 @@ inline Scalar mixture_chi2_p_value(Scalar lrt, Scalar w1, Scalar w2) {
 /**
  * Small-sample corrected Akaike Information Criterion (AICc):
  *   AICc = -2 * log_l + 2 * k * n / (n - k - 1)
- * Falls back to standard AIC (-2 * log_l + 2 * k) when n <= k + 1.
+ * When n <= k + 1, evaluates at the continuous finite floor eff_n = k + 2
+ * (matching n = k + 2 continuously and staying strictly increasing in k).
  */
 inline Scalar compute_aicc(Scalar log_l, size_t k_params, size_t n_obs) {
     Scalar k = static_cast<Scalar>(k_params);
@@ -119,7 +120,8 @@ inline Scalar compute_aicc(Scalar log_l, size_t k_params, size_t n_obs) {
     if (n > k + 1.0) {
         return -2.0 * log_l + (2.0 * k * n) / (n - k - 1.0);
     }
-    return -2.0 * log_l + 2.0 * k;
+    Scalar eff_n = k + 2.0;
+    return -2.0 * log_l + 2.0 * k * eff_n;
 }
 
 /**

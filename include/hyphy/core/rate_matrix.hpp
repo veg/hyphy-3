@@ -7,6 +7,7 @@
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 #include <cmath>
+#include <list>
 #include <stdexcept>
 
 namespace hyphy::core {
@@ -162,6 +163,7 @@ public:
     Matrix V_pi;
 
     Scalar scale_factor = 1.0;
+    Scalar max_sym_scale = 1.0;
 
     struct SubstitutionRates {
         Scalar rate_single = 0.0;
@@ -303,6 +305,7 @@ public:
         inv_eigenvectors = eigenvectors.transpose();
         U_pi = inv_sqrt_pi.asDiagonal() * eigenvectors;
         V_pi = inv_eigenvectors * sqrt_pi.asDiagonal();
+        max_sym_scale = (S > 0) ? (sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff()) : Scalar(1.0);
     }
 
     Matrix transition_matrix(Scalar branch_length) const {
@@ -362,12 +365,34 @@ public:
     void apply_transition_to_vec(Scalar branch_length, const VecInT& v, int8_t leaf_state,
                                  VecTmpT& tmp, VecOutT& out, Scalar min_floor = 0.0) const {
         const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
+        if (branch_length <= Scalar(0.0)) {
+            if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
+                out.setZero(V_pi.rows());
+                out(leaf_state) = std::max<Scalar>(Scalar(1.0), eff_floor);
+            } else {
+                out = v.cwiseMax(eff_floor);
+            }
+            return;
+        }
         if (leaf_state >= 0 && leaf_state < V_pi.cols()) {
             tmp = V_pi.col(leaf_state);
             tmp.array() *= (eigenvalues * branch_length).array().exp();
             out.noalias() = U_pi * tmp;
             out = out.cwiseMax(eff_floor);
             return;
+        }
+        if (eff_floor == Scalar(0.0) && max_sym_scale <= Scalar(1e4)) {
+            const Scalar v_max = v.maxCoeff();
+            if (v_max <= Scalar(0.0)) {
+                out.setZero(U_pi.rows());
+                return;
+            }
+            tmp.noalias() = V_pi * v;
+            tmp.array() *= (eigenvalues * branch_length).array().exp();
+            out.noalias() = U_pi * tmp;
+            if (out.minCoeff() > Scalar(1e-11) * v_max) {
+                return;
+            }
         }
         thread_local Matrix U_scaled;
         thread_local Matrix P_scratch;
@@ -686,16 +711,13 @@ struct ExpCMCodeStructure {
     }
 
     static const ExpCMCodeStructure& get(const GeneticCode& gcode) {
-        thread_local std::vector<ExpCMCodeStructure> cache;
+        thread_local std::list<ExpCMCodeStructure> cache;
         for (const auto& entry : cache) {
             if (entry.code_id == gcode.id && entry.N == gcode.num_sense_codons &&
                 entry.sense_codons == gcode.sense_codons &&
                 entry.sense_codon_aa == gcode.sense_codon_aa) {
                 return entry;
             }
-        }
-        if (cache.size() >= 8) {
-            cache.erase(cache.begin());
         }
         cache.emplace_back();
         cache.back().build(gcode);
@@ -925,10 +947,11 @@ struct ExpCMSiteEigen {
     Matrix61Codon U_pi = Matrix61Codon::Zero(); // diag(p_r^{-1/2}) V
     Matrix61Codon V_pi = Matrix61Codon::Zero(); // V^T diag(p_r^{1/2})
     bool is_reversible = true;
+    Scalar max_sym_scale = 1.0;
     Matrix61Codon P_fallback = Matrix61Codon::Zero();
 
     void decompose_symmetric(
-        const Matrix61Codon::Base& S_sym,
+        const Eigen::Ref<const Eigen::MatrixXd>& S_sym,
         const Vector61Codon& pi_site,
         const Vector61Codon& sqrt_p,
         const Vector61Codon& inv_sqrt_p
@@ -938,7 +961,7 @@ struct ExpCMSiteEigen {
         sqrt_pi = sqrt_p;
         inv_sqrt_pi = inv_sqrt_p;
 
-        Eigen::SelfAdjointEigenSolver<Matrix61Codon::Base> solver(S_sym);
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(S_sym);
         if (solver.info() != Eigen::Success) {
             throw std::runtime_error("ExpCM site eigendecomposition failed");
         }
@@ -947,6 +970,7 @@ struct ExpCMSiteEigen {
         const auto& V = solver.eigenvectors();
         U_pi = inv_sqrt_pi.asDiagonal() * V;
         V_pi = V.transpose() * sqrt_pi.asDiagonal();
+        max_sym_scale = (sqrt_pi.size() > 0) ? (sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff()) : Scalar(1.0);
     }
 
     void decompose(const Matrix61Codon& P, const Vector61Codon& pi_site) {
@@ -960,7 +984,7 @@ struct ExpCMSiteEigen {
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
 
-        Matrix61Codon::Base S = sqrt_pi.asDiagonal() * P * inv_sqrt_pi.asDiagonal();
+        Eigen::MatrixXd S = (sqrt_pi.asDiagonal() * P * inv_sqrt_pi.asDiagonal()).eval();
         const Scalar asym = (S - S.transpose()).cwiseAbs().maxCoeff();
         const Scalar scale = std::max<Scalar>(1.0, S.cwiseAbs().maxCoeff());
         if (asym > Scalar(1e-7) * scale) {
@@ -1043,6 +1067,15 @@ struct ExpCMSiteEigen {
     void apply_transition_to_vec(Scalar branch_length, const VecInT& v, int8_t leaf_state,
                                  VecTmpT& tmp, VecOutT& out, Scalar min_floor = 0.0) const {
         const Scalar eff_floor = std::max<Scalar>(0.0, min_floor);
+        if (branch_length <= Scalar(0.0)) {
+            if (leaf_state >= 0 && leaf_state < (is_reversible ? V_pi.cols() : P_fallback.cols())) {
+                out.setZero(is_reversible ? V_pi.rows() : P_fallback.rows());
+                out(leaf_state) = std::max<Scalar>(Scalar(1.0), eff_floor);
+            } else {
+                out = v.cwiseMax(eff_floor);
+            }
+            return;
+        }
         if (!is_reversible) {
             Matrix61Codon P_t = matrix_exp_ss(P_fallback * branch_length).cwiseMax(eff_floor);
             if (leaf_state >= 0 && leaf_state < P_t.cols()) {
@@ -1059,12 +1092,28 @@ struct ExpCMSiteEigen {
             out = out.cwiseMax(eff_floor);
             return;
         }
+        if (eff_floor == Scalar(0.0) && max_sym_scale <= Scalar(1e4)) {
+            const Scalar v_max = v.maxCoeff();
+            if (v_max <= Scalar(0.0)) {
+                out.setZero(U_pi.rows());
+                return;
+            }
+            tmp.noalias() = V_pi * v;
+            tmp.array() *= (eigenvalues * branch_length).array().exp();
+            out.noalias() = U_pi * tmp;
+            if (out.minCoeff() > Scalar(1e-11) * v_max) {
+                return;
+            }
+        }
         thread_local Matrix61Codon U_scaled;
         thread_local Matrix61Codon P_scratch;
         tmp = (eigenvalues * branch_length).array().exp();
         U_scaled.noalias() = U_pi * tmp.asDiagonal();
         P_scratch.noalias() = U_scaled * V_pi;
         P_scratch = P_scratch.cwiseMax(eff_floor);
+        if (eff_floor == Scalar(0.0)) {
+            normalize_stochastic_rows(P_scratch);
+        }
         out.noalias() = P_scratch * v;
     }
 };
@@ -1210,6 +1259,8 @@ struct HyphAeonMultiHitQMut {
     Matrix61Codon Q_nsyn;
     Vector61Codon pi_cf;
     Scalar db_err = 0.0;
+    bool has_2h = false;
+    bool has_3h = false;
 };
 
 /**
@@ -1300,6 +1351,8 @@ inline HyphAeonMultiHitQMut build_hyphaeon_multihit_qmut(
         }
     }
     out.db_err = max_db;
+    out.has_2h = (d2 > Scalar(0.0));
+    out.has_3h = (d3 > Scalar(0.0));
     return out;
 }
 
@@ -1320,19 +1373,41 @@ inline void build_hyphaeon_site_eigen(
     HyphAeonSiteEigen& out_eigen
 ) {
     const int N = code_struct.N;
-    Vector61Codon w_c(N);
     Scalar max_w = -std::numeric_limits<Scalar>::infinity();
     for (int x = 0; x < N; ++x) {
         const int8_t aa = code_struct.codon_aa_idx[static_cast<size_t>(x)];
-        const Scalar wv = (aa >= 0 && aa < 20) ? static_cast<Scalar>(w_aa(aa)) : Scalar(0.0);
-        w_c(x) = wv;
-        if (wv > max_w) max_w = wv;
+        if (aa >= 0 && aa < 20) {
+            const Scalar wv = static_cast<Scalar>(w_aa(aa));
+            if (wv > max_w) max_w = wv;
+        }
     }
+    if (!std::isfinite(max_w)) max_w = Scalar(0.0);
+
+    Scalar w_aa_shift[20];
+    for (int a = 0; a < 20; ++a) {
+        w_aa_shift[a] = std::max<Scalar>(static_cast<Scalar>(w_aa(a)) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
+    }
+
+    Scalar phi_aa[20][20];
+    if (omega_i > Scalar(0.0)) {
+        for (int a = 0; a < 20; ++a) {
+            phi_aa[a][a] = Scalar(1.0);
+            for (int b = 0; b < 20; ++b) {
+                if (a != b) {
+                    phi_aa[a][b] = phi_cap(w_aa_shift[b] - w_aa_shift[a], m_max);
+                }
+            }
+        }
+    }
+
     Vector61Codon w_shift(N);
     Vector61Codon pi_site(N);
     Scalar z_sum = 0.0;
     for (int x = 0; x < N; ++x) {
-        const Scalar ws = std::max<Scalar>(w_c(x) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
+        const int8_t aa = code_struct.codon_aa_idx[static_cast<size_t>(x)];
+        const Scalar ws = (aa >= 0 && aa < 20)
+            ? w_aa_shift[aa]
+            : std::max<Scalar>(Scalar(0.0) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
         w_shift(x) = ws;
         const Scalar p = qmut.pi_cf(x) * std::exp(ws);
         pi_site(x) = p;
@@ -1358,14 +1433,18 @@ inline void build_hyphaeon_site_eigen(
             if (e.is_syn) {
                 Q(e.x, e.y) = alpha_i * qmut.Q_syn(e.x, e.y);
             } else if (omega_scale > Scalar(0.0)) {
-                const Scalar delta = w_shift(e.y) - w_shift(e.x);
-                Q(e.x, e.y) = alpha_i * omega_scale * qmut.Q_nsyn(e.x, e.y) * phi_cap(delta, m_max);
+                const Scalar ph = (e.aa_x >= 0 && e.aa_y >= 0)
+                    ? phi_aa[e.aa_x][e.aa_y]
+                    : phi_cap(w_shift(e.y) - w_shift(e.x), m_max);
+                Q(e.x, e.y) = alpha_i * omega_scale * qmut.Q_nsyn(e.x, e.y) * ph;
             }
         }
     };
     add_edges(code_struct.edges, omega_i);
-    if ((qmut.Q_syn.cwiseAbs().maxCoeff() > Scalar(0.0) || qmut.Q_nsyn.cwiseAbs().maxCoeff() > Scalar(0.0))) {
+    if (qmut.has_2h) {
         add_edges(code_struct.edges_2nt, omega_i);
+    }
+    if (qmut.has_3h) {
         add_edges(code_struct.edges_3nt, omega_i);
     }
     for (int x = 0; x < N; ++x) {
@@ -1375,6 +1454,124 @@ inline void build_hyphaeon_site_eigen(
     Matrix61Codon::Base S = sqrt_p.asDiagonal() * Q * inv_sqrt_p.asDiagonal();
     S = Scalar(0.5) * (S + S.transpose());
     out_eigen.decompose_symmetric(S, pi_site, sqrt_p, inv_sqrt_p);
+}
+
+/**
+ * Precomputed linear-in-omega symmetric split S(alpha, omega) = alpha * (S_syn + omega * S_nsyn)
+ * for a fixed site landscape w_aa, allowing zero-edge / zero-phi_cap eigendecomposition across
+ * omega grids and finite-difference probes.
+ */
+struct SiteHyphAeonLinearSplit {
+    Vector61Codon pi_site;
+    Vector61Codon sqrt_p;
+    Vector61Codon inv_sqrt_p;
+    Matrix61Codon::Base S_syn;
+    Matrix61Codon::Base S_nsyn;
+
+    void decompose_for_omega(Scalar omega_i, HyphAeonSiteEigen& out_eigen, Scalar alpha_i = Scalar(1.0)) const {
+        if (omega_i <= Scalar(0.0)) {
+            if (alpha_i == Scalar(1.0)) {
+                out_eigen.decompose_symmetric(S_syn, pi_site, sqrt_p, inv_sqrt_p);
+            } else {
+                Matrix61Codon::Base S = alpha_i * S_syn;
+                out_eigen.decompose_symmetric(S, pi_site, sqrt_p, inv_sqrt_p);
+            }
+            return;
+        }
+        Matrix61Codon::Base S = (alpha_i == Scalar(1.0))
+            ? (S_syn + omega_i * S_nsyn).eval()
+            : (alpha_i * (S_syn + omega_i * S_nsyn)).eval();
+        out_eigen.decompose_symmetric(S, pi_site, sqrt_p, inv_sqrt_p);
+    }
+};
+
+template <typename Derived>
+inline void build_site_hyphaeon_linear_split(
+    const ExpCMCodeStructure& code_struct,
+    const HyphAeonMultiHitQMut& qmut,
+    const Eigen::MatrixBase<Derived>& w_aa,
+    Scalar m_max,
+    SiteHyphAeonLinearSplit& out
+) {
+    const int N = code_struct.N;
+    Scalar max_w = -std::numeric_limits<Scalar>::infinity();
+    for (int x = 0; x < N; ++x) {
+        const int8_t aa = code_struct.codon_aa_idx[static_cast<size_t>(x)];
+        if (aa >= 0 && aa < 20) {
+            const Scalar wv = static_cast<Scalar>(w_aa(aa));
+            if (wv > max_w) max_w = wv;
+        }
+    }
+    if (!std::isfinite(max_w)) max_w = Scalar(0.0);
+
+    Scalar w_aa_shift[20];
+    for (int a = 0; a < 20; ++a) {
+        w_aa_shift[a] = std::max<Scalar>(static_cast<Scalar>(w_aa(a)) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
+    }
+
+    Scalar phi_aa[20][20];
+    for (int a = 0; a < 20; ++a) {
+        phi_aa[a][a] = Scalar(1.0);
+        for (int b = 0; b < 20; ++b) {
+            if (a != b) {
+                phi_aa[a][b] = phi_cap(w_aa_shift[b] - w_aa_shift[a], m_max);
+            }
+        }
+    }
+
+    Vector61Codon w_shift(N);
+    out.pi_site.resize(N);
+    Scalar z_sum = 0.0;
+    for (int x = 0; x < N; ++x) {
+        const int8_t aa = code_struct.codon_aa_idx[static_cast<size_t>(x)];
+        const Scalar ws = (aa >= 0 && aa < 20)
+            ? w_aa_shift[aa]
+            : std::max<Scalar>(Scalar(0.0) - max_w, HYPHAEON_MIN_REL_LOG_FITNESS);
+        w_shift(x) = ws;
+        const Scalar p = qmut.pi_cf(x) * std::exp(ws);
+        out.pi_site(x) = p;
+        z_sum += p;
+    }
+    if (z_sum > Scalar(0.0)) {
+        out.pi_site /= z_sum;
+    } else {
+        out.pi_site = qmut.pi_cf;
+    }
+
+    out.sqrt_p.resize(N);
+    out.inv_sqrt_p.resize(N);
+    for (int x = 0; x < N; ++x) {
+        const Scalar sp = std::sqrt(std::max<Scalar>(out.pi_site(x), Scalar(1e-300)));
+        out.sqrt_p(x) = sp;
+        out.inv_sqrt_p(x) = Scalar(1.0) / sp;
+    }
+
+    Matrix61Codon Q_s = Matrix61Codon::Zero(N, N);
+    Matrix61Codon Q_n = Matrix61Codon::Zero(N, N);
+    auto add_edges = [&](const auto& edge_list) {
+        for (const auto& e : edge_list) {
+            if (e.is_syn) {
+                Q_s(e.x, e.y) = qmut.Q_syn(e.x, e.y);
+            } else {
+                const Scalar ph = (e.aa_x >= 0 && e.aa_y >= 0)
+                    ? phi_aa[e.aa_x][e.aa_y]
+                    : phi_cap(w_shift(e.y) - w_shift(e.x), m_max);
+                Q_n(e.x, e.y) = qmut.Q_nsyn(e.x, e.y) * ph;
+            }
+        }
+    };
+    add_edges(code_struct.edges);
+    if (qmut.has_2h) add_edges(code_struct.edges_2nt);
+    if (qmut.has_3h) add_edges(code_struct.edges_3nt);
+    for (int x = 0; x < N; ++x) {
+        Q_s(x, x) = -Q_s.row(x).sum();
+        Q_n(x, x) = -Q_n.row(x).sum();
+    }
+
+    out.S_syn = out.sqrt_p.asDiagonal() * Q_s * out.inv_sqrt_p.asDiagonal();
+    out.S_syn = Scalar(0.5) * (out.S_syn + out.S_syn.transpose());
+    out.S_nsyn = out.sqrt_p.asDiagonal() * Q_n * out.inv_sqrt_p.asDiagonal();
+    out.S_nsyn = Scalar(0.5) * (out.S_nsyn + out.S_nsyn.transpose());
 }
 
 } // namespace hyphy::core

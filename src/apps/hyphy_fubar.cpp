@@ -116,7 +116,8 @@ int run_fubar(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".FUBAR.json");
-    print_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_banner();
 
     LoadedCodonDataset ds;
     if (!load_codon_dataset(cli, ds, false)) {

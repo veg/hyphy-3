@@ -394,6 +394,7 @@ struct PRIMESparseTemplate {
     size_t K = 0;
     size_t num_diff_groups = 0;
     bool symmetric_props = true;
+    Scalar max_sym_scale = 1.0;
 
     Vector pi;
     Vector sqrt_pi;
@@ -420,6 +421,7 @@ struct PRIMESparseTemplate {
             sqrt_pi(i) = std::sqrt(std::max(pi(i), Scalar(1e-12)));
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
+        max_sym_scale = (S > 0) ? (sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff()) : Scalar(1.0);
 
         const Scalar r_nuc[4][4] = {
             {0.0, gtr.theta_AC, 1.0, gtr.theta_AT},
@@ -531,6 +533,7 @@ public:
         pi = tpl.pi;
         sqrt_pi = tpl.sqrt_pi;
         inv_sqrt_pi = tpl.inv_sqrt_pi;
+        max_sym_scale = tpl.max_sym_scale;
 
         thread_local std::vector<Scalar> tl_psi;
         tl_psi.resize(tpl.num_diff_groups);
@@ -596,6 +599,7 @@ public:
             sqrt_pi(i) = std::sqrt(std::max(pi(i), 1e-12));
             inv_sqrt_pi(i) = 1.0 / sqrt_pi(i);
         }
+        max_sym_scale = (S > 0) ? (sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff()) : Scalar(1.0);
 
         Scalar r_nuc[4][4] = {
             {0.0, gtr.theta_AC, 1.0, gtr.theta_AT},
@@ -651,13 +655,14 @@ public:
         Matrix S_mat = sqrt_pi.asDiagonal() * Q * inv_sqrt_pi.asDiagonal();
         S_mat = 0.5 * (S_mat + S_mat.transpose());
 
-        Eigen::SelfAdjointEigenSolver<Matrix> solver(S_mat);
-        if (solver.info() != Eigen::Success) {
+        thread_local Eigen::SelfAdjointEigenSolver<Matrix> tl_solver;
+        tl_solver.compute(S_mat);
+        if (tl_solver.info() != Eigen::Success) {
             throw std::runtime_error("PRIMEMatrix eigendecomposition failed");
         }
 
-        eigenvalues = solver.eigenvalues().cwiseMin(0.0);
-        eigenvectors = solver.eigenvectors();
+        eigenvalues = tl_solver.eigenvalues().cwiseMin(0.0);
+        eigenvectors = tl_solver.eigenvectors();
         inv_eigenvectors = eigenvectors.transpose();
         U_pi = inv_sqrt_pi.asDiagonal() * eigenvectors;
         V_pi = inv_eigenvectors * sqrt_pi.asDiagonal();
@@ -1273,7 +1278,7 @@ public:
         Scalar stage2_alpha = settings.stage2_p_value;
         if (num_codons > 0 && sig_site_count > 0) {
             // Hierarchical FDR threshold
-            stage2_alpha = settings.p_value_threshold * (static_cast<Scalar>(sig_site_count) / static_cast<Scalar>(num_codons));
+            stage2_alpha = settings.stage2_p_value * (static_cast<Scalar>(sig_site_count) / static_cast<Scalar>(num_codons));
         }
 
         for (size_t site = 0; site < num_codons; ++site) {
@@ -1619,64 +1624,89 @@ private:
         // 2. Fit Constrained Null Model for each Property k (lambda_k = 0)
         // --------------------------------------------------------------------
         if (settings.compute_property_lrts) {
-            for (size_t k = 0; k < K; ++k) {
-                // Null model parameter vector: [alpha, beta, (beta_bg), lambda_{j != k}]
-                // Dimension: alt_dim - 1
-                size_t null_dim = alt_dim - 1;
-                std::vector<Scalar> lb_null(null_dim, -10.0);
-                std::vector<Scalar> ub_null(null_dim, 10.0);
-                lb_null[0] = 1e-4; ub_null[0] = 100.0;
-                lb_null[1] = 1e-4; ub_null[1] = 1000.0;
-                if (has_bg) {
-                    lb_null[2] = 1e-4; ub_null[2] = 1000.0;
+            if (!use_global_prior && res.log_l_alt <= res.log_l_fel + Scalar(1e-9)) {
+                for (size_t k = 0; k < K; ++k) {
+                    res.properties[k].log_l_null = res.log_l_alt;
                 }
-
-                auto fill_null_lams = [&](const std::vector<Scalar>& x, std::vector<Scalar>& out_lams) {
-                    size_t src_idx = 2 + (has_bg ? 1 : 0);
-                    for (size_t j = 0; j < K; ++j) {
-                        out_lams[j] = (j == k) ? 0.0 : x[src_idx++];
+            } else {
+                Scalar max_null_lnl = res.log_l_alt;
+                for (size_t k = 0; k < K; ++k) {
+                    // Null model parameter vector: [alpha, beta, (beta_bg), lambda_{j != k}]
+                    // Dimension: alt_dim - 1
+                    size_t null_dim = alt_dim - 1;
+                    std::vector<Scalar> lb_null(null_dim, -10.0);
+                    std::vector<Scalar> ub_null(null_dim, 10.0);
+                    lb_null[0] = 1e-4; ub_null[0] = 100.0;
+                    lb_null[1] = 1e-4; ub_null[1] = 1000.0;
+                    if (has_bg) {
+                        lb_null[2] = 1e-4; ub_null[2] = 1000.0;
                     }
-                };
 
-                auto obj_null_k = [&](const std::vector<Scalar>& x) -> Scalar {
-                    Scalar a = x[0];
-                    Scalar b = x[1];
-                    Scalar b_bg = has_bg ? x[2] : 1.0;
-                    fill_null_lams(x, ws.lams_buf);
+                    auto fill_null_lams = [&](const std::vector<Scalar>& x, std::vector<Scalar>& out_lams) {
+                        size_t src_idx = 2 + (has_bg ? 1 : 0);
+                        for (size_t j = 0; j < K; ++j) {
+                            out_lams[j] = (j == k) ? 0.0 : x[src_idx++];
+                        }
+                    };
 
-                    Scalar lnl = eval_pattern_lnl(a, b, b_bg, ws.lams_buf);
-                    Scalar penalty = calc_shrinkage_penalty(ws.lams_buf);
-                    return -(lnl - penalty);
-                };
+                    auto obj_null_k = [&](const std::vector<Scalar>& x) -> Scalar {
+                        Scalar a = x[0];
+                        Scalar b = x[1];
+                        Scalar b_bg = has_bg ? x[2] : 1.0;
+                        fill_null_lams(x, ws.lams_buf);
 
-                // Start vector 0: MLE from alternative with lambda_k clamped to 0
-                std::vector<Scalar> init_null(null_dim, 0.0);
-                init_null[0] = res.alpha;
-                init_null[1] = res.beta;
-                if (has_bg) init_null[2] = res.beta_nuisance;
-                size_t dst_idx = 2 + (has_bg ? 1 : 0);
-                for (size_t j = 0; j < K; ++j) {
-                    if (j != k) init_null[dst_idx++] = mle_lambdas[j];
+                        Scalar lnl = eval_pattern_lnl(a, b, b_bg, ws.lams_buf);
+                        Scalar penalty = calc_shrinkage_penalty(ws.lams_buf);
+                        return -(lnl - penalty);
+                    };
+
+                    // Start vector 0: MLE from alternative with lambda_k clamped to 0
+                    std::vector<Scalar> init_null(null_dim, 0.0);
+                    init_null[0] = res.alpha;
+                    init_null[1] = res.beta;
+                    if (has_bg) init_null[2] = res.beta_nuisance;
+                    size_t dst_idx = 2 + (has_bg ? 1 : 0);
+                    for (size_t j = 0; j < K; ++j) {
+                        if (j != k) init_null[dst_idx++] = mle_lambdas[j];
+                    }
+
+                    if (std::abs(mle_lambdas[k]) <= Scalar(1e-5)) {
+                        Scalar raw_init_null = (-obj_null_k(init_null)) + calc_shrinkage_penalty(ws.lams_buf);
+                        if (raw_init_null >= res.log_l_alt - Scalar(1e-6)) {
+                            res.properties[k].log_l_null = raw_init_null;
+                            if (raw_init_null > max_null_lnl) {
+                                max_null_lnl = raw_init_null;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Start vector 1: All lambdas = 0 (FEL point)
+                    std::vector<Scalar> init_null_fel(null_dim, 0.0);
+                    init_null_fel[0] = pt_fel[0];
+                    init_null_fel[1] = pt_fel[1];
+                    if (has_bg) init_null_fel[2] = pt_fel[2];
+
+                    std::vector<std::vector<Scalar>> null_grid = {init_null_fel};
+                    auto pt_null_k = NelderMeadDynamic::minimize(obj_null_k, init_null, lb_null, ub_null, 1e-4, 80, null_grid);
+
+                    fill_null_lams(pt_null_k.x, ws.lams_buf);
+                    Scalar raw_null_lnl = (-pt_null_k.f) + calc_shrinkage_penalty(ws.lams_buf);
+                    res.properties[k].log_l_null = raw_null_lnl;
+                    if (raw_null_lnl > max_null_lnl) {
+                        max_null_lnl = raw_null_lnl;
+                    }
                 }
 
-                // Start vector 1: All lambdas = 0 (FEL point)
-                std::vector<Scalar> init_null_fel(null_dim, 0.0);
-                init_null_fel[0] = pt_fel[0];
-                init_null_fel[1] = pt_fel[1];
-                if (has_bg) init_null_fel[2] = pt_fel[2];
-
-                std::vector<std::vector<Scalar>> null_grid = {init_null_fel};
-                auto pt_null_k = NelderMeadDynamic::minimize(obj_null_k, init_null, lb_null, ub_null, 1e-4, 80, null_grid);
-
-                fill_null_lams(pt_null_k.x, ws.lams_buf);
-                Scalar raw_null_lnl = (-pt_null_k.f) + calc_shrinkage_penalty(ws.lams_buf);
-                res.properties[k].log_l_null = raw_null_lnl;
-
-                // Strict nesting enforcement: Null logL cannot exceed Alt logL
-                if (res.properties[k].log_l_null > res.log_l_alt) {
-                    res.log_l_alt = res.properties[k].log_l_null;
+                // Order-independent strict nesting enforcement after all K null fits complete
+                if (max_null_lnl > res.log_l_alt) {
+                    res.log_l_alt = max_null_lnl;
                     if (!use_global_prior) {
-                        res.properties[k].lambda = 0.0;
+                        for (size_t k = 0; k < K; ++k) {
+                            if (res.properties[k].log_l_null >= max_null_lnl - 1e-12) {
+                                res.properties[k].lambda = 0.0;
+                            }
+                        }
                     }
                 }
             }

@@ -91,9 +91,9 @@ public:
         double* out_node_boost = nullptr,
         int* out_node_boost_count = nullptr
     ) const {
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
-        const double LOG_SCALER = 345.38776394910684;
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+        const double LOG_SCALER = hyphy::core::kLikelihoodLogScaler;
 
         int boost_count = 0;
         double boost_mult = 1.0;
@@ -203,9 +203,9 @@ public:
         const std::vector<std::array<MatType, 3>>* P_bridges = nullptr,
         int* out_node_boost_count = nullptr
     ) const {
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
-        const double LOG_SCALER = 345.38776394910684;
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+        const double LOG_SCALER = hyphy::core::kLikelihoodLogScaler;
 
         int boost_count = 0;
         double boost_mult = 1.0;

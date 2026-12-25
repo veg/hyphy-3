@@ -1013,6 +1013,7 @@ public:
             size_t idx_theta_base;
             const Vector& lb;
             const Vector& ub;
+            const MG94Parameters& base_params;
 
             Scalar best_fx = std::numeric_limits<Scalar>::infinity();
             Vector best_x = Vector();
@@ -1025,7 +1026,7 @@ public:
                     bls[nodes[i]] = std::exp(y(i));
                 }
 
-                MG94Parameters params;
+                MG94Parameters params = base_params;
                 params.alpha = 1.0;
                 params.beta = std::exp(y(idx_omega_test));
                 Scalar omega_bg = has_bg_omega ? std::exp(y(idx_omega_bg)) : params.beta;
@@ -1079,7 +1080,7 @@ public:
         JointMG94Objective obj{
             cur_tree, aln, branch_node_ids, num_nodes, leaf_to_taxon,
             is_test_branch, has_bg_omega, idx_omega_test, idx_omega_bg, idx_theta_base,
-            lb, ub
+            lb, ub, p
         };
         obj.best_x = x;
 

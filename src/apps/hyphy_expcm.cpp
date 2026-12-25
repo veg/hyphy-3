@@ -64,8 +64,10 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--gradient-tol VALUE") << "  Gradient tolerance [default: 1e-6]\n"
               << "  " << Console::brand("--relative-tol VALUE") << "  Relative tolerance [default: 1e-10]\n"
               << "  " << Console::brand("--max-iterations N") << "    Maximum iterations [default: 1000]\n"
-              << "  " << Console::brand("--threads N") << "           Number of OpenMP threads (0 = auto)\n"
-              << "  " << Console::brand("--verbose") << "            Verbose output\n"
+              << "  " << Console::brand("--threads, -T N") << "        Number of OpenMP threads (0 = auto)\n"
+              << "  " << Console::brand("--quiet, -q") << "            Suppress console output\n"
+              << "  " << Console::brand("--no-progress") << "          Disable progress bar\n"
+              << "  " << Console::brand("--verbose") << "              Verbose output\n"
               << "  " << Console::brand("--help, -h") << "           Show this help message\n\n"
               << Console::bold("Examples:") << "\n"
               << "  " << prog << " --alignment data.fasta --tree data.nwk --preferences data.csv --output results.json\n"
@@ -102,6 +104,7 @@ int run_expcm(int argc, char* argv[]) {
     int max_iterations = 1000;
     int num_threads = 0;
     bool verbose = false;
+    bool quiet = false;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -181,6 +184,10 @@ int run_expcm(int argc, char* argv[]) {
                     parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));
             } else if (arg == "--verbose") {
                 verbose = true;
+            } else if (arg == "--quiet" || arg == "-q") {
+                quiet = true;
+            } else if (arg == "--no-progress") {
+                // Accepted for CLI parity.
             } else if (arg == "--no-html") {
                 // HTML is not emitted by expcm; accepted for CLI parity.
             } else if (arg == "--help" || arg == "-h") {
@@ -224,7 +231,8 @@ int run_expcm(int argc, char* argv[]) {
     }
 #endif
 
-    print_banner();
+    ScopedQuietCout quiet_guard(quiet);
+    if (!quiet) print_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
 

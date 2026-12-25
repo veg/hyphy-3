@@ -106,6 +106,32 @@ public:
     }
 };
 
+// RAII guard that silences std::cout (leaving std::cerr and file output intact) when --quiet / -q is active.
+class ScopedQuietCout {
+    struct NullBuf : std::streambuf {
+        int overflow(int c) override { return c; }
+    };
+    std::streambuf* prev_buf_ = nullptr;
+    bool active_ = false;
+    static NullBuf& null_buf() {
+        static NullBuf nb;
+        return nb;
+    }
+public:
+    explicit ScopedQuietCout(bool quiet) : active_(quiet) {
+        if (active_) {
+            prev_buf_ = std::cout.rdbuf(&null_buf());
+        }
+    }
+    ~ScopedQuietCout() {
+        if (active_ && prev_buf_) {
+            std::cout.rdbuf(prev_buf_);
+        }
+    }
+    ScopedQuietCout(const ScopedQuietCout&) = delete;
+    ScopedQuietCout& operator=(const ScopedQuietCout&) = delete;
+};
+
 // Elegant Unicode Box & Panel Renderers
 class Panel {
 public:

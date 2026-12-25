@@ -496,43 +496,14 @@ void PersiteOptimizer::apply_fdr_correction(
     (void)alpha;
     if (results.empty()) return;
 
-    std::vector<size_t> up_indices, down_indices;
-
+    std::vector<hyphy::core::Scalar> p_vals(results.size(), 1.0);
     for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i].omega_mle > 1.0) {
-            up_indices.push_back(i);
-        } else if (results[i].omega_mle < 1.0) {
-            down_indices.push_back(i);
-        }
-        results[i].q_value = 1.0;
+        p_vals[i] = results[i].p_value;
     }
-
-    auto apply_bh_to_group = [&](const std::vector<size_t>& group_indices) {
-        if (group_indices.empty()) return;
-
-        size_t m = group_indices.size();
-
-        std::vector<size_t> sorted_indices = group_indices;
-        std::sort(sorted_indices.begin(), sorted_indices.end(),
-            [&results](size_t a, size_t b) {
-                double pa = std::isfinite(results[a].p_value) ? results[a].p_value : 1.0;
-                double pb = std::isfinite(results[b].p_value) ? results[b].p_value : 1.0;
-                return pa < pb;
-            });
-
-        double min_q = 1.0;
-        for (int i = static_cast<int>(m) - 1; i >= 0; --i) {
-            double p = std::isfinite(results[sorted_indices[i]].p_value)
-                ? std::clamp(results[sorted_indices[i]].p_value, 0.0, 1.0)
-                : 1.0;
-            double q_candidate = p * static_cast<double>(m) / static_cast<double>(i + 1);
-            min_q = std::clamp(std::min(min_q, q_candidate), 0.0, 1.0);
-            results[sorted_indices[i]].q_value = min_q;
-        }
-    };
-
-    apply_bh_to_group(up_indices);
-    apply_bh_to_group(down_indices);
+    auto q_vals = hyphy::core::stats::benjamini_hochberg_fdr(p_vals);
+    for (size_t i = 0; i < results.size(); ++i) {
+        results[i].q_value = q_vals[i];
+    }
 }
 
 void PersiteOptimizer::write_omegabysite_file(

@@ -495,9 +495,10 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
         opts.force_progress = false;
         return CommonArgParseStatus::Handled;
     }
-    if (arg == "--quiet") {
+    if (arg == "--quiet" || arg == "-q") {
         opts.quiet = true;
         opts.show_progress = false;
+        opts.force_progress = false;
         return CommonArgParseStatus::Handled;
     }
     if (arg == "--component") {
@@ -883,6 +884,11 @@ Provenance build_cli_provenance(
     double wall_time_seconds,
     const std::map<std::string, std::string>& extra_args = {}
 );
+
+/**
+ * @brief Render a standalone self-contained HTML report for any supported HyPhy 3 or legacy JSON payload.
+ */
+std::string render_any_html_report(const std::string& json_text, const std::string& source_name);
 
 /**
  * @brief Write serialized JSON string (and optional self-contained HTML report) with uniform console status output.

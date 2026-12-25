@@ -63,6 +63,7 @@
         "taxa_count": { "type": "integer" },
         "codon_sites": { "type": "integer" },
         "patterns_count": { "type": "integer" },
+        "taxa": { "type": "array", "items": { "type": "string" } },
         "genetic_code": { "type": "string" }
       }
     },
@@ -75,9 +76,11 @@
         "root_log_likelihood": { "type": "number" },
         "root_weight": { "type": "number" },
         "tree_length": { "type": "number" },
-        "newick": { "type": "string" }
+        "newick": { "type": "string" },
+        "nodes": { "type": "object" }
       }
     },
+    "statistical_tests": { "type": "object" },
     "compositional_heterogeneity": {
       "type": "object",
       "required": ["is_heterogeneous", "overall", "codon_position_1", "codon_position_2", "codon_position_3", "taxa"],

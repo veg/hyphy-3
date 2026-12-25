@@ -19,7 +19,7 @@ const std::string REFERENCE_FILE = HYPHY3_SOURCE_DIR "/tests/data/expcm/ExpCM_NP
 
 // Fixed parameters from Phase 3C
 const double BETA_PHASE3 = 3.367;
-const double OMEGA_PHASE3 = 0.979;
+[[maybe_unused]] const double OMEGA_PHASE3 = 0.979;
 const double KAPPA_PHASE3 = 8.829;
 
 TEST_SUITE("Phase 4.5: Validation against phydms") {

@@ -55,9 +55,9 @@ public:
             ? *custom_leaf_to_taxon
             : (local_map = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln));
 
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
-        const double LOG_SCALER = std::log(SCALER_UP);
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+        const double LOG_SCALER = hyphy::core::kLikelihoodLogScaler;
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 32);
@@ -141,7 +141,7 @@ public:
                     ? (std::log(pattern_likelihood) + node_log_scale[tree.root_id])
                     : (-1e20);
                 if (out_pattern_log_l) (*out_pattern_log_l)[p] = plog;
-                pattern_ll[p] = pattern.weight * plog;
+                pattern_ll[p] = LikelihoodEngine::pattern_weight(pattern) * plog;
             }
         }
 
@@ -187,9 +187,9 @@ public:
             ? *custom_leaf_to_taxon
             : (local_map = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln));
 
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
-        const double LOG_SCALER = std::log(SCALER_UP);
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+        const double LOG_SCALER = hyphy::core::kLikelihoodLogScaler;
 
         std::vector<Scalar> pattern_ll(num_patterns, 0.0);
         int n_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 16);
@@ -291,7 +291,7 @@ public:
                     ? (std::log(pattern_likelihood) + node_log_scale[tree.root_id])
                     : (-1e20);
                 if (out_pattern_log_l) (*out_pattern_log_l)[p] = plog;
-                pattern_ll[p] = pattern.weight * plog;
+                pattern_ll[p] = LikelihoodEngine::pattern_weight(pattern) * plog;
             }
         }
 
@@ -374,10 +374,10 @@ public:
         size_t num_bridges = net.bridges.size();
         ws.init(num_nodes, num_bridges, S);
 
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
-        const double SCALER_DOWN = 1e-150;
-        const double LOG_SCALER = 345.38776394910684;
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+        const double SCALER_DOWN = hyphy::core::kLikelihoodScalerDown;
+        const double LOG_SCALER = hyphy::core::kLikelihoodLogScaler;
 
         auto eval_child_P_D = [&](int32_t cid) {
             if (tree.nodes[cid].is_leaf) {
@@ -724,8 +724,9 @@ public:
                     );
                     Scalar L = ws.likelihood;
                     if (L > 0.0) {
-                        pattern_ll[p] = pattern.weight * ws.log_likelihood;
-                        Scalar inv_L = pattern.weight / L;
+                        const Scalar pw = LikelihoodEngine::pattern_weight(pattern);
+                        pattern_ll[p] = pw * ws.log_likelihood;
+                        Scalar inv_L = pw / L;
 
                         for (const auto& node : tree.nodes) {
                             if (node.id != tree.root_id && (node.is_leaf || !node.children.empty())) {
@@ -810,54 +811,13 @@ public:
 
         // Single back-projection W = V_pi^T H U_pi^T + single sparse 1-step dQ trace pass
         const Matrix W = mg.V_pi.transpose() * H * mg.U_pi.transpose();
-        const Scalar r_nuc[4][4] = {
-            {0.0, params.theta_AC, 1.0, params.theta_AT},
-            {params.theta_AC, 0.0, params.theta_CG, params.theta_CT},
-            {1.0, params.theta_CG, 0.0, params.theta_GT},
-            {params.theta_AT, params.theta_CT, params.theta_GT, 0.0}
-        };
-        auto pair_to_theta_idx = [](int u, int v) -> int {
-            const int lo = std::min(u, v);
-            const int hi = std::max(u, v);
-            if (lo == 0 && hi == 1) return 0; // AC
-            if (lo == 0 && hi == 3) return 1; // AT
-            if (lo == 1 && hi == 2) return 2; // CG
-            if (lo == 1 && hi == 3) return 3; // CT
-            if (lo == 2 && hi == 3) return 4; // GT
-            return -1;                        // AG (reference = 1.0)
-        };
-
         Scalar part1_omega = 0.0, dmu_omega = 0.0;
         std::array<Scalar, 5> part1_theta{0.0, 0.0, 0.0, 0.0, 0.0};
         std::array<Scalar, 5> dmu_theta{0.0, 0.0, 0.0, 0.0, 0.0};
-
-        for (int i = 0; i < S; ++i) {
-            const Scalar w_ii = W(i, i);
-            const Scalar pi_i = mg.pi(i);
-            for (int j = 0; j < S; ++j) {
-                if (i == j) continue;
-                const auto& diff = gcode.diff_matrix[i][j];
-                if (diff.num_diffs != 1) continue;
-
-                const int from = diff.diff_from[0];
-                const int to = diff.diff_to[0];
-                const Scalar target_nuc_freq = aln.pos_nuc_frequencies(diff.diff_pos[0], to);
-                const Scalar dw = W(i, j) - w_ii;
-
-                if (!diff.synonymous) {
-                    const Scalar dq_omega = r_nuc[from][to] * target_nuc_freq;
-                    part1_omega += dq_omega * dw;
-                    dmu_omega += pi_i * dq_omega;
-                }
-
-                const int th_idx = pair_to_theta_idx(from, to);
-                if (th_idx >= 0) {
-                    const Scalar dq_th = (diff.synonymous ? params.alpha : params.beta) * target_nuc_freq;
-                    part1_theta[th_idx] += dq_th * dw;
-                    dmu_theta[th_idx] += pi_i * dq_th;
-                }
-            }
-        }
+        LikelihoodEngine::accum_mg94_frechet_dQ(
+            W, mg.pi, params, aln.pos_nuc_frequencies, gcode,
+            part1_omega, dmu_omega, part1_theta, dmu_theta
+        );
 
         JointWheatstoneMG94Gradients res;
         res.log_likelihood = total_log_l;

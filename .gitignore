@@ -13,6 +13,8 @@ cmake_install.cmake
 _deps/
 /hyphy3
 /hyphy3-*
+!/hyphy3-*.*
+/hyphy3-icon.svg
 !assets/**
 hyphy_*test
 hyphy_test
@@ -40,8 +42,8 @@ generated/
 !benchmarks/data/*.json
 !benchmarks/ground_truth/*.json
 !examples/**/*.json
-!tests/data/*.json
-!tests/data/hyphaeon_gen/**/*.json
+!tests/data/**/*.json
+tests/data/unaligned_cds/manifest.json
 tests/data/*.GARD.json
 !schemas/**/*.json
 !viz/**/*.json

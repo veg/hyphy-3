@@ -116,15 +116,62 @@
         }
       }
     },
+    "status": { "type": "string", "enum": ["completed", "failed"] },
+    "error": { "type": "string" },
     "site_results": {
       "type": "object",
       "properties": {
+        "row_count": { "type": "integer", "minimum": 0 },
         "columns": { "type": "object" },
         "data": { "type": "object" }
       }
     },
     "quality_audit": { "type": "object" },
-    "domain_relax": { "type": "object" },
+    "domain_relax": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "omega_mode": { "type": "string" },
+        "domains_only": { "type": "boolean" },
+        "num_domains": { "type": "integer", "minimum": 0 },
+        "log_l_h0_all_k1": { "type": ["number", "null"] },
+        "log_l_h1_shared_k": { "type": ["number", "null"] },
+        "shared_k": { "type": ["number", "null"] },
+        "log_l_h2_domain_k": { "type": ["number", "null"] },
+        "log_l_h2_per_domain_k": { "type": ["number", "null"] },
+        "shared_vs_null_lrt": { "type": ["number", "null"] },
+        "shared_vs_null_p_value": { "type": ["number", "null"] },
+        "heterogeneity_lrt": { "type": ["number", "null"] },
+        "heterogeneity_df": { "type": "integer", "minimum": 0 },
+        "heterogeneity_p_value": { "type": ["number", "null"] },
+        "domains_decoupled": { "type": "boolean" },
+        "domains": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "range_1based", "num_codons", "k_parameter", "lrt", "p_value", "holm_p_value", "call"],
+            "properties": {
+              "name": { "type": "string" },
+              "range_1based": { "type": "string" },
+              "num_codons": { "type": "integer", "minimum": 0 },
+              "k_parameter": { "type": ["number", "null"] },
+              "log_l_null": { "type": ["number", "null"] },
+              "log_l_alt": { "type": ["number", "null"] },
+              "lrt": { "type": ["number", "null"] },
+              "p_value": { "type": ["number", "null"] },
+              "holm_p_value": { "type": ["number", "null"] },
+              "call": { "type": "string" },
+              "reference_distribution": { "type": "array" },
+              "test_distribution": { "type": "array" },
+              "mean_test_coverage": { "type": ["number", "null"] },
+              "mean_reference_coverage": { "type": ["number", "null"] },
+              "test_to_ref_coverage_ratio": { "type": ["number", "null"] },
+              "truncation_flag": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
     "hierarchical": { "type": "object" },
     "components": { "type": "array" }
   }

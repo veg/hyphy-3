@@ -1604,18 +1604,24 @@ public:
                         const auto& node = tree.nodes[node_id];
                         if (node.is_leaf) {
                             size_t t_idx = leaf_to_taxon[node_id];
-                            int8_t st = (t_idx != static_cast<size_t>(-1)) ? pattern.states[t_idx] : -1;
-                            Scalar* col_ptr = L_mat.col(node_id).data();
-                            if (st >= 0 && st < S) {
-                                std::fill(col_ptr, col_ptr + S, 0.0);
-                                col_ptr[st] = 1.0;
-                            } else {
-                                std::fill(col_ptr, col_ptr + S, 1.0);
-                            }
+                            auto col_view = L_mat.col(node_id);
+                            LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, col_view);
                         }
 
                         if (node_id != tree.root_id) {
-                            val.noalias() = branch_transition_matrices[node_id] * L_mat.col(node_id);
+                            int8_t exact_leaf_st = -1;
+                            if (node.is_leaf) {
+                                size_t t_idx = leaf_to_taxon[node_id];
+                                if (t_idx != static_cast<size_t>(-1) && t_idx < pattern.states.size()) {
+                                    int8_t st = pattern.states[t_idx];
+                                    if (st >= 0 && st < S) exact_leaf_st = st;
+                                }
+                            }
+                            if (exact_leaf_st >= 0) {
+                                val = branch_transition_matrices[node_id].col(exact_leaf_st);
+                            } else {
+                                val.noalias() = branch_transition_matrices[node_id] * L_mat.col(node_id);
+                            }
                             Scalar max_v = val.maxCoeff();
                             if (max_v > 0.0) {
                                 val /= max_v;
@@ -1632,10 +1638,10 @@ public:
                 }
             }
 
-            // Contiguous storage for sampled values across deduplicated SLAC columns:
-            // index: (u * 11 + col) * n_samp + rep
-            std::vector<Scalar> sample_vals_res(num_slac_pats * 11 * n_samp, 0.0);
-            std::vector<Scalar> sample_vals_avg(num_slac_pats * 11 * n_samp, 0.0);
+            // Replicate-major storage eliminates multi-thread cache-line false sharing:
+            // index: (rep * num_slac_pats + u) * 11 + col
+            std::vector<Scalar> rep_vals_res(n_samp * num_slac_pats * 11, 0.0);
+            std::vector<Scalar> rep_vals_avg(n_samp * num_slac_pats * 11, 0.0);
 
             auto sample_from_cdf = [](const Scalar* weights, int len, std::mt19937_64& rng, std::vector<Scalar>& cdf) -> int8_t {
                 Scalar tot = 0.0;
@@ -1689,7 +1695,22 @@ public:
                                 const auto& child_node = tree.nodes[child_id];
                                 if (child_node.is_leaf) {
                                     size_t t_idx = leaf_to_taxon[child_id];
-                                    p_states[child_id] = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
+                                    int8_t exact_st = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
+                                    if (exact_st >= 0 && exact_st < S) {
+                                        p_states[child_id] = exact_st;
+                                    } else if (t_idx != static_cast<size_t>(-1) &&
+                                               t_idx < aln.patterns[p].ambiguous_masks.size()) {
+                                        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+                                        const uint64_t eff_mask = aln.patterns[p].ambiguous_masks[t_idx] & all_sense;
+                                        if (eff_mask != 0 && eff_mask != all_sense) {
+                                            weights_vec.array() = P_T[child_id].col(parent_st).array() * L_mat.col(child_id).array();
+                                            p_states[child_id] = sample_from_cdf(weights_vec.data(), S, rng, cdf);
+                                        } else {
+                                            p_states[child_id] = -1;
+                                        }
+                                    } else {
+                                        p_states[child_id] = -1;
+                                    }
                                 } else {
                                     weights_vec.array() = P_T[child_id].col(parent_st).array() * L_mat.col(child_id).array();
                                     p_states[child_id] = sample_from_cdf(weights_vec.data(), S, rng, cdf);
@@ -1867,35 +1888,36 @@ public:
                         }
                     }
 
-                    // Store statistics per deduplicated SLAC column for this replicate
+                    // Store statistics per deduplicated SLAC column contiguously for this replicate
                     for (size_t u = 0; u < num_slac_pats; ++u) {
                         auto r_res = finalize_site_stats(s_acc_res[u], 0);
                         auto r_avg = finalize_site_stats(s_acc_avg[u], 0);
-                        const size_t base = u * 11 * n_samp + rep;
+                        Scalar* dst_r = rep_vals_res.data() + (rep * num_slac_pats + u) * 11;
+                        Scalar* dst_a = rep_vals_avg.data() + (rep * num_slac_pats + u) * 11;
 
-                        sample_vals_res[base + 0 * n_samp] = r_res.ES;
-                        sample_vals_res[base + 1 * n_samp] = r_res.EN;
-                        sample_vals_res[base + 2 * n_samp] = r_res.S;
-                        sample_vals_res[base + 3 * n_samp] = r_res.N;
-                        sample_vals_res[base + 4 * n_samp] = r_res.P_S;
-                        sample_vals_res[base + 5 * n_samp] = r_res.dS;
-                        sample_vals_res[base + 6 * n_samp] = r_res.dN;
-                        sample_vals_res[base + 7 * n_samp] = r_res.dN_minus_dS;
-                        sample_vals_res[base + 8 * n_samp] = r_res.p_positive;
-                        sample_vals_res[base + 9 * n_samp] = r_res.p_negative;
-                        sample_vals_res[base + 10 * n_samp] = r_res.total_branch_length;
+                        dst_r[0] = r_res.ES;
+                        dst_r[1] = r_res.EN;
+                        dst_r[2] = r_res.S;
+                        dst_r[3] = r_res.N;
+                        dst_r[4] = r_res.P_S;
+                        dst_r[5] = r_res.dS;
+                        dst_r[6] = r_res.dN;
+                        dst_r[7] = r_res.dN_minus_dS;
+                        dst_r[8] = r_res.p_positive;
+                        dst_r[9] = r_res.p_negative;
+                        dst_r[10] = r_res.total_branch_length;
 
-                        sample_vals_avg[base + 0 * n_samp] = r_avg.ES;
-                        sample_vals_avg[base + 1 * n_samp] = r_avg.EN;
-                        sample_vals_avg[base + 2 * n_samp] = r_avg.S;
-                        sample_vals_avg[base + 3 * n_samp] = r_avg.N;
-                        sample_vals_avg[base + 4 * n_samp] = r_avg.P_S;
-                        sample_vals_avg[base + 5 * n_samp] = r_avg.dS;
-                        sample_vals_avg[base + 6 * n_samp] = r_avg.dN;
-                        sample_vals_avg[base + 7 * n_samp] = r_avg.dN_minus_dS;
-                        sample_vals_avg[base + 8 * n_samp] = r_avg.p_positive;
-                        sample_vals_avg[base + 9 * n_samp] = r_avg.p_negative;
-                        sample_vals_avg[base + 10 * n_samp] = r_avg.total_branch_length;
+                        dst_a[0] = r_avg.ES;
+                        dst_a[1] = r_avg.EN;
+                        dst_a[2] = r_avg.S;
+                        dst_a[3] = r_avg.N;
+                        dst_a[4] = r_avg.P_S;
+                        dst_a[5] = r_avg.dS;
+                        dst_a[6] = r_avg.dN;
+                        dst_a[7] = r_avg.dN_minus_dS;
+                        dst_a[8] = r_avg.p_positive;
+                        dst_a[9] = r_avg.p_negative;
+                        dst_a[10] = r_avg.total_branch_length;
                     }
                 }
             }
@@ -1916,20 +1938,30 @@ public:
 
             int n_threads_q = LikelihoodEngine::optimal_omp_threads(num_slac_pats, 4, 8);
             (void)n_threads_q;
-            #pragma omp parallel for schedule(static) num_threads(n_threads_q) if(num_slac_pats > 1 && n_threads_q > 1)
-            for (size_t u = 0; u < num_slac_pats; ++u) {
-                for (size_t col = 0; col < 11; ++col) {
-                    Scalar* r_ptr = sample_vals_res.data() + (u * 11 + col) * n_samp;
-                    std::sort(r_ptr, r_ptr + n_samp);
-                    pat_q25_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.025);
-                    pat_qmed_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.50);
-                    pat_q975_res[u][col] = calc_sorted_quantile(r_ptr, n_samp, 0.975);
+            #pragma omp parallel num_threads(n_threads_q) if(num_slac_pats > 1 && n_threads_q > 1)
+            {
+                std::vector<Scalar> q_buf_r(n_samp);
+                std::vector<Scalar> q_buf_a(n_samp);
+                const size_t stride = num_slac_pats * 11;
+                #pragma omp for schedule(static)
+                for (size_t u = 0; u < num_slac_pats; ++u) {
+                    const size_t u_off = u * 11;
+                    for (size_t col = 0; col < 11; ++col) {
+                        const size_t off = u_off + col;
+                        for (size_t rep = 0; rep < n_samp; ++rep) {
+                            q_buf_r[rep] = rep_vals_res[rep * stride + off];
+                            q_buf_a[rep] = rep_vals_avg[rep * stride + off];
+                        }
+                        std::sort(q_buf_r.begin(), q_buf_r.end());
+                        pat_q25_res[u][col] = calc_sorted_quantile(q_buf_r.data(), n_samp, 0.025);
+                        pat_qmed_res[u][col] = calc_sorted_quantile(q_buf_r.data(), n_samp, 0.50);
+                        pat_q975_res[u][col] = calc_sorted_quantile(q_buf_r.data(), n_samp, 0.975);
 
-                    Scalar* a_ptr = sample_vals_avg.data() + (u * 11 + col) * n_samp;
-                    std::sort(a_ptr, a_ptr + n_samp);
-                    pat_q25_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.025);
-                    pat_qmed_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.50);
-                    pat_q975_avg[u][col] = calc_sorted_quantile(a_ptr, n_samp, 0.975);
+                        std::sort(q_buf_a.begin(), q_buf_a.end());
+                        pat_q25_avg[u][col] = calc_sorted_quantile(q_buf_a.data(), n_samp, 0.025);
+                        pat_qmed_avg[u][col] = calc_sorted_quantile(q_buf_a.data(), n_samp, 0.50);
+                        pat_q975_avg[u][col] = calc_sorted_quantile(q_buf_a.data(), n_samp, 0.975);
+                    }
                 }
             }
 

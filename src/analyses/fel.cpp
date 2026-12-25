@@ -227,7 +227,7 @@ nlohmann::json FELAnalyzer::to_modern_json(const std::string& input_filepath,
             {"invariant_ds_suppressed_count", inv_ds_suppressed},
             {"tested_branches_count", static_cast<int>(num_tested)},
             {"background_branches_count", static_cast<int>(num_background)},
-            {"total_tested_tree_length", finite_or_null((conversion_factor > 0.0) ? (baseline_tested_tree_length / conversion_factor) : baseline_tested_tree_length)}
+            {"total_tested_tree_length", finite_or_null(baseline_tested_tree_length)}
         };
 
         // Site results (columnar; ColumnarResults enforces equal-length)

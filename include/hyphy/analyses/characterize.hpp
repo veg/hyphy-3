@@ -68,6 +68,7 @@ struct CharacterizeSettings {
     Scalar min_edge_aa_identity = 0.18;   // Gate 3 edge AA identity floor
     bool divergent_homology_mode = false; // Deep homolog preset (--divergent)
     bool emit_legacy_jsons = false;    // Decision 7: Optional Vision/Datamonkey legacy JSON bundle
+    bool emit_alignment_exports = false; // Emit Stockholm/POA GFA/DOT strings when explicitly requested
     bool quiet = false;
     std::string genetic_code_name = "Universal";
     bool auto_genetic_code = false;        // Stage-0 64-codon genetic-code pre-gate auto-switch (--auto-code)
@@ -651,6 +652,7 @@ public:
         jas.min_edge_aa_identity = settings.min_edge_aa_identity;
         jas.divergent_homology_mode = settings.divergent_homology_mode;
         jas.run_marginalized_fel = true;
+        jas.emit_poa_and_stockholm = settings.emit_alignment_exports;
         jas.quiet = settings.quiet;
 
         JointAlignEngine jae(jas);
@@ -717,6 +719,7 @@ public:
             jas.em_iterations = 1;
         }
         jas.run_marginalized_fel = true;
+        jas.emit_poa_and_stockholm = settings.emit_alignment_exports;
         jas.quiet = settings.quiet;
 
         std::vector<std::pair<std::string, std::string>> gc_raw_pairs;
@@ -833,6 +836,23 @@ public:
         j["$schema"] = "https://hyphy.org/schemas/v3/characterize.v3.schema.json";
         j["schema_version"] = "3.0.0";
         j["software"] = software_block();
+        {
+            Provenance auto_prov;
+            auto_prov.invocation.cli_command = "hyphy3 characterize";
+            auto_prov.invocation.working_directory = Provenance::get_cwd();
+            auto_prov.execution.start_time = Provenance::current_iso8601();
+            auto_prov.execution.end_time = auto_prov.execution.start_time;
+            auto_prov.execution.wall_time_seconds = std::isfinite(res.runtime_seconds) ? res.runtime_seconds : 0.0;
+#ifdef _OPENMP
+            auto_prov.execution.cpu_threads = std::max(1, omp_get_max_threads());
+#else
+            auto_prov.execution.cpu_threads = 1;
+#endif
+            auto_prov.execution.hostname = Provenance::get_hostname();
+            auto_prov.execution.os = Provenance::detect_os();
+            auto_prov.execution.compiler = Provenance::detect_compiler();
+            j["provenance"] = auto_prov.to_json();
+        }
         j["analysis"] = {
             {"id", "characterize"},
             {"name", "HyPhy 3 One-Button Evolutionary Characterization"},
@@ -1445,16 +1465,12 @@ public:
         const std::string& raw_json_payload,
         const std::string& dataset_label
     ) {
-        // Safely escape any closing </script sequence inside the JSON payload
+        // Safely escape '<' as \u003c so no sequence (e.g. "</SCRIPT" or "<!--") can break out of <script>
         std::string safe_json;
         safe_json.reserve(raw_json_payload.size() + 32);
-        for (size_t i = 0; i < raw_json_payload.size(); ++i) {
-            if (raw_json_payload[i] == '<' && i + 1 < raw_json_payload.size() && raw_json_payload[i + 1] == '/') {
-                safe_json += "<\\/";
-                ++i;
-            } else {
-                safe_json += raw_json_payload[i];
-            }
+        for (char c : raw_json_payload) {
+            if (c == '<') safe_json += "\\u003c";
+            else safe_json += c;
         }
 
         std::string safe_label;
@@ -1463,6 +1479,7 @@ public:
             else if (c == '>') safe_label += "&gt;";
             else if (c == '&') safe_label += "&amp;";
             else if (c == '"') safe_label += "&quot;";
+            else if (c == '\'') safe_label += "&#39;";
             else safe_label += c;
         }
 
@@ -2216,7 +2233,16 @@ public:
 
 <script>
 const DATA = JSON.parse(document.getElementById('walrus-data').textContent);
-const DATASET_LABEL = )WALRUS_HTML" << nlohmann::json(dataset_label).dump() << R"WALRUS_HTML(;
+const DATASET_LABEL = )WALRUS_HTML" << [&]() {
+            std::string raw = nlohmann::json(dataset_label).dump();
+            std::string out;
+            out.reserve(raw.size());
+            for (char c : raw) {
+                if (c == '<') out += "\\u003c";
+                else out += c;
+            }
+            return out;
+        }() << R"WALRUS_HTML(;
 
 // Global UI state
 let currentSiteFilter = 'ALL';
@@ -2242,7 +2268,7 @@ function fmtNum(x, d = 2) {
   return Number(x).toFixed(d);
 }
 function escHtml(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function showTooltip(evt, htmlContent) {
@@ -2983,8 +3009,8 @@ function renderPhylogram() {
     const isMatch = searchQ && nd.name.toLowerCase().includes(searchQ);
 
     if (!nd.isRoot) {
-      svg += `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="${isSel ? '#0f172a' : st.col}" stroke-width="${isSel ? st.w + 1.8 : st.w}" stroke-linecap="round" style="cursor:pointer;" onmousemove="hoverBranch(event, '${escHtml(nd.name)}')" onmouseout="hideTooltip()" onclick="selectBranch('${escHtml(nd.name)}')"/>`;
-      svg += `<circle cx="${x2}" cy="${y}" r="${isSel || isMatch ? 4.2 : 2.4}" fill="${isMatch ? '#ea580c' : st.col}" style="cursor:pointer;" onmousemove="hoverBranch(event, '${escHtml(nd.name)}')" onmouseout="hideTooltip()" onclick="selectBranch('${escHtml(nd.name)}')"/>`;
+      svg += `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="${isSel ? '#0f172a' : st.col}" stroke-width="${isSel ? st.w + 1.8 : st.w}" stroke-linecap="round" style="cursor:pointer;" data-branch="${escHtml(nd.name)}" onmousemove="hoverBranch(event, this.getAttribute('data-branch'))" onmouseout="hideTooltip()" onclick="selectBranch(this.getAttribute('data-branch'))"/>`;
+      svg += `<circle cx="${x2}" cy="${y}" r="${isSel || isMatch ? 4.2 : 2.4}" fill="${isMatch ? '#ea580c' : st.col}" style="cursor:pointer;" data-branch="${escHtml(nd.name)}" onmousemove="hoverBranch(event, this.getAttribute('data-branch'))" onmouseout="hideTooltip()" onclick="selectBranch(this.getAttribute('data-branch'))"/>`;
     }
 
     if (nd.children && nd.children.length > 0) {
@@ -3004,7 +3030,7 @@ function renderPhylogram() {
       }
       const fontW = (isSel || isMatch) ? '800' : '500';
       const fillCol = isMatch ? '#c2410c' : '#0f172a';
-      svg += `<text x="${x2 + 6}" y="${y + 3.5}" font-size="${Math.min(12, Math.max(9.5, rowH - 3))}" font-weight="${fontW}" fill="${fillCol}" style="cursor:pointer;" onmousemove="hoverBranch(event, '${escHtml(nd.name)}')" onmouseout="hideTooltip()" onclick="selectBranch('${escHtml(nd.name)}')">${escHtml(nd.name)}${escHtml(badge)}</text>`;
+      svg += `<text x="${x2 + 6}" y="${y + 3.5}" font-size="${Math.min(12, Math.max(9.5, rowH - 3))}" font-weight="${fontW}" fill="${fillCol}" style="cursor:pointer;" data-branch="${escHtml(nd.name)}" onmousemove="hoverBranch(event, this.getAttribute('data-branch'))" onmouseout="hideTooltip()" onclick="selectBranch(this.getAttribute('data-branch'))">${escHtml(nd.name)}${escHtml(badge)}</text>`;
     }
   }
   drawSubtree(parsedTreeRoot);
@@ -3087,7 +3113,7 @@ function renderBranchTable() {
     else if (bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect') tierPill = '<span class="pill pill-warn">Assembly / Exon Alert (Stop-Free)</span>';
     else if (bp.lof_flagged) tierPill = '<span class="pill pill-pos">LoF Alert</span>';
     return `
-      <tr id="br-row-${escHtml(bp.branch_name)}" class="${isSel ? 'row-selected' : ''}" onclick="selectBranch('${escHtml(bp.branch_name)}')">
+      <tr id="br-row-${escHtml(bp.branch_name)}" class="${isSel ? 'row-selected' : ''}" data-branch="${escHtml(bp.branch_name)}" onclick="selectBranch(this.getAttribute('data-branch'))">
         <td><b>${escHtml(bp.branch_name)}</b> ${tierPill}</td>
         <td>${escHtml(bp.macro_regime)}</td>
         <td class="num">${fmtNum(bp.branch_length_subs, 4)}</td>
@@ -3323,7 +3349,7 @@ function openSiteDrawer(siteNum) {
       </div>
       <div style="margin-top:8px;font-size:12px;">
         <b>Driving Branches (click to locate on Phylogram):</b><br>
-        ${(s.top_episodic_branches || []).length === 0 ? '<span style="color:var(--muted);">None with EBF &ge; 10</span>' : s.top_episodic_branches.map(b => `<span class="site-chip" onclick="closeSiteDrawer(); switchTab('tab-tree'); selectBranch('${escHtml(b)}');">${escHtml(b)}</span>`).join('')}
+        ${(s.top_episodic_branches || []).length === 0 ? '<span style="color:var(--muted);">None with EBF &ge; 10</span>' : s.top_episodic_branches.map(b => `<span class="site-chip" data-branch="${escHtml(b)}" onclick="closeSiteDrawer(); switchTab('tab-tree'); selectBranch(this.getAttribute('data-branch'));">${escHtml(b)}</span>`).join('')}
       </div>
     </div>
 
@@ -3452,23 +3478,32 @@ private:
                 "Options 1/3/5 Alignment Objective • Ohmic Wheatstone Segment Routing"
             );
         }
-        // Fit shared baseline GTR + MG94 parameters once (reused by evaluate_candidate_alignments)
+        // Fit shared baseline GTR + MG94 parameters once (or warm-start from JointAlign result)
         Tree reconciled_tree = tree;
         LikelihoodEngine::reconcile_tree_leaf_names(reconciled_tree, aln);
-        GTRFitter gtr_fitter(reconciled_tree, aln);
-        auto gtr_fit = gtr_fitter.fit();
         MG94Parameters mg_params;
-        mg_params.theta_AC = gtr_fit.params.theta_AC;
-        mg_params.theta_AT = gtr_fit.params.theta_AT;
-        mg_params.theta_CG = gtr_fit.params.theta_CG;
-        mg_params.theta_CT = gtr_fit.params.theta_CT;
-        mg_params.theta_GT = gtr_fit.params.theta_GT;
+        GTRParameters baseline_gtr_params;
+        Tree work_tree = reconciled_tree;
+        if (res.joint_align.has_fitted_baseline) {
+            mg_params = res.joint_align.fitted_mg94_params;
+            baseline_gtr_params = res.joint_align.fitted_gtr_params;
+            work_tree = reconciled_tree;
+        } else {
+            GTRFitter gtr_fitter(reconciled_tree, aln);
+            auto gtr_fit = gtr_fitter.fit();
+            baseline_gtr_params = gtr_fit.params;
+            mg_params.theta_AC = gtr_fit.params.theta_AC;
+            mg_params.theta_AT = gtr_fit.params.theta_AT;
+            mg_params.theta_CG = gtr_fit.params.theta_CG;
+            mg_params.theta_CT = gtr_fit.params.theta_CT;
+            mg_params.theta_GT = gtr_fit.params.theta_GT;
 
-        MG94Fitter mg_fitter(gtr_fit.tree, aln);
-        auto mg_fit = mg_fitter.fit_omega_and_scale(1.0, mg_params);
-        mg_params.alpha = 1.0;
-        mg_params.beta = mg_fit.x_opt(0);
-        Tree work_tree = mg_fit.tree;
+            MG94Fitter mg_fitter(gtr_fit.tree, aln);
+            auto mg_fit = mg_fitter.fit_omega_and_scale(1.0, mg_params);
+            mg_params.alpha = 1.0;
+            mg_params.beta = mg_fit.x_opt(0);
+            work_tree = mg_fit.tree;
+        }
 
         {
             const bool has_precomp_pp = !res.joint_align.site_homology_posteriors.empty();
@@ -4272,7 +4307,7 @@ private:
             dfs.p_value_threshold = settings.p_value_threshold;
             dfs.root_strategy = "auto";
             dfs.num_regimes = 0; // Auto: requires phylogenetic directional LRT/BIC + cavity flux on the tree
-            AutoRootResult root_res = DirectionalFELAnalyzer::auto_select_root(work_tree, aln, gtr_fit.params, dfs);
+            AutoRootResult root_res = DirectionalFELAnalyzer::auto_select_root(work_tree, aln, baseline_gtr_params, dfs);
             dfel_analyzer = std::make_unique<DirectionalFELAnalyzer>(
                 root_res.best_tree, aln, mg_params, dfs, res.composition_test, root_res
             );
@@ -7179,42 +7214,56 @@ private:
                     Scalar best_z = -1.0;
                     std::vector<bool> best_mask(B, false);
 
-                    for (const auto& nd : work_tree.nodes) {
-                        if (nd.id == work_tree.root_id || nd.is_leaf) continue;
-                        std::unordered_set<int32_t> sub_nodes;
-                        std::vector<int32_t> stk = {nd.id};
-                        while (!stk.empty()) {
-                            int32_t cur = stk.back();
-                            stk.pop_back();
-                            sub_nodes.insert(cur);
-                            for (int32_t ch : work_tree.nodes[cur].children) stk.push_back(ch);
+                    // O(B) bottom-up post-order subtree accumulation across active_branches
+                    const size_t n_nodes_cl = work_tree.num_nodes();
+                    std::vector<int32_t> nid_to_bi(n_nodes_cl, -1);
+                    Scalar total_lk = 0.0;
+                    for (size_t bi = 0; bi < B; ++bi) {
+                        int32_t bid = active_branches[bi];
+                        if (bid >= 0 && static_cast<size_t>(bid) < n_nodes_cl) {
+                            nid_to_bi[static_cast<size_t>(bid)] = static_cast<int32_t>(bi);
                         }
-                        if (sub_nodes.size() < 2 || sub_nodes.size() + 2 > B) continue;
+                        total_lk += std::log(std::max<Scalar>(0.05, res.branch_profiles[bi].relax_k));
+                    }
+                    std::vector<size_t> sub_n(n_nodes_cl, 0);
+                    std::vector<Scalar> sub_lk(n_nodes_cl, 0.0);
+                    for (int32_t nid : work_tree.post_order) {
+                        size_t n_here = 0;
+                        Scalar lk_here = 0.0;
+                        if (nid_to_bi[static_cast<size_t>(nid)] >= 0) {
+                            n_here = 1;
+                            lk_here = std::log(std::max<Scalar>(
+                                0.05, res.branch_profiles[static_cast<size_t>(nid_to_bi[static_cast<size_t>(nid)])].relax_k));
+                        }
+                        for (int32_t ch : work_tree.nodes[nid].children) {
+                            n_here += sub_n[static_cast<size_t>(ch)];
+                            lk_here += sub_lk[static_cast<size_t>(ch)];
+                        }
+                        sub_n[static_cast<size_t>(nid)] = n_here;
+                        sub_lk[static_cast<size_t>(nid)] = lk_here;
 
-                        Scalar s1 = 0.0, s2 = 0.0;
-                        size_t n1 = 0, n2 = 0;
-                        std::vector<bool> mask(B, false);
-                        for (size_t bi = 0; bi < B; ++bi) {
-                            Scalar lk = std::log(std::max<Scalar>(0.05, res.branch_profiles[bi].relax_k));
-                            if (sub_nodes.count(active_branches[bi])) {
-                                mask[bi] = true;
-                                s1 += lk;
-                                n1++;
-                            } else {
-                                s2 += lk;
-                                n2++;
-                            }
-                        }
-                        if (n1 >= 2 && n2 >= 2) {
-                            Scalar z = std::abs(s1 / n1 - s2 / n2) * std::sqrt(static_cast<Scalar>(n1 * n2) / static_cast<Scalar>(B));
+                        const auto& nd = work_tree.nodes[nid];
+                        if (nd.id == work_tree.root_id || nd.is_leaf) continue;
+                        if (n_here >= 2 && n_here + 2 <= B) {
+                            size_t n2 = B - n_here;
+                            Scalar s2 = total_lk - lk_here;
+                            Scalar z = std::abs(lk_here / static_cast<Scalar>(n_here) - s2 / static_cast<Scalar>(n2)) *
+                                       std::sqrt(static_cast<Scalar>(n_here * n2) / static_cast<Scalar>(B));
                             if (z > best_z) {
                                 best_z = z;
                                 best_clade_root = nd.id;
-                                best_mask = std::move(mask);
                             }
                         }
                     }
                     if (best_clade_root >= 0) {
+                        std::vector<int32_t> stk = {best_clade_root};
+                        while (!stk.empty()) {
+                            int32_t cur = stk.back();
+                            stk.pop_back();
+                            int32_t bi = nid_to_bi[static_cast<size_t>(cur)];
+                            if (bi >= 0) best_mask[static_cast<size_t>(bi)] = true;
+                            for (int32_t ch : work_tree.nodes[cur].children) stk.push_back(ch);
+                        }
                         is_test_branch = std::move(best_mask);
                         cand_regime_label = work_tree.nodes[best_clade_root].name.empty()
                             ? ("Clade_Node_" + std::to_string(best_clade_root)) : work_tree.nodes[best_clade_root].name;
@@ -7504,8 +7553,15 @@ private:
                         node_max_aa_prob[nid] = 0.0;
                     }
 
-                    if (work_tree.root_id >= 0 && static_cast<size_t>(work_tree.root_id) < num_tree_nodes) {
-                        int32_t rid = work_tree.root_id;
+                    const int r_idx = (c < site_routed_tree_idx.size()) ? site_routed_tree_idx[c] : -1;
+                    const Tree& site_tree = (r_idx >= 0 && static_cast<size_t>(r_idx) < routed_spr_trees.size())
+                        ? routed_spr_trees[r_idx].spr_tree : work_tree;
+                    const auto& site_l2t = (r_idx >= 0 && static_cast<size_t>(r_idx) < routed_spr_trees.size())
+                        ? routed_spr_trees[r_idx].leaf_to_taxon : leaf_to_taxon;
+                    const size_t site_num_nodes = std::min(num_tree_nodes, site_tree.num_nodes());
+
+                    if (site_tree.root_id >= 0 && static_cast<size_t>(site_tree.root_id) < site_num_nodes) {
+                        int32_t rid = site_tree.root_id;
                         Vector r_post = pi_codon.array() * branch_inside[rid].col(ec).array();
                         Scalar r_sum = r_post.sum();
                         if (r_sum > 1e-30) {
@@ -7516,7 +7572,12 @@ private:
                     Vector U_b(S), L_b(S), Pb_L(S), PTb_U(S), asr_exp_d(S), asr_tmp_s(S);
                     for (size_t bi = 0; bi < B; ++bi) {
                         int32_t bid = active_branches[bi];
-                        Scalar eff_t = std::max<Scalar>(1e-4, entry.alpha * work_tree.nodes[bid].branch_length * conv);
+                        if (bid < 0 || static_cast<size_t>(bid) >= site_num_nodes ||
+                            bid == site_tree.root_id || site_tree.nodes[bid].parent_id == INVALID_INDEX) {
+                            cached_Z_b[bi] = 1.0;
+                            continue;
+                        }
+                        Scalar eff_t = std::max<Scalar>(1e-4, entry.alpha * site_tree.nodes[bid].branch_length * conv);
                         U_b = branch_outside[bid].col(ec);
                         L_b = branch_inside[bid].col(ec);
                         branch_grid_apply_P_into(bid, g_near, eff_t, L_b, Pb_L, asr_exp_d, asr_tmp_s);
@@ -7524,15 +7585,15 @@ private:
                         Scalar Z_b = std::max<Scalar>(1e-30, U_b.dot(Pb_L));
                         cached_Z_b[bi] = Z_b;
                         node_post_codon[bid] = (PTb_U.array() * L_b.array()) / Z_b;
-                        int32_t pid = work_tree.nodes[bid].parent_id;
-                        if (pid == work_tree.root_id && pid >= 0 && static_cast<size_t>(pid) < num_tree_nodes) {
+                        int32_t pid = site_tree.nodes[bid].parent_id;
+                        if (pid == site_tree.root_id && pid >= 0 && static_cast<size_t>(pid) < site_num_nodes) {
                             node_post_codon[pid] = (U_b.array() * Pb_L.array()) / Z_b;
                         }
                     }
 
-                    for (size_t nid = 0; nid < num_tree_nodes; ++nid) {
-                        if (work_tree.nodes[nid].is_leaf) {
-                            size_t tid = (nid < leaf_to_taxon.size()) ? leaf_to_taxon[nid] : N;
+                    for (size_t nid = 0; nid < site_num_nodes; ++nid) {
+                        if (site_tree.nodes[nid].is_leaf) {
+                            size_t tid = (nid < site_l2t.size()) ? site_l2t[nid] : N;
                             int8_t sc = (tid < N && c < aln.sequences[tid].codons.size()) ? aln.sequences[tid].codons[c] : -1;
                             Scalar leaf_p_hom = 1.0;
                             if (tid < N && aln.taxon_site_posteriors.size() == N && c < aln.taxon_site_posteriors[tid].size()) {
@@ -7573,14 +7634,14 @@ private:
                         node_max_aa_prob[nid] = std::max<Scalar>(0.0, best_ap);
                     }
 
-                    for (int32_t idx = static_cast<int32_t>(work_tree.post_order.size()) - 1; idx >= 0; --idx) {
-                        int32_t nid = work_tree.post_order[idx];
-                        if (nid < 0 || static_cast<size_t>(nid) >= num_tree_nodes) continue;
+                    for (int32_t idx = static_cast<int32_t>(site_tree.post_order.size()) - 1; idx >= 0; --idx) {
+                        int32_t nid = site_tree.post_order[idx];
+                        if (nid < 0 || static_cast<size_t>(nid) >= site_num_nodes) continue;
                         if (res.node_ancestral_codons[nid * C + c] >= 0) continue;
                         int target_aa = node_map_aa[nid];
                         if (target_aa < 0) continue;
-                        int32_t pid = work_tree.nodes[nid].parent_id;
-                        int p_cod = (pid >= 0 && static_cast<size_t>(pid) < num_tree_nodes)
+                        int32_t pid = site_tree.nodes[nid].parent_id;
+                        int p_cod = (pid >= 0 && static_cast<size_t>(pid) < site_num_nodes)
                                     ? res.node_ancestral_codons[pid * C + c] : -1;
                         int best_cod = -1;
                         Scalar best_sc = -1.0;
@@ -7602,15 +7663,20 @@ private:
 
                     for (size_t bi = 0; bi < B; ++bi) {
                         int32_t bid = active_branches[bi];
-                        int32_t pid = work_tree.nodes[bid].parent_id;
+                        if (bid < 0 || static_cast<size_t>(bid) >= site_num_nodes ||
+                            bid == site_tree.root_id || site_tree.nodes[bid].parent_id == INVALID_INDEX) {
+                            site_branch_aa_diff[c][bi] = 0.0;
+                            continue;
+                        }
+                        int32_t pid = site_tree.nodes[bid].parent_id;
                         const auto U = branch_outside[bid].col(ec);
                         const auto L = branch_inside[bid].col(ec);
                         const Scalar Z_b = cached_Z_b[bi];
 
-                        int map_parent_aa = (pid >= 0 && static_cast<size_t>(pid) < num_tree_nodes) ? node_map_aa[pid] : -1;
-                        int map_child_aa = (bid >= 0 && static_cast<size_t>(bid) < num_tree_nodes) ? node_map_aa[bid] : -1;
-                        Scalar max_p_prob = (pid >= 0 && static_cast<size_t>(pid) < num_tree_nodes) ? node_max_aa_prob[pid] : 0.0;
-                        Scalar max_c_prob = (bid >= 0 && static_cast<size_t>(bid) < num_tree_nodes) ? node_max_aa_prob[bid] : 0.0;
+                        int map_parent_aa = (pid >= 0 && static_cast<size_t>(pid) < site_num_nodes) ? node_map_aa[pid] : -1;
+                        int map_child_aa = (bid >= 0 && static_cast<size_t>(bid) < site_num_nodes) ? node_map_aa[bid] : -1;
+                        Scalar max_p_prob = (pid >= 0 && static_cast<size_t>(pid) < site_num_nodes) ? node_max_aa_prob[pid] : 0.0;
+                        Scalar max_c_prob = (bid >= 0 && static_cast<size_t>(bid) < site_num_nodes) ? node_max_aa_prob[bid] : 0.0;
 
                         if (map_parent_aa >= 0 && map_child_aa >= 0 && map_parent_aa != map_child_aa) {
                             Scalar p_diff_aa = std::clamp<Scalar>(std::sqrt(max_p_prob * max_c_prob), 0.55, 1.0);
@@ -7628,7 +7694,7 @@ private:
                             std::array<std::array<Scalar, 20>, 20> raw_aa_t{};
                             for (auto& r : raw_aa_t) r.fill(0.0);
 
-                            const Scalar bl_b = std::min<Scalar>(2.0, work_tree.nodes[bid].branch_length * conv);
+                            const Scalar bl_b = std::min<Scalar>(2.0, site_tree.nodes[bid].branch_length * conv);
                             const Scalar beta_scale = (bl_b * std::min<Scalar>(10.0, entry.beta_pervasive)) / Z_b;
 
                             for (const auto& ne : nonsyn_edges) {
@@ -8353,6 +8419,14 @@ private:
                     dfs.include_antisense = settings.include_antisense_frames;
                     dfs.auto_discover_windows = false;
                     dfs.quiet = true;
+                    GTRParameters pre_gtr;
+                    pre_gtr.theta_AC = mg_params.theta_AC;
+                    pre_gtr.theta_AT = mg_params.theta_AT;
+                    pre_gtr.theta_CG = mg_params.theta_CG;
+                    pre_gtr.theta_CT = mg_params.theta_CT;
+                    pre_gtr.theta_GT = mg_params.theta_GT;
+                    dfs.prefit_gtr = pre_gtr;
+                    dfs.prefit_global_omega = mg_params.beta;
                     Tree df_tree = work_tree;
                     df_tree.bridges.clear();
                     auto df_res = DualFrameAnalyzer::run_from_alignment(aln, df_tree, dfs, isl_windows);
@@ -8369,7 +8443,11 @@ private:
                         isl.dll_dual_vs_rna = wr.dll_dual_minus_rna;
                         isl.dll_dual_vs_stopfree = wr.ll_dual - wr.ll_stopfree;
                     }
-                } catch (...) {}
+                } catch (const std::exception& e) {
+                    if (!settings.quiet) {
+                        std::cerr << "[WALRUS] Dual-frame island adjudication skipped: " << e.what() << "\n";
+                    }
+                }
             }
 
             // 4A: Domain-partitioned RELAX heterogeneity test when a macro-regime contrast is triggered
@@ -8433,7 +8511,14 @@ private:
                         res.clade_macro_regime.domain_heterogeneity_p_value = da.heterogeneity_p_value;
                         res.clade_macro_regime.domains_decoupled = da.domains_decoupled;
                         res.clade_macro_regime.domain_fits = std::move(da.domains);
-                    } catch (...) {}
+                    } catch (const std::exception& e) {
+                        if (!settings.domains_spec.empty()) {
+                            throw;
+                        }
+                        if (!settings.quiet) {
+                            std::cerr << "[WALRUS] Auto-domain RELAX skipped: " << e.what() << "\n";
+                        }
+                    }
                 }
             }
         }

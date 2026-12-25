@@ -2,6 +2,7 @@
 
 #include "hyphy/core/types.hpp"
 #include "hyphy/core/stats.hpp"
+#include "hyphy/core/rate_matrix.hpp"
 #include <map>
 #include <string>
 #include <vector>
@@ -216,6 +217,16 @@ struct BUSTEDResult {
     std::map<std::string, std::vector<Scalar>> branch_er_23h; // Per-branch, per-site combined 2H+3H evidence ratio when --multiple-hits Double+Triple is active
     std::vector<Scalar> site_error_bfs;  // Max error sink Bayes factor across branches per site
     std::vector<BUSTEDErrorEvent> flagged_error_events; // Branch-site pairs with BF_sink >= threshold
+    // Per-run analyzer snapshot for race-free concurrent run() + to_*_json()
+    std::vector<int> branch_partition;
+    std::vector<bool> is_test_branch;
+    bool has_gtr_fit = false;
+    GTRParameters gtr_rates;
+    Scalar gtr_log_l = 0.0;
+    Scalar gtr_aicc = 0.0;
+    Scalar mg94_log_l = 0.0;
+    Scalar mg94_omega = 1.0;
+    Scalar mg94_background_omega = -1.0;
     double runtime_seconds = 0.0;
     bool is_failed = false;
     std::string error_message = "";

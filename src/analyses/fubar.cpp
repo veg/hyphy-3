@@ -55,7 +55,11 @@ std::string FUBARAnalyzer::to_modern_json(
             prov.execution.start_time = Provenance::current_iso8601();
             prov.execution.end_time = prov.execution.start_time;
             prov.execution.wall_time_seconds = std::isfinite(res.time_total_sec) ? res.time_total_sec : 0.0;
+#ifdef _OPENMP
+            prov.execution.cpu_threads = std::max(1, omp_get_max_threads());
+#else
             prov.execution.cpu_threads = 1;
+#endif
             prov.execution.hostname = Provenance::get_hostname();
             prov.execution.os = Provenance::detect_os();
             prov.execution.compiler = Provenance::detect_compiler();

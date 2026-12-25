@@ -275,20 +275,15 @@ private:
                     size_t t_idx = leaf_map[nid];
                     for (size_t p = 0; p < num_patterns; ++p) {
                         const Eigen::Index ep = static_cast<Eigen::Index>(p);
-                        int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
-                        if (state >= 0 && state < 4) {
-                            D[nid].col(ep).setZero();
-                            D[nid](state, ep) = 1.0;
-                        } else {
-                            D[nid].col(ep).setOnes();
-                        }
+                        auto col_view = D[nid].col(ep);
+                        LikelihoodEngine::init_leaf_likelihood(nuc_aln.patterns[p], t_idx, 4, col_view);
                     }
                 }
             }
 
             std::vector<Scalar> pat_weights(num_patterns, 1.0);
             for (size_t p = 0; p < num_patterns; ++p) {
-                pat_weights[p] = static_cast<Scalar>(nuc_aln.patterns[p].weight);
+                pat_weights[p] = LikelihoodEngine::pattern_weight(nuc_aln.patterns[p]);
             }
 
             Mat4X c_spec(4, static_cast<Eigen::Index>(num_patterns));
@@ -617,12 +612,15 @@ private:
         }
 
         size_t n_obs = nuc_aln.num_nucleotides * nuc_aln.num_taxa;
-        size_t k_single = 5 + (2 * nuc_aln.num_taxa - 3);
+        size_t n_br = (nuc_aln.num_taxa >= 3) ? (2 * nuc_aln.num_taxa - 3) : (nuc_aln.num_taxa == 2 ? 1 : 0);
+        size_t k_single = 5 + n_br;
         size_t k_active_bridges = 0;
         for (const auto& wb : result.network.bridges) {
             if (wb.weights[1] > 1e-4) k_active_bridges++;
         }
-        size_t k_ohmic = k_single + k_active_bridges - result.num_collapsed_polytomies;
+        size_t params_per_active = (settings.optimize_bridge_weights ? 1 : 0) + (settings.optimize_branch_lengths ? 1 : 0);
+        size_t k_plus = k_single + k_active_bridges * params_per_active;
+        size_t k_ohmic = (k_plus > result.num_collapsed_polytomies) ? (k_plus - result.num_collapsed_polytomies) : 1;
 
         result.single_tree_aicc = compute_aicc(result.single_tree_log_l, k_single, n_obs);
         result.ohmic_aicc = compute_aicc(result.ohmic_log_l, k_ohmic, n_obs);
@@ -674,6 +672,8 @@ private:
         }
 
         // 2. Joint Fréchet quasi-Newton optimization over Wheatstone network
+        const auto init_bridges = result.network.bridges;
+        const MG94Parameters init_mg94_params = result.mg94_params;
         auto leaf_map = LikelihoodEngine::build_leaf_to_taxon_map(result.network.collapsed_tree, aln);
         size_t K = result.network.bridges.size();
         if (K > 0 && (settings.optimize_branch_lengths || settings.optimize_bridge_weights)) {
@@ -692,6 +692,8 @@ private:
             x(3 * K) = std::log(std::clamp<Scalar>(result.mg94_params.beta, 1e-3, 10.0));
             lb(3 * K) = -8.0; ub(3 * K) = 4.0;
 
+            Scalar best_fx = std::numeric_limits<Scalar>::infinity();
+            Vector best_x = x;
             auto obj = [&](const Vector& y, Vector& grad) -> Scalar {
                 for (size_t k = 0; k < K; ++k) {
                     result.network.bridges[k].branch_lengths[0] = std::exp(y(3 * k + 0));
@@ -710,13 +712,18 @@ private:
                     Scalar t1 = result.network.bridges[k].branch_lengths[0];
                     Scalar t2 = result.network.bridges[k].branch_lengths[1];
                     Scalar w2 = result.network.bridges[k].weights[1];
-                    grad(3 * k + 0) = -t1 * gres.grad_bridge_lengths[k][0];
-                    grad(3 * k + 1) = -t2 * gres.grad_bridge_lengths[k][1];
+                    grad(3 * k + 0) = settings.optimize_branch_lengths ? (-t1 * gres.grad_bridge_lengths[k][0]) : 0.0;
+                    grad(3 * k + 1) = settings.optimize_branch_lengths ? (-t2 * gres.grad_bridge_lengths[k][1]) : 0.0;
                     Scalar dL_dw2 = gres.grad_bridge_weights[k][1] - gres.grad_bridge_weights[k][0];
-                    grad(3 * k + 2) = -w2 * (1.0 - w2) * dL_dw2;
+                    grad(3 * k + 2) = settings.optimize_bridge_weights ? (-w2 * (1.0 - w2) * dL_dw2) : 0.0;
                 }
                 grad(3 * K) = -result.mg94_params.beta * gres.grad_omega;
-                return -gres.log_likelihood;
+                Scalar fx_val = -gres.log_likelihood;
+                if (std::isfinite(fx_val) && fx_val < best_fx) {
+                    best_fx = fx_val;
+                    best_x = y;
+                }
+                return fx_val;
             };
 
             LBFGSpp::LBFGSBParam<Scalar> opt_param;
@@ -729,6 +736,9 @@ private:
                 solver.minimize(obj, x, fx, lb, ub);
             } catch (...) {}
 
+            if (std::isfinite(best_fx) && (!std::isfinite(fx) || best_fx < fx)) {
+                x = best_x;
+            }
             for (size_t k = 0; k < K; ++k) {
                 result.network.bridges[k].branch_lengths[0] = std::exp(x(3 * k + 0));
                 result.network.bridges[k].branch_lengths[1] = std::exp(x(3 * k + 1));
@@ -745,14 +755,30 @@ private:
         result.ohmic_log_l = WheatstoneLikelihood::compute_mg94_log_likelihood(
             result.network, aln, mg94, conv, &leaf_map
         );
+        // Ensure codon Ohmic network is at least as good as the nested single-tree special case (w2 = 0)
+        if (result.ohmic_log_l < result.single_tree_log_l) {
+            result.network.bridges = init_bridges;
+            for (auto& wb : result.network.bridges) {
+                wb.weights = {1.0, 0.0, 0.0};
+            }
+            result.mg94_params = init_mg94_params;
+            mg94.update(result.mg94_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            conv = 3.0 / std::max(mg94.scale_factor, Scalar(1e-12));
+            result.ohmic_log_l = WheatstoneLikelihood::compute_mg94_log_likelihood(
+                result.network, aln, mg94, conv, &leaf_map
+            );
+        }
 
         size_t n_obs = aln.num_codons * aln.num_taxa;
-        size_t k_single = 6 + (2 * aln.num_taxa - 3);
+        size_t n_br = (aln.num_taxa >= 3) ? (2 * aln.num_taxa - 3) : (aln.num_taxa == 2 ? 1 : 0);
+        size_t k_single = 6 + n_br;
         size_t k_active_bridges = 0;
         for (const auto& wb : result.network.bridges) {
             if (wb.weights[1] > 1e-4) k_active_bridges++;
         }
-        size_t k_ohmic = k_single + k_active_bridges - result.num_collapsed_polytomies;
+        size_t params_per_active = (settings.optimize_bridge_weights ? 1 : 0) + (settings.optimize_branch_lengths ? 1 : 0);
+        size_t k_plus = k_single + k_active_bridges * params_per_active;
+        size_t k_ohmic = (k_plus > result.num_collapsed_polytomies) ? (k_plus - result.num_collapsed_polytomies) : 1;
 
         result.single_tree_aicc = compute_aicc(result.single_tree_log_l, k_single, n_obs);
         result.ohmic_aicc = compute_aicc(result.ohmic_log_l, k_ohmic, n_obs);
@@ -761,10 +787,10 @@ private:
 
         // Compute per-site log-likelihood profile (Ohmic vs Single-Tree)
         std::vector<Scalar> pat_ohm, pat_single;
-        WheatstoneLikelihood::compute_mg94_log_likelihood(result.network, aln, mg94, 1.0, &leaf_map, &pat_ohm);
+        WheatstoneLikelihood::compute_mg94_log_likelihood(result.network, aln, mg94, conv, &leaf_map, &pat_ohm);
         OhmicNetwork single_net = result.network;
         for (auto& wb : single_net.bridges) wb.weights = {1.0, 0.0, 0.0};
-        WheatstoneLikelihood::compute_mg94_log_likelihood(single_net, aln, mg94, 1.0, &leaf_map, &pat_single);
+        WheatstoneLikelihood::compute_mg94_log_likelihood(single_net, aln, mg94, conv, &leaf_map, &pat_single);
 
         size_t S_sites = aln.site_to_pattern.size();
         result.site_single_tree_log_l.resize(S_sites, 0.0);

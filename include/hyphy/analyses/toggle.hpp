@@ -353,13 +353,25 @@ public:
             if (nd.is_leaf) {
                 size_t tid = (static_cast<size_t>(nid) < leaf_to_taxon.size()) ? leaf_to_taxon[nid] : aln.num_taxa;
                 int8_t cod = (tid < pattern.states.size()) ? pattern.states[tid] : -1;
+                int ai = -1;
                 if (cod >= 0 && cod < S) {
-                    int ai = canonical_aa_bit_index(gcode.sense_codon_aa[cod]);
-                    if (ai >= 0 && ((active_mask >> static_cast<uint32_t>(ai)) & 1u)) {
-                        uint32_t bit = (1u << static_cast<uint32_t>(ai));
-                        fitch[nid] = bit;
-                        seen[nid] = bit;
+                    ai = canonical_aa_bit_index(gcode.sense_codon_aa[cod]);
+                } else if (tid < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[tid] != 0) {
+                    uint64_t mask = pattern.ambiguous_masks[tid] & ((S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1));
+                    int common_aa = -2;
+                    for (int s = 0; s < S; ++s) {
+                        if (!(mask & (uint64_t(1) << s))) continue;
+                        int a_s = canonical_aa_bit_index(gcode.sense_codon_aa[s]);
+                        if (a_s < 0) { common_aa = -1; break; }
+                        if (common_aa == -2) common_aa = a_s;
+                        else if (common_aa != a_s) { common_aa = -1; break; }
                     }
+                    if (common_aa >= 0) ai = common_aa;
+                }
+                if (ai >= 0 && ((active_mask >> static_cast<uint32_t>(ai)) & 1u)) {
+                    uint32_t bit = (1u << static_cast<uint32_t>(ai));
+                    fitch[nid] = bit;
+                    seen[nid] = bit;
                 }
             } else {
                 uint32_t cur_f = 0;
@@ -441,6 +453,22 @@ public:
                 if (ai >= 0) {
                     aa_counts[ai]++;
                     obs_aa_mask |= (1u << static_cast<uint32_t>(ai));
+                }
+            } else if (t < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t] != 0) {
+                uint64_t mask = pattern.ambiguous_masks[t] & ((S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1));
+                int common_aa = -2;
+                for (int s = 0; s < S; ++s) {
+                    if (!(mask & (uint64_t(1) << s))) continue;
+                    int a_s = (s < static_cast<int>(gcode.sense_codon_aa.size()))
+                                  ? canonical_aa_bit_index(gcode.sense_codon_aa[s])
+                                  : -1;
+                    if (a_s < 0) { common_aa = -1; break; }
+                    if (common_aa == -2) common_aa = a_s;
+                    else if (common_aa != a_s) { common_aa = -1; break; }
+                }
+                if (common_aa >= 0) {
+                    aa_counts[common_aa]++;
+                    obs_aa_mask |= (1u << static_cast<uint32_t>(common_aa));
                 }
             }
         }
@@ -810,12 +838,24 @@ public:
         uint32_t obs_mask_all = 0;
         for (size_t t = 0; t < pattern.states.size(); ++t) {
             int8_t cod = pattern.states[t];
+            int ai = -1;
             if (cod >= 0 && cod < S) {
-                int ai = canonical_aa_bit_index(gcode_ref.sense_codon_aa[cod]);
-                if (ai >= 0) {
-                    aa_cnt[ai]++;
-                    obs_mask_all |= (1u << static_cast<uint32_t>(ai));
+                ai = canonical_aa_bit_index(gcode_ref.sense_codon_aa[cod]);
+            } else if (t < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t] != 0) {
+                uint64_t mask = pattern.ambiguous_masks[t] & ((S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1));
+                int common_aa = -2;
+                for (int s = 0; s < S; ++s) {
+                    if (!(mask & (uint64_t(1) << s))) continue;
+                    int a_s = canonical_aa_bit_index(gcode_ref.sense_codon_aa[s]);
+                    if (a_s < 0) { common_aa = -1; break; }
+                    if (common_aa == -2) common_aa = a_s;
+                    else if (common_aa != a_s) { common_aa = -1; break; }
                 }
+                if (common_aa >= 0) ai = common_aa;
+            }
+            if (ai >= 0) {
+                aa_cnt[ai]++;
+                obs_mask_all |= (1u << static_cast<uint32_t>(ai));
             }
         }
 

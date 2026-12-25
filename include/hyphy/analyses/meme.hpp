@@ -203,15 +203,16 @@ public:
         std::vector<std::array<Matrix, 3>> P_bridges_mix;
         std::vector<std::array<Matrix, 3>> P_bridges_temp;
         LikelihoodEngine::InsideOutsideWorkspace io_ws;
-        MG94Matrix mg1;
-        MG94Matrix mg_plus;
-        MG94Matrix mg_bg;
-        Scalar cached_w1 = -1.0;
-        Scalar cached_wp = -1.0;
-        Scalar cached_wbg = -1.0;
-        bool has_mg1 = false;
-        bool has_mg_plus = false;
-        bool has_mg_bg = false;
+        struct OmegaCacheSlot {
+            Scalar omega = -1.0;
+            uint64_t last_use = 0;
+            bool valid = false;
+            MG94Matrix mg;
+        };
+        static constexpr size_t kOmegaCacheSize = 12;
+        OmegaCacheSlot omega_cache[kOmegaCacheSize];
+        uint64_t omega_clock = 0;
+        const void* owner = nullptr;
 
         void init(size_t num_nodes, size_t num_bridges, int S) {
             if (node_L.size() != num_nodes || (num_nodes > 0 && node_L[0].size() != S)) {
@@ -300,35 +301,62 @@ public:
         res.log_l_fel = fel_res.log_l_alt;
 
         ws.init(num_nodes, tree.bridges.size(), S);
+        if (ws.owner != this) {
+            ws.owner = this;
+            ws.omega_clock = 0;
+            for (auto& slot : ws.omega_cache) {
+                slot.valid = false;
+                slot.omega = -1.0;
+                slot.last_use = 0;
+            }
+        }
 
-        auto get_mg_for_omega = [&](Scalar omega, MG94Matrix& slot, Scalar& cached_w, bool& has_cached) -> const MG94Matrix& {
+        auto get_mg_for_omega = [&](Scalar omega) -> const MG94Matrix& {
             if (std::abs(omega) <= 1e-12) {
                 return mg_omega0;
             }
             if (std::abs(omega - 1.0) <= 1e-12) {
                 return mg_omega1;
             }
-            if (!has_cached || std::abs(omega - cached_w) > 1e-12) {
-                MG94Parameters p = base_params;
-                p.alpha = 1.0;
-                p.beta = omega;
-                slot.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
-                cached_w = omega;
-                has_cached = true;
+            size_t victim = 0;
+            uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < MEMEThreadWorkspace::kOmegaCacheSize; ++i) {
+                auto& slot = ws.omega_cache[i];
+                if (slot.valid && std::abs(omega - slot.omega) <= 1e-12) {
+                    slot.last_use = ++ws.omega_clock;
+                    return slot.mg;
+                }
+                if (!slot.valid) {
+                    victim = i;
+                    oldest_use = 0;
+                    break;
+                }
+                if (slot.last_use < oldest_use) {
+                    oldest_use = slot.last_use;
+                    victim = i;
+                }
             }
-            return slot;
+            auto& slot = ws.omega_cache[victim];
+            MG94Parameters p = base_params;
+            p.alpha = 1.0;
+            p.beta = omega;
+            slot.mg.update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            slot.omega = omega;
+            slot.last_use = ++ws.omega_clock;
+            slot.valid = true;
+            return slot.mg;
         };
 
         bool has_bg = (num_background > 0);
         auto eval_pattern_meme_lnl = [&](Scalar a, Scalar w1, Scalar p1, Scalar b_plus, Scalar b_bg) -> Scalar {
             const Scalar a_safe = std::max<Scalar>(a, 1e-12);
             const Scalar wp = b_plus / a_safe;
-            const MG94Matrix& m1 = get_mg_for_omega(w1, ws.mg1, ws.cached_w1, ws.has_mg1);
-            const MG94Matrix& mp = get_mg_for_omega(wp, ws.mg_plus, ws.cached_wp, ws.has_mg_plus);
+            const MG94Matrix& m1 = get_mg_for_omega(w1);
+            const MG94Matrix& mp = get_mg_for_omega(wp);
             const MG94Matrix* mbg_ptr = nullptr;
             if (has_bg) {
                 const Scalar wbg = b_bg / a_safe;
-                mbg_ptr = &get_mg_for_omega(wbg, ws.mg_bg, ws.cached_wbg, ws.has_mg_bg);
+                mbg_ptr = &get_mg_for_omega(wbg);
             }
 
             const Scalar p_plus_wt = 1.0 - p1;
@@ -603,12 +631,12 @@ public:
             const Scalar a_res = std::max<Scalar>(res.alpha, 1e-12);
             const Scalar w1_res = res.beta1 / a_res;
             const Scalar wp_res = res.beta_plus / a_res;
-            const MG94Matrix& m1 = get_mg_for_omega(w1_res, ws.mg1, ws.cached_w1, ws.has_mg1);
-            const MG94Matrix& mp = get_mg_for_omega(wp_res, ws.mg_plus, ws.cached_wp, ws.has_mg_plus);
+            const MG94Matrix& m1 = get_mg_for_omega(w1_res);
+            const MG94Matrix& mp = get_mg_for_omega(wp_res);
             const MG94Matrix* mbg_ptr = nullptr;
             if (has_bg) {
                 const Scalar wbg_res = ((res.beta_bg > 0.0) ? res.beta_bg : res.beta1) / a_res;
-                mbg_ptr = &get_mg_for_omega(wbg_res, ws.mg_bg, ws.cached_wbg, ws.has_mg_bg);
+                mbg_ptr = &get_mg_for_omega(wbg_res);
             }
 
             for (const auto& node : tree.nodes) {

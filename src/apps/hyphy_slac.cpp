@@ -123,7 +123,8 @@ int run_slac(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".SLAC.json");
-    print_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();

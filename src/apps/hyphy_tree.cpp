@@ -44,7 +44,7 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--dnc-island-size") << " <N>        Target maximum taxa per Ohmic island (default: 14)\n"
               << "  " << Console::brand("--polytomies") << " <yes|no>         Allow and preserve unresolvable polytomies (default: yes)\n\n"
               << Console::bold("Tree Utility Arguments (label-tree / trim-tree / trim-label-tree):") << "\n"
-              << "  " << Console::brand("--tree") << " <in.nwk>              Input Newick tree file to prune and/or label\n"
+              << "  " << Console::brand("--tree, -t") << " <in.nwk>          Input Newick tree file to prune and/or label\n"
               << "  " << Console::brand("--keep-tips") << " <file|list>      Keep only specified tips (comma list, text file, or FASTA/NEXUS alignment)\n"
               << "  " << Console::brand("--trim-tips") << " <file|list>      Remove specified tips (comma list, text file, or FASTA/NEXUS alignment)\n"
               << "  " << Console::brand("--labels") << " <csv|tsv>           2-column taxon,group label map file (multi-group labeling)\n"
@@ -55,7 +55,7 @@ static void print_usage(const char* prog) {
               << Console::bold("General Output & Runtime:") << "\n"
               << "  " << Console::brand("--output, -o") << " <file>          Path to output Newick tree file (use '-' for stdout)\n"
               << "  " << Console::brand("--json") << " <file>               Path to output JSON summary file\n"
-              << "  " << Console::brand("--threads, -t") << " <N>            Number of OpenMP worker threads (0 = auto)\n"
+              << "  " << Console::brand("--threads, -T") << " <N>            Number of OpenMP worker threads (0 = auto)\n"
               << "  " << Console::brand("--quiet, -q") << "                  Suppress console progress panels\n"
               << "  " << Console::brand("--help, -h") << "                   Show this help message\n\n"
               << Console::bold("Examples:") << "\n"
@@ -155,7 +155,7 @@ int run_tree(int argc, char* argv[]) {
             return 0;
         } else if ((arg == "--alignment" || arg == "-a") && i + 1 < argc) {
             aln_path = argv[++i];
-        } else if (arg == "--tree" && i + 1 < argc) {
+        } else if ((arg == "--tree" || arg == "-t") && i + 1 < argc) {
             in_tree_path = argv[++i];
         } else if ((arg == "--keep-tips" || arg == "--keep") && i + 1 < argc) {
             keep_tips_spec = argv[++i];
@@ -233,7 +233,7 @@ int run_tree(int argc, char* argv[]) {
                           << "'. Expected 'yes' or 'no'.\n";
                 return 1;
             }
-        } else if ((arg == "--threads" || arg == "-t") && i + 1 < argc) {
+        } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             // 0 means "auto"; negatives and partial parses are rejected.
             num_threads = static_cast<int>(
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));

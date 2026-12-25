@@ -46,7 +46,7 @@ static void print_gard_usage(const char* prog) {
               << "  " << Console::brand("--bridges") << " <yes|no>               Screen for Wheatstone bridges & seed breakpoints (default: yes)\n"
               << "  " << Console::brand("--topology-test") << " <both|sh|kh|none> Topological incongruence test (default: both)\n"
               << "  " << Console::brand("--test-replicates") << " <N>             Bootstrap replicates for KH/SH tests (default: 1000)\n"
-              << "  " << Console::brand("--threads, -t") << " <N>             Number of OpenMP worker threads (0 = auto)\n"
+              << "  " << Console::brand("--threads, -T") << " <N>             Number of OpenMP worker threads (0 = auto)\n"
               << "  " << Console::brand("--output, -o") << " <file>           Path to output JSON file (default: <alignment>.GARD.json)\n"
               << "  " << Console::brand("--format") << " <fmt>                Output format: 'modern' (default) or 'legacy'\n"
               << "  " << Console::brand("--legacy-json") << "                  Output HyPhy 2.5 compatible JSON\n"
@@ -172,7 +172,7 @@ int run_gard(int argc, char* argv[]) {
             }
         } else if (arg == "--test-replicates" && i + 1 < argc) {
             topology_test_replicates = parse_nonneg_ull("--test-replicates", argv[++i]);
-        } else if ((arg == "--threads" || arg == "-t") && i + 1 < argc) {
+        } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             // 0 means "auto"; negatives and partial parses are rejected.
             num_threads = static_cast<int>(
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));

@@ -97,7 +97,8 @@ int run_absrel(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".ABSREL.json");
-    print_absrel_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_absrel_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();

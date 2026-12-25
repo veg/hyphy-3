@@ -342,6 +342,7 @@ public:
     Mat64 Q = Mat64::Zero();
     double mu_mut = 1.0;
     double db_max_error = 0.0;
+    double max_sym_scale = 1.0;
     std::array<int8_t, 64> translation{};
 
     static double compute_code_invariant_mu(
@@ -481,6 +482,7 @@ public:
         const Mat64& V = es.eigenvectors();
         U_pi = inv_sqrt_pi.asDiagonal() * V;
         V_pi = V.transpose() * sqrt_pi.asDiagonal();
+        max_sym_scale = sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff();
     }
 
     Mat64 transition_matrix(double t) const {
@@ -498,6 +500,25 @@ public:
             }
         }
         return P;
+    }
+
+    void apply_transition_to_vec(double t, const Vec64& v, Vec64& tmp, Vec64& out) const {
+        if (t <= 0.0) {
+            out = v;
+            return;
+        }
+        if (max_sym_scale <= 1e4) {
+            double v_max = v.maxCoeff();
+            if (v_max <= 0.0) {
+                out.setZero();
+                return;
+            }
+            tmp.noalias() = V_pi * v;
+            tmp.array() *= (eigenvalues * t).array().exp();
+            out.noalias() = U_pi * tmp;
+            if (out.minCoeff() > 1e-11 * v_max) return;
+        }
+        out.noalias() = transition_matrix(t) * v;
     }
 };
 
@@ -843,23 +864,11 @@ struct CodeScanResult {
     }
 
     static std::string render_standalone_html_from_json_string(const std::string& json_str) {
-        auto esc = [](const std::string& s) {
-            std::string o;
-            o.reserve(s.size());
-            for (char c : s) {
-                if (c == '&') o += "&amp;";
-                else if (c == '<') o += "&lt;";
-                else if (c == '>') o += "&gt;";
-                else if (c == '"') o += "&quot;";
-                else o.push_back(c);
-            }
-            return o;
-        };
-        std::string safe_json = json_str;
-        size_t pos = 0;
-        while ((pos = safe_json.find("</script>", pos)) != std::string::npos) {
-            safe_json.replace(pos, 9, "<\\/script>");
-            pos += 10;
+        std::string safe_json;
+        safe_json.reserve(json_str.size() + 32);
+        for (char c : json_str) {
+            if (c == '<') safe_json += "\\u003c";
+            else safe_json += c;
         }
         std::ostringstream html;
         html << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -882,19 +891,19 @@ struct CodeScanResult {
              << "<script>"
              << "const D=JSON.parse(document.getElementById('data').textContent);"
              << "const root=document.getElementById('root');"
+             << "const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');"
              << "const fmt=(v,d=3)=>v==null||!isFinite(v)?'NA':Number(v).toFixed(d);"
-             << "const mhtml=D.model_ladder.map(m=>`<tr><td>${m.name}</td><td>${m.description||''}</td><td class='num'>${fmt(m.log_l,2)}</td><td class='num'>${m.parameters}</td><td class='num'>${fmt(m.aicc,2)}</td><td class='num'>${fmt(m.delta_ll_vs_m1,2)}</td></tr>`).join('');"
-             << "const fhtml=D.focal_codons.map(f=>`<tr><td><b>${f.codon}</b></td><td>${f.base_aa}</td><td><b>${f.best_aa}</b></td><td class='num'>${fmt(f.best_delta_ll_vs_base,2)}</td><td class='num'>${fmt(f.best_akaike_weight,3)}</td><td class='num'>${f.foreground_count}</td><td class='num'>${f.consensus_bg_aa} (${fmt(f.consensus_bg_frac,2)}, d=${f.min_hamming_to_bg_consensus})</td><td class='num'>${fmt(f.mean_blosum62_vs_bg,2)}</td><td class='num'>${f.best_aa_multihit} (${fmt(f.best_delta_ll_multihit,2)})</td><td class='${f.two_step_or_contamination_warning?'warn':'ok'}'>${f.two_step_or_contamination_warning?('WARN: '+f.warning_reason):'OK'}</td></tr>`).join('');"
-             << "const nhtml=D.null_controls.map(n=>`<tr><td>${n.codon}</td><td>${n.original_aa}</td><td class='num'>${n.foreground_count}</td><td class='num'>${fmt(n.delta_ll_vs_base,2)}</td></tr>`).join('');"
-             << "const shtml=D.site_audits.map(s=>`<tr><td class='num'>${s.site_1based}</td><td>${s.codon}</td><td>${s.node_name}${s.is_foreground_mrca?' (FG MRCA)':''}</td><td>${s.map_codon}</td><td>${s.map_aa_base} &rarr; <b>${s.map_aa_alt}</b></td><td class='num'>${fmt(s.posterior,3)}</td></tr>`).join('');"
+             << "const mhtml=(D.model_ladder||[]).map(m=>`<tr><td>${esc(m.name)}</td><td>${esc(m.description||'')}</td><td class='num'>${fmt(m.log_l,2)}</td><td class='num'>${esc(m.parameters)}</td><td class='num'>${fmt(m.aicc,2)}</td><td class='num'>${fmt(m.delta_ll_vs_m1,2)}</td></tr>`).join('');"
+             << "const fhtml=(D.focal_codons||[]).map(f=>`<tr><td><b>${esc(f.codon)}</b></td><td>${esc(f.base_aa)}</td><td><b>${esc(f.best_aa)}</b></td><td class='num'>${fmt(f.best_delta_ll_vs_base,2)}</td><td class='num'>${fmt(f.best_akaike_weight,3)}</td><td class='num'>${esc(f.foreground_count)}</td><td class='num'>${esc(f.consensus_bg_aa)} (${fmt(f.consensus_bg_frac,2)}, d=${esc(f.min_hamming_to_bg_consensus)})</td><td class='num'>${fmt(f.mean_blosum62_vs_bg,2)}</td><td class='num'>${esc(f.best_aa_multihit)} (${fmt(f.best_delta_ll_multihit,2)})</td><td class='${f.two_step_or_contamination_warning?'warn':'ok'}'>${f.two_step_or_contamination_warning?('WARN: '+esc(f.warning_reason)):'OK'}</td></tr>`).join('');"
+             << "const nhtml=(D.null_controls||[]).map(n=>`<tr><td>${esc(n.codon)}</td><td>${esc(n.original_aa)}</td><td class='num'>${esc(n.foreground_count)}</td><td class='num'>${fmt(n.delta_ll_vs_base,2)}</td></tr>`).join('');"
+             << "const shtml=(D.site_audits||[]).map(s=>`<tr><td class='num'>${esc(s.site_1based)}</td><td>${esc(s.codon)}</td><td>${esc(s.node_name)}${s.is_foreground_mrca?' (FG MRCA)':''}</td><td>${esc(s.map_codon)}</td><td>${esc(s.map_aa_base)} &rarr; <b>${esc(s.map_aa_alt)}</b></td><td class='num'>${fmt(s.posterior,3)}</td></tr>`).join('');"
              << "root.innerHTML="
-             << "`<div class='card'><h2>Summary</h2><p>Base code: <b>${D.analysis.base_code}</b> &bull; Taxa: ${D.input.num_taxa} &bull; Codons: ${D.input.num_codons} &bull; FG/BG branches: ${D.input.foreground_branches}/${D.input.background_branches} &bull; dLL(M3-M1): <b>${fmt(D.summary.dll_m3_minus_m1,2)}</b> &bull; dLL(M3-M2): <b>${fmt(D.summary.dll_m3_minus_m2,2)}</b> &bull; Exceeds all null controls: <b>${D.summary.exceeds_all_null_controls}</b></p></div>`"
+             << "`<div class='card'><h2>Summary</h2><p>Base code: <b>${esc(D.analysis?.base_code)}</b> &bull; Taxa: ${esc(D.input?.num_taxa)} &bull; Codons: ${esc(D.input?.num_codons)} &bull; FG/BG branches: ${esc(D.input?.foreground_branches)}/${esc(D.input?.background_branches)} &bull; dLL(M3-M1): <b>${fmt(D.summary?.dll_m3_minus_m1,2)}</b> &bull; dLL(M3-M2): <b>${fmt(D.summary?.dll_m3_minus_m2,2)}</b> &bull; Exceeds all null controls: <b>${esc(D.summary?.exceeds_all_null_controls)}</b></p></div>`"
              << "+`<div class='card'><h2>4-Model Ladder (M0/M1/M2/M3)</h2><table><thead><tr><th>Model</th><th>Description</th><th class='num'>ln L</th><th class='num'>k</th><th class='num'>AICc</th><th class='num'>dLL vs M1</th></tr></thead><tbody>${mhtml}</tbody></table></div>`"
              << "+`<div class='card'><h2>Focal Codon Screen</h2><table><thead><tr><th>Codon</th><th>Base</th><th>Best AA</th><th class='num'>dLL</th><th class='num'>w_AIC</th><th class='num'>FG cnt</th><th class='num'>BG cons</th><th class='num'>BLOSUM62</th><th class='num'>Multi-hit</th><th>Guardrail</th></tr></thead><tbody>${fhtml||'<tr><td colspan=10 class=muted>No focal codons</td></tr>'}</tbody></table></div>`"
              << "+`<div class='card'><h2>Deliberate Sense-Codon Breakage Null Controls</h2><table><thead><tr><th>Codon</th><th>Orig AA</th><th class='num'>FG cnt</th><th class='num'>dLL (broken - M1)</th></tr></thead><tbody>${nhtml||'<tr><td colspan=4 class=muted>None</td></tr>'}</tbody></table></div>`"
              << "+`<div class='card'><h2>Ancestral Site Audits (64-state Inside-Outside)</h2><table><thead><tr><th class='num'>Site</th><th>FG Codon</th><th>Node</th><th>MAP Codon</th><th>Base &rarr; Alt AA</th><th class='num'>Posterior</th></tr></thead><tbody>${shtml||'<tr><td colspan=6 class=muted>None</td></tr>'}</tbody></table></div>`;"
              << "</script></body></html>";
-        (void)esc;
         return html.str();
     }
 };
@@ -1177,6 +1186,133 @@ public:
             if (s > 0.0) post[nid] /= s;
         }
         return post;
+    }
+
+    // Hoisted, zero-alloc, OpenMP-parallel MAP ancestral state reconstruction across sites.
+    // Returns anc_map[node_id][site_idx] (filled with -1 for inactive sites when active_codon_mask != nullptr).
+    static std::vector<std::vector<int8_t>> compute_all_site_posteriors_64(
+        const Tree& tree,
+        const Codon64Alignment& aln,
+        const std::vector<size_t>& l2t,
+        const std::vector<int>& branch_regime,
+        const std::vector<Codon64RegimeEigen>& regimes,
+        const std::vector<Scalar>& branch_lengths,
+        const std::vector<uint8_t>* active_codon_mask = nullptr
+    ) {
+        using Vec64 = Eigen::Matrix<double, 64, 1>;
+        using Mat64 = Eigen::Matrix<double, 64, 64>;
+        const size_t N_nodes = tree.num_nodes();
+        const size_t C = aln.num_codons;
+        const size_t R = regimes.size();
+
+        std::vector<std::vector<int8_t>> anc_map(N_nodes, std::vector<int8_t>(C, -1));
+        if (C == 0 || N_nodes == 0 || R == 0) return anc_map;
+
+        std::vector<Mat64> P_mats(N_nodes);
+        std::vector<Mat64> P_mats_T(N_nodes);
+        for (int32_t nid : tree.post_order) {
+            if (nid == tree.root_id) continue;
+            int rid = std::clamp(branch_regime[nid], 0, static_cast<int>(R) - 1);
+            P_mats[nid] = regimes[rid].transition_matrix(std::max(0.0, static_cast<double>(branch_lengths[nid])));
+            P_mats_T[nid] = P_mats[nid].transpose();
+        }
+
+        std::vector<size_t> active_sites;
+        active_sites.reserve(C);
+        for (size_t s = 0; s < C; ++s) {
+            if (!active_codon_mask || (s < active_codon_mask->size() && (*active_codon_mask)[s] != 0)) {
+                active_sites.push_back(s);
+            }
+        }
+        if (active_sites.empty()) return anc_map;
+
+        const int n_threads = LikelihoodEngine::optimal_omp_threads(active_sites.size(), 4);
+#ifdef _OPENMP
+        const bool already_in_parallel = (omp_in_parallel() != 0);
+#else
+        const bool already_in_parallel = true;
+#endif
+
+        auto solve_site = [&](size_t s,
+                              std::vector<Vec64>& down,
+                              std::vector<Vec64>& child_contrib,
+                              std::vector<Vec64>& up,
+                              Vec64& cav,
+                              Vec64& post) {
+            const size_t pid = aln.site_to_pattern[s];
+            for (int32_t nid : tree.post_order) {
+                if (tree.nodes[nid].is_leaf) {
+                    uint64_t mk = aln.patterns[pid].masks[l2t[nid]];
+                    for (int k = 0; k < 64; ++k) {
+                        down[nid](k) = (mk & (uint64_t(1) << k)) ? 1.0 : 0.0;
+                    }
+                } else {
+                    down[nid].setOnes();
+                    for (int32_t ch : tree.nodes[nid].children) {
+                        child_contrib[ch].noalias() = P_mats[ch] * down[ch];
+                        double mx = child_contrib[ch].maxCoeff();
+                        if (mx > 0.0) child_contrib[ch] /= mx;
+                        down[nid].array() *= child_contrib[ch].array();
+                        double dm = down[nid].maxCoeff();
+                        if (dm > 0.0) down[nid] /= dm;
+                    }
+                }
+            }
+
+            up[tree.root_id] = regimes[0].pi;
+            for (int i = static_cast<int>(tree.post_order.size()) - 1; i >= 0; --i) {
+                int32_t nid = tree.post_order[i];
+                const auto& chs = tree.nodes[nid].children;
+                if (chs.empty()) continue;
+                for (size_t a = 0; a < chs.size(); ++a) {
+                    int32_t ch = chs[a];
+                    cav = up[nid];
+                    for (size_t b = 0; b < chs.size(); ++b) {
+                        if (a == b) continue;
+                        cav.array() *= child_contrib[chs[b]].array();
+                        double cm = cav.maxCoeff();
+                        if (cm > 0.0) cav /= cm;
+                    }
+                    up[ch].noalias() = P_mats_T[ch] * cav;
+                    double um = up[ch].maxCoeff();
+                    if (um > 0.0) up[ch] /= um;
+                }
+            }
+
+            for (size_t nid = 0; nid < N_nodes; ++nid) {
+                if (tree.nodes[nid].is_leaf && aln.codons[l2t[nid]][s] >= 0) {
+                    anc_map[nid][s] = aln.codons[l2t[nid]][s];
+                } else {
+                    post = up[nid].array() * down[nid].array();
+                    int best_k = 0;
+                    post.maxCoeff(&best_k);
+                    anc_map[nid][s] = static_cast<int8_t>(best_k);
+                }
+            }
+        };
+
+        if (already_in_parallel || n_threads <= 1 || active_sites.size() < 4) {
+            std::vector<Vec64> down(N_nodes, Vec64::Ones());
+            std::vector<Vec64> child_contrib(N_nodes, Vec64::Ones());
+            std::vector<Vec64> up(N_nodes, Vec64::Zero());
+            Vec64 cav, post;
+            for (size_t s : active_sites) {
+                solve_site(s, down, child_contrib, up, cav, post);
+            }
+        } else {
+            #pragma omp parallel num_threads(n_threads)
+            {
+                std::vector<Vec64> down(N_nodes, Vec64::Ones());
+                std::vector<Vec64> child_contrib(N_nodes, Vec64::Ones());
+                std::vector<Vec64> up(N_nodes, Vec64::Zero());
+                Vec64 cav, post;
+                #pragma omp for schedule(static)
+                for (size_t idx = 0; idx < active_sites.size(); ++idx) {
+                    solve_site(active_sites[idx], down, child_contrib, up, cav, post);
+                }
+            }
+        }
+        return anc_map;
     }
 
     static GeneticCodeStage0Audit run_stage0_genetic_code_audit(

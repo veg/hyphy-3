@@ -296,6 +296,7 @@ public:
         mat.inv_eigenvectors = mat.eigenvectors.transpose();
         mat.U_pi = inv_sqrt_pi_vec.asDiagonal() * mat.eigenvectors;
         mat.V_pi = mat.inv_eigenvectors * sqrt_pi_vec.asDiagonal();
+        mat.max_sym_scale = (sqrt_pi_vec.size() > 0) ? (sqrt_pi_vec.maxCoeff() * inv_sqrt_pi_vec.maxCoeff()) : Scalar(1.0);
         return mat;
     }
 
@@ -402,7 +403,8 @@ public:
         return compute_all_branch_transition_matrices_with(branch_alpha, branch_omegas, branch_weights);
     }
 
-    std::vector<Matrix> compute_all_branch_transition_matrices_with(
+    void compute_all_branch_transition_matrices_into(
+        std::vector<Matrix>& P_branches,
         const std::vector<Scalar>& alphas,
         const std::vector<std::vector<Scalar>>& omegas,
         const std::vector<std::vector<Scalar>>& weights,
@@ -411,7 +413,9 @@ public:
         size_t num_nodes = tree.num_nodes();
         int S = gcode->num_sense_codons;
         const GTRTemplates& tmpl = tmpl_override ? *tmpl_override : gtr_templates_;
-        std::vector<Matrix> P_branches(num_nodes);
+        if (P_branches.size() != num_nodes) {
+            P_branches.resize(num_nodes);
+        }
         std::vector<int32_t> active_branches;
         active_branches.reserve(num_nodes);
         for (const auto& node : tree.nodes) {
@@ -435,13 +439,23 @@ public:
             for (size_t i = 0; i < active_branches.size(); ++i) {
                 int32_t bid = active_branches[i];
                 Scalar a = alphas[bid];
-                P_branches[bid] = Matrix::Zero(S, S);
+                P_branches[bid].setZero(S, S);
                 for (size_t k = 0; k < omegas[bid].size(); ++k) {
                     const MG94Matrix& mat = get_q_matrix_for(tmpl, omegas[bid][k]);
                     mat.add_weighted_transition(weights[bid][k], a, P_branches[bid], scratch_P);
                 }
             }
         }
+    }
+
+    std::vector<Matrix> compute_all_branch_transition_matrices_with(
+        const std::vector<Scalar>& alphas,
+        const std::vector<std::vector<Scalar>>& omegas,
+        const std::vector<std::vector<Scalar>>& weights,
+        const GTRTemplates* tmpl_override = nullptr
+    ) const {
+        std::vector<Matrix> P_branches;
+        compute_all_branch_transition_matrices_into(P_branches, alphas, omegas, weights, tmpl_override);
         return P_branches;
     }
 
@@ -935,11 +949,11 @@ public:
         for (Eigen::Index b = 0; b < static_cast<Eigen::Index>(B); ++b) {
             int net_boost = ws.boost_counts(uid, b);
             while (net_boost > 0) {
-                U_boosted.col(b) *= 1e150;
+                U_boosted.col(b) *= hyphy::core::kLikelihoodScalerUp;
                 net_boost--;
             }
             while (net_boost < 0) {
-                U_boosted.col(b) *= 1e-150;
+                U_boosted.col(b) *= hyphy::core::kLikelihoodScalerDown;
                 net_boost++;
             }
         }
@@ -1000,13 +1014,54 @@ public:
             }
         };
 
-        std::vector<Matrix> D(num_nodes, Matrix::Zero(S, num_patterns));
-        std::vector<Matrix> P_D(num_nodes, Matrix::Zero(S, num_patterns));
-        std::vector<Matrix> U(num_nodes);
-        std::vector<Eigen::RowVectorXd> d_scale(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
-        std::vector<Eigen::RowVectorXd> pd_scale(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
-        std::vector<Eigen::RowVectorXd> u_scale(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
-        Vector row_sum_scratch(S);
+        struct CavityDFSWorkspace {
+            std::vector<Matrix> D;
+            std::vector<Matrix> P_D;
+            std::vector<Matrix> U;
+            std::vector<Eigen::RowVectorXd> d_scale;
+            std::vector<Eigen::RowVectorXd> pd_scale;
+            std::vector<Eigen::RowVectorXd> u_scale;
+            std::vector<std::vector<Matrix>> suff_by_depth;
+            std::vector<std::vector<Eigen::RowVectorXd>> suff_scale_by_depth;
+            std::vector<Matrix> pref_by_depth;
+            std::vector<Eigen::RowVectorXd> pref_scale_by_depth;
+            Matrix V_cid;
+            Eigen::RowVectorXd v_scale;
+            Vector row_sum_scratch;
+
+            void init(size_t num_nodes, int S, size_t num_patterns) {
+                if (D.size() != num_nodes || (num_nodes > 0 && (D[0].rows() != S || static_cast<size_t>(D[0].cols()) != num_patterns))) {
+                    D.assign(num_nodes, Matrix::Zero(S, num_patterns));
+                    P_D.assign(num_nodes, Matrix::Zero(S, num_patterns));
+                    U.resize(num_nodes);
+                    d_scale.assign(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
+                    pd_scale.assign(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
+                    u_scale.assign(num_nodes, Eigen::RowVectorXd::Zero(num_patterns));
+                    V_cid.resize(S, num_patterns);
+                    v_scale.resize(num_patterns);
+                    row_sum_scratch.resize(S);
+                    suff_by_depth.assign(num_nodes, {});
+                    suff_scale_by_depth.assign(num_nodes, {});
+                    pref_by_depth.assign(num_nodes, Matrix());
+                    pref_scale_by_depth.assign(num_nodes, Eigen::RowVectorXd());
+                } else {
+                    for (size_t i = 0; i < num_nodes; ++i) {
+                        d_scale[i].setZero();
+                        pd_scale[i].setZero();
+                        u_scale[i].setZero();
+                    }
+                }
+            }
+        };
+        thread_local CavityDFSWorkspace tl_dfs;
+        tl_dfs.init(num_nodes, S, num_patterns);
+        auto& D = tl_dfs.D;
+        auto& P_D = tl_dfs.P_D;
+        auto& U = tl_dfs.U;
+        auto& d_scale = tl_dfs.d_scale;
+        auto& pd_scale = tl_dfs.pd_scale;
+        auto& u_scale = tl_dfs.u_scale;
+        auto& row_sum_scratch = tl_dfs.row_sum_scratch;
 
         // 1. Initial bottom-up Inside pass
         for (int32_t nid : tree.post_order) {
@@ -1052,34 +1107,47 @@ public:
         U[tree.root_id] = codon_freqs.replicate(1, num_patterns);
         u_scale[tree.root_id].setZero();
 
-        Matrix V_cid(S, num_patterns);
-        Eigen::RowVectorXd v_scale(num_patterns);
+        auto& V_cid = tl_dfs.V_cid;
+        auto& v_scale = tl_dfs.v_scale;
 
-        auto dfs = [&](auto& self, int32_t uid) -> void {
+        auto dfs = [&](auto& self, int32_t uid, size_t depth) -> void {
             const auto& ch = tree.nodes[uid].children;
             const size_t K_ch = ch.size();
             if (K_ch == 0) return;
 
-            std::vector<Matrix> suff(K_ch);
-            std::vector<Eigen::RowVectorXd> suff_scale(K_ch);
+            if (tl_dfs.suff_by_depth.size() <= depth) {
+                tl_dfs.suff_by_depth.resize(depth + 1);
+                tl_dfs.suff_scale_by_depth.resize(depth + 1);
+                tl_dfs.pref_by_depth.resize(depth + 1);
+                tl_dfs.pref_scale_by_depth.resize(depth + 1);
+            }
+            auto& suff = tl_dfs.suff_by_depth[depth];
+            auto& suff_scale = tl_dfs.suff_scale_by_depth[depth];
+            if (suff.size() < K_ch) {
+                suff.resize(K_ch);
+                suff_scale.resize(K_ch);
+            }
             if (K_ch >= 2) {
                 suff[K_ch - 1] = P_D[ch[K_ch - 1]];
                 suff_scale[K_ch - 1] = pd_scale[ch[K_ch - 1]];
                 for (size_t idx = K_ch - 2; idx >= 1; --idx) {
-                    suff[idx] = (suff[idx + 1].array() * P_D[ch[idx]].array()).matrix();
+                    suff[idx].resize(S, num_patterns);
+                    suff[idx].array() = suff[idx + 1].array() * P_D[ch[idx]].array();
                     suff_scale[idx] = suff_scale[idx + 1] + pd_scale[ch[idx]];
                     normalize_cols(suff[idx], suff_scale[idx]);
                 }
             }
 
-            Matrix pref = U[uid];
-            Eigen::RowVectorXd pref_scale = u_scale[uid];
+            auto& pref = tl_dfs.pref_by_depth[depth];
+            auto& pref_scale = tl_dfs.pref_scale_by_depth[depth];
+            pref = U[uid];
+            pref_scale = u_scale[uid];
             bool any_child_updated = false;
 
             for (size_t idx = 0; idx < K_ch; ++idx) {
                 int32_t cid = ch[idx];
                 if (idx + 1 < K_ch) {
-                    V_cid = (pref.array() * suff[idx + 1].array()).matrix();
+                    V_cid.array() = pref.array() * suff[idx + 1].array();
                     v_scale = pref_scale + suff_scale[idx + 1];
                     normalize_cols(V_cid, v_scale);
                 } else {
@@ -1106,7 +1174,7 @@ public:
                     U[cid].noalias() = P_b[cid].transpose() * V_cid;
                     u_scale[cid] = v_scale;
                     normalize_cols(U[cid], u_scale[cid]);
-                    self(self, cid);
+                    self(self, cid, depth + 1);
                 }
 
                 if (modified || recurse) {
@@ -1141,7 +1209,7 @@ public:
             }
         };
 
-        dfs(dfs, tree.root_id);
+        dfs(dfs, tree.root_id, 0);
 
         Vector root_L = D[tree.root_id].transpose() * codon_freqs;
         Scalar total_ll = 0.0;
@@ -2291,7 +2359,8 @@ public:
             std::vector<Scalar>& cur_alpha,
             const std::vector<std::vector<Scalar>>& cur_omegas,
             const std::vector<std::vector<Scalar>>& cur_weights,
-            const GTRTemplates* tmpl_override = nullptr
+            const GTRTemplates* tmpl_override = nullptr,
+            int max_lbfgs_iters = 35
         ) -> Scalar {
             const GTRTemplates& tmpl = tmpl_override ? *tmpl_override : gtr_templates_;
             size_t num_nodes = tree.num_nodes();
@@ -2506,11 +2575,11 @@ public:
                                     for (size_t b = 0; b < B; ++b) {
                                         int net_boost = ws.boost_counts(uid, static_cast<Eigen::Index>(b));
                                         while (net_boost > 0) {
-                                            dD_hub.col(static_cast<Eigen::Index>(b)) *= 1e150;
+                                            dD_hub.col(static_cast<Eigen::Index>(b)) *= hyphy::core::kLikelihoodScalerUp;
                                             net_boost--;
                                         }
                                         while (net_boost < 0) {
-                                            dD_hub.col(static_cast<Eigen::Index>(b)) *= 1e-150;
+                                            dD_hub.col(static_cast<Eigen::Index>(b)) *= hyphy::core::kLikelihoodScalerDown;
                                             net_boost++;
                                         }
                                     }
@@ -2562,7 +2631,7 @@ public:
             LBFGSpp::LBFGSBParam<Scalar> opt_param;
             opt_param.m = 6;
             opt_param.epsilon = 1e-4;
-            opt_param.max_iterations = 35;
+            opt_param.max_iterations = max_lbfgs_iters;
 
             LBFGSpp::LBFGSBSolver<Scalar> solver(opt_param);
             Scalar fx = 0.0;
@@ -2649,6 +2718,7 @@ public:
                 Scalar best_fx = std::numeric_limits<Scalar>::infinity();
                 GTRParameters best_gtr;
                 const std::function<int(int, int)>& pair_map;
+                std::vector<Matrix> P_b_buf;
 
                 Scalar operator()(const Vector& x, Vector& grad) {
                     GTRParameters cand_gtr = template_gtr;
@@ -2662,7 +2732,8 @@ public:
                     };
 
                     GTRTemplates cand_tmpl = abs.build_gtr_templates(cand_gtr);
-                    std::vector<Matrix> P_b = abs.compute_all_branch_transition_matrices_with(alpha_ref, omegas_ref, weights_ref, &cand_tmpl);
+                    abs.compute_all_branch_transition_matrices_into(P_b_buf, alpha_ref, omegas_ref, weights_ref, &cand_tmpl);
+                    auto& P_b = P_b_buf;
 
 #ifdef _OPENMP
                     const bool in_par = omp_in_parallel();
@@ -2723,19 +2794,12 @@ public:
                                     }
                                 }
 
-                                auto V_sc_sub = V_scaled.leftCols(B);
                                 for (int32_t bid : nodes) {
-                                    auto D_sub = ws.D[bid].leftCols(B);
-                                    auto V_sub = ws.V[bid].leftCols(B);
-                                    for (Eigen::Index b = 0; b < B; ++b) {
-                                        const Scalar w_inv_L = inv_L_vec(b);
-                                        if (w_inv_L > 0.0) {
-                                            V_sc_sub.col(b).noalias() = w_inv_L * V_sub.col(b);
-                                        } else {
-                                            V_sc_sub.col(b).setZero();
-                                        }
-                                    }
-                                    loc_A[bid].noalias() += V_sc_sub * D_sub.transpose();
+                                    LikelihoodEngine::accum_node_outer_product_tile(
+                                        abs.tree, abs.aln, abs.leaf_to_taxon, bid, p_start, B, S_val,
+                                        ws.V[bid].leftCols(B), ws.D[bid].leftCols(B), inv_L_vec,
+                                        V_scaled, loc_A[bid]
+                                    );
                                 }
                             }
                         }
@@ -2827,7 +2891,7 @@ public:
             GtrObjective g_obj{
                 *this, all_branches, S, num_patterns, num_nodes,
                 cur_alpha, cur_omegas, cur_weights, gtr_p,
-                std::numeric_limits<Scalar>::infinity(), gtr_p, pair_fn
+                std::numeric_limits<Scalar>::infinity(), gtr_p, pair_fn, {}
             };
             Vector x(5), lb(5), ub(5);
             const Scalar lo = std::log(1e-4);
@@ -2994,10 +3058,19 @@ public:
                 pbar_p4->set_status(stat.str());
                 pbar_p4->tick();
             }
-            if (std::abs(cur_full_ll - prev_full_ll) < 1e-3) {
+            if (std::abs(cur_full_ll - prev_full_ll) < 2e-4) {
                 break;
             }
             prev_full_ll = cur_full_ll;
+        }
+
+        {
+            auto saved_alpha = branch_alpha;
+            Scalar pre_polish_ll = prev_full_ll;
+            Scalar polished_ll = run_joint_branch_length_lbfgs();
+            if (!std::isfinite(polished_ll) || polished_ll < pre_polish_ll) {
+                branch_alpha = std::move(saved_alpha);
+            }
         }
 
         P_branches = compute_all_branch_transition_matrices();
@@ -3158,6 +3231,7 @@ public:
                     tr.null_ll = -1e20;
                     GTRTemplates null_tmpl = gtr_templates_;
 
+                    bool screened_low_lrt = false;
                     if (bres_const.rate_classes == 1) {
                         Scalar full_omega = tr.null_omegas[bid][0];
                         tr.null_omegas[bid] = {1.0};
@@ -3193,6 +3267,16 @@ public:
                             tr.null_alpha[bid] = fit.alpha;
                             tr.null_omegas[bid] = fit.omegas;
                             tr.null_weights[bid] = fit.weights;
+
+                            if (n_pass == 0 && std::isfinite(fit.log_l) && fit.log_l <= full_ll + 1e-4 &&
+                                2.0 * (full_ll - fit.log_l) < 0.25) {
+                                Scalar cur_nll = run_joint_branch_length_lbfgs_with_params(
+                                    tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl, 8
+                                );
+                                tr.null_ll = std::max(fit.log_l, cur_nll);
+                                screened_low_lrt = (tr.null_ll <= full_ll + 1e-4);
+                                break;
+                            }
 
                             Scalar cur_nll = run_joint_branch_length_lbfgs_with_params(tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl);
                             if (n_pass > 0 && std::abs(cur_nll - prev_nll) < 1e-3) {
@@ -3242,6 +3326,16 @@ public:
                             tr.null_omegas[bid] = fit.omegas;
                             tr.null_weights[bid] = fit.weights;
 
+                            if (n_pass == 0 && std::isfinite(fit.log_l) && fit.log_l <= full_ll + 1e-4 &&
+                                2.0 * (full_ll - fit.log_l) < 0.25) {
+                                Scalar cur_nll = run_joint_branch_length_lbfgs_with_params(
+                                    tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl, 8
+                                );
+                                tr.null_ll = std::max(fit.log_l, cur_nll);
+                                screened_low_lrt = (tr.null_ll <= full_ll + 1e-4);
+                                break;
+                            }
+
                             Scalar cur_nll = run_joint_branch_length_lbfgs_with_params(tr.null_alpha, tr.null_omegas, tr.null_weights, &null_tmpl);
                             if (n_pass > 0 && std::abs(cur_nll - prev_nll) < 1e-3) {
                                 tr.null_ll = cur_nll;
@@ -3253,7 +3347,9 @@ public:
                     }
 
                     // Relax GTR rates and non-tested branches' mixtures inside the null loop (pure local null_tmpl, never mutating this)
-                    if (std::isfinite(tr.null_ll) && full_ll > tr.null_ll) {
+                    // Tier-2 exact upper-bound gate: skip when guaranteed upper bound on LRT is < 1.5
+                    if (!screened_low_lrt && std::isfinite(tr.null_ll) &&
+                        (tr.null_ll > full_ll + 1e-4 || 2.0 * (full_ll - tr.null_ll) >= 1.5)) {
                         Scalar prev_full_null_ll = tr.null_ll;
                         const int max_full_null_passes = 6;
                         for (int n_pass = 0; n_pass < max_full_null_passes; ++n_pass) {

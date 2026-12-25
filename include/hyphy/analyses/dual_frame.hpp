@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,9 @@ struct DualFrameSettings {
     Scalar stop_penalty = 1e-3;
     bool auto_discover_windows = true;    // Scan dS islands + conserved ORFs when window_spec is empty
     bool quiet = false;
+    std::optional<GTRParameters> prefit_gtr;
+    std::optional<Scalar> prefit_global_omega;
+    bool prefit_tree_scaled = false;
 };
 
 struct DualFrameFrameFit {
@@ -208,11 +212,11 @@ struct DualFrameResult {
     }
 
     static std::string render_standalone_html_from_json_string(const std::string& json_str) {
-        std::string safe_json = json_str;
-        size_t pos = 0;
-        while ((pos = safe_json.find("</script>", pos)) != std::string::npos) {
-            safe_json.replace(pos, 9, "<\\/script>");
-            pos += 10;
+        std::string safe_json;
+        safe_json.reserve(json_str.size() + 32);
+        for (char c : json_str) {
+            if (c == '<') safe_json += "\\u003c";
+            else safe_json += c;
         }
         std::ostringstream html;
         html << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -232,10 +236,11 @@ struct DualFrameResult {
              << "<script id=\"data\" type=\"application/json\">" << safe_json << "</script>"
              << "<script>"
              << "const D=JSON.parse(document.getElementById('data').textContent);"
+             << "const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');"
              << "const fmt=(v,d=3)=>v==null||!isFinite(v)?'NA':Number(v).toFixed(d);"
-             << "const cls=c=>c.startsWith('Dual-Coding')?'dual':(c.startsWith('Cis-RNA')?'rna':(c.startsWith('Ambiguous')?'amb':''));"
-             << "const rows=(D.windows||[]).map(w=>`<tr><td>${w.start_codon}-${w.end_codon}</td><td>${w.source}</td><td>${w.best_alt_frame}</td><td class='num'>${fmt(w.alt_stop_free_fraction,2)}</td><td class='num'>${fmt(w.rho_rna,3)}</td><td class='num'>${fmt(w.omega_alt,3)}</td><td class='num'>${fmt(w.lrt_rna_vs_f0,2)}</td><td class='num'>${fmt(w.lrt_dual_vs_stopfree,2)}</td><td class='num'>${fmt(w.delta_aicc_rna_minus_dual,2)}</td><td class='num'>${fmt(w.dll_odd_dual_minus_rna,2)} / ${fmt(w.dll_even_dual_minus_rna,2)}</td><td class='${cls(w.call)}'>${w.call}</td></tr>`).join('');"
-             << "document.getElementById('root').innerHTML=`<div class='card'><h2>Summary</h2><p>Base code: <b>${D.analysis.base_code}</b> &bull; Taxa: ${D.input.num_taxa} &bull; Codons: ${D.input.num_codons} &bull; Frames: ${(D.analysis.frames_tested||[]).join(', ')} &bull; Dual-Coding: <b>${D.summary.dual_coding_windows}</b> &bull; Cis-RNA: <b>${D.summary.cis_rna_windows}</b> &bull; Ambiguous: <b>${D.summary.ambiguous_windows}</b></p></div><div class='card'><h2>Window Adjudication Table</h2><table><thead><tr><th>Window</th><th>Source</th><th>Best Frame</th><th class='num'>Stop-Free</th><th class='num'>rho_RNA</th><th class='num'>omega_alt</th><th class='num'>LRT(RNA)</th><th class='num'>LRT(Dual|SF)</th><th class='num'>dAICc(RNA-Dual)</th><th class='num'>dLL Odd/Even</th><th>Call</th></tr></thead><tbody>${rows}</tbody></table></div>`;"
+             << "const cls=c=>{c=String(c==null?'':c);return c.startsWith('Dual-Coding')?'dual':(c.startsWith('Cis-RNA')?'rna':(c.startsWith('Ambiguous')?'amb':''));};"
+             << "const rows=(D.windows||[]).map(w=>`<tr><td>${esc(w.start_codon)}-${esc(w.end_codon)}</td><td>${esc(w.source)}</td><td>${esc(w.best_alt_frame)}</td><td class='num'>${fmt(w.alt_stop_free_fraction,2)}</td><td class='num'>${fmt(w.rho_rna,3)}</td><td class='num'>${fmt(w.omega_alt,3)}</td><td class='num'>${fmt(w.lrt_rna_vs_f0,2)}</td><td class='num'>${fmt(w.lrt_dual_vs_stopfree,2)}</td><td class='num'>${fmt(w.delta_aicc_rna_minus_dual,2)}</td><td class='num'>${fmt(w.dll_odd_dual_minus_rna,2)} / ${fmt(w.dll_even_dual_minus_rna,2)}</td><td class='${cls(w.call)}'>${esc(w.call)}</td></tr>`).join('');"
+             << "document.getElementById('root').innerHTML=`<div class='card'><h2>Summary</h2><p>Base code: <b>${esc(D.analysis?.base_code)}</b> &bull; Taxa: ${esc(D.input?.num_taxa)} &bull; Codons: ${esc(D.input?.num_codons)} &bull; Frames: ${(D.analysis?.frames_tested||[]).map(esc).join(', ')} &bull; Dual-Coding: <b>${esc(D.summary?.dual_coding_windows)}</b> &bull; Cis-RNA: <b>${esc(D.summary?.cis_rna_windows)}</b> &bull; Ambiguous: <b>${esc(D.summary?.ambiguous_windows)}</b></p></div><div class='card'><h2>Window Adjudication Table</h2><table><thead><tr><th>Window</th><th>Source</th><th>Best Frame</th><th class='num'>Stop-Free</th><th class='num'>rho_RNA</th><th class='num'>omega_alt</th><th class='num'>LRT(RNA)</th><th class='num'>LRT(Dual|SF)</th><th class='num'>dAICc(RNA-Dual)</th><th class='num'>dLL Odd/Even</th><th>Call</th></tr></thead><tbody>${rows}</tbody></table></div>`;"
              << "</script></body></html>";
         return html.str();
     }
@@ -415,11 +420,34 @@ public:
         return (eval_taxa > 0) ? (static_cast<Scalar>(clean_taxa) / static_cast<Scalar>(eval_taxa)) : 0.0;
     }
 
+    static FlankCtx mask_flank_for_frame(int fid, FlankCtx ctx) {
+        switch (fid) {
+            case F_PLUS1:
+            case F_MINUS2:
+                ctx.b[3] = -1;
+                break;
+            case F_PLUS2:
+            case F_MINUS1:
+                ctx.b[0] = -1;
+                break;
+            case F_MINUS0:
+                ctx.b[0] = -1;
+                ctx.b[1] = -1;
+                ctx.b[2] = -1;
+                ctx.b[3] = -1;
+                break;
+            default:
+                break;
+        }
+        return ctx;
+    }
+
     struct BranchEigen64 {
         Vec64 eigenvalues = Vec64::Zero();
         Mat64 U_pi = Mat64::Zero();
         Mat64 V_pi = Mat64::Zero();
         double db_max_error = 0.0;
+        double max_sym_scale = 1.0;
 
         Mat64 transition_matrix(double t) const {
             if (t <= 0.0) return Mat64::Identity();
@@ -434,6 +462,25 @@ public:
                 if (rs > 0.0 && std::abs(rs - 1.0) > 1e-12) P.row(r) /= rs;
             }
             return P;
+        }
+
+        void apply_transition_to_vec(double t, const Vec64& v, Vec64& tmp, Vec64& out) const {
+            if (t <= 0.0) {
+                out = v;
+                return;
+            }
+            if (max_sym_scale <= 1e4) {
+                double v_max = v.maxCoeff();
+                if (v_max <= 0.0) {
+                    out.setZero();
+                    return;
+                }
+                tmp.noalias() = V_pi * v;
+                tmp.array() *= (eigenvalues * t).array().exp();
+                out.noalias() = U_pi * tmp;
+                if (out.minCoeff() > 1e-11 * v_max) return;
+            }
+            out.noalias() = transition_matrix(t) * v;
         }
     };
 
@@ -539,6 +586,7 @@ public:
         const Mat64& V = es.eigenvectors();
         out.U_pi = inv_sqrt_pi.asDiagonal() * V;
         out.V_pi = V.transpose() * sqrt_pi.asDiagonal();
+        out.max_sym_scale = sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff();
         return out;
     }
 
@@ -559,11 +607,24 @@ public:
             if (dash == std::string::npos) {
                 throw std::runtime_error("Invalid --window '" + tok + "'. Expected 'start-end' (1-based).");
             }
-            size_t a = std::stoull(GeneticCode::trim_copy(tok.substr(0, dash)));
-            size_t b = std::stoull(GeneticCode::trim_copy(tok.substr(dash + 1)));
+            std::string s_a = GeneticCode::trim_copy(tok.substr(0, dash));
+            std::string s_b = GeneticCode::trim_copy(tok.substr(dash + 1));
+            auto all_digits = [](const std::string& x) {
+                return !x.empty() && std::all_of(x.begin(), x.end(), [](unsigned char ch) {
+                    return std::isdigit(ch) != 0;
+                });
+            };
+            if (!all_digits(s_a) || !all_digits(s_b)) {
+                throw std::runtime_error("Invalid --window '" + tok + "'. Expected positive 1-based 'start-end' integers.");
+            }
+            size_t a = std::stoull(s_a);
+            size_t b = std::stoull(s_b);
             if (is_nt) {
-                a = (a >= 1) ? ((a - 1) / 3 + 1) : 1;
-                b = (b >= 1) ? ((b - 1) / 3 + 1) : 1;
+                if (a < 1 || b < a) {
+                    throw std::runtime_error("Window " + tok + " out of bounds for " + std::to_string(num_codons) + "-codon alignment.");
+                }
+                a = (a - 1) / 3 + 1;
+                b = (b - 1) / 3 + 1;
             }
             if (a < 1 || b < a || b > num_codons) {
                 throw std::runtime_error("Window " + tok + " out of bounds for " + std::to_string(num_codons) + "-codon alignment.");
@@ -609,7 +670,7 @@ public:
         }
         for (int fid : frame_ids) res.frames_tested.push_back(frame_id_name(fid));
 
-        // Build clean tree & fit Frame-0 GTR + MG94 branch lengths
+        // Build clean tree & fit (or warm-start) Frame-0 GTR + MG94 branch lengths
         Tree work_tree = input_tree;
         work_tree.compute_post_order();
         Alignment nuc_aln = aln.to_nucleotide_alignment();
@@ -617,27 +678,63 @@ public:
         work_tree.compute_post_order();
         auto l2t = LikelihoodEngine::build_leaf_to_taxon_map(work_tree, nuc_aln);
 
-        GTRFitter gtr_fitter(work_tree, nuc_aln);
-        auto gtr_fit = gtr_fitter.fit();
-        work_tree = gtr_fit.tree;
-        work_tree.compute_post_order();
-        const GTRParameters gtr = gtr_fit.params;
-
-        // Build codon alignment (stops masked as missing for Frame-0 MG94 fit only)
-        Alignment sense_aln;
-        for (size_t t = 0; t < aln.num_taxa; ++t) {
-            std::string seq = aln.raw_seqs[t];
-            for (size_t c = 0; c < aln.num_codons; ++c) {
-                int8_t st = aln.codons[t][c];
-                if (st >= 0 && base_tbl[st] == 10) seq.replace(3 * c, 3, "NNN");
-            }
-            sense_aln.add_sequence(aln.taxon_names[t], seq);
+        const bool use_prefit = settings.prefit_gtr.has_value() && settings.prefit_global_omega.has_value();
+        GTRParameters gtr;
+        if (use_prefit) {
+            gtr = *settings.prefit_gtr;
+        } else {
+            GTRFitter gtr_fitter(work_tree, nuc_aln);
+            auto gtr_fit = gtr_fitter.fit();
+            work_tree = gtr_fit.tree;
+            work_tree.compute_post_order();
+            gtr = gtr_fit.params;
         }
-        sense_aln.finalize(base_gc);
+
+        const bool need_sense_aln = !use_prefit ||
+            (explicit_windows_0based.empty() && GeneticCode::trim_copy(settings.window_spec).empty() && settings.auto_discover_windows);
+        Alignment sense_aln;
+        if (need_sense_aln) {
+            // Build codon alignment (stops masked as missing for Frame-0 MG94 / FEL fit only)
+            for (size_t t = 0; t < aln.num_taxa; ++t) {
+                std::string seq = aln.raw_seqs[t];
+                for (size_t c = 0; c < aln.num_codons; ++c) {
+                    int8_t st = aln.codons[t][c];
+                    if (st >= 0 && base_tbl[st] == 10) seq.replace(3 * c, 3, "NNN");
+                }
+                sense_aln.add_sequence(aln.taxon_names[t], seq);
+            }
+            sense_aln.finalize(base_gc);
+        }
 
         std::vector<Scalar> base_bl(work_tree.num_nodes(), 0.0);
         Scalar global_om = 0.25;
-        {
+        if (use_prefit) {
+            global_om = std::clamp<Scalar>(*settings.prefit_global_omega, 0.02, 3.0);
+            MG94Parameters mp;
+            mp.theta_AC = gtr.theta_AC; mp.theta_AT = gtr.theta_AT; mp.theta_CG = gtr.theta_CG;
+            mp.theta_CT = gtr.theta_CT; mp.theta_GT = gtr.theta_GT;
+            mp.alpha = 1.0; mp.beta = global_om;
+            Eigen::Matrix<Scalar, 3, 4> pf = aln.pos_nuc_freqs;
+            Vector cf = Vector::Zero(base_gc->num_sense_codons);
+            Scalar cf_sum = 0.0;
+            for (int si = 0; si < base_gc->num_sense_codons; ++si) {
+                const auto& cod = base_gc->sense_codons[si];
+                int8_t n0 = char_to_nuc(cod[0]), n1 = char_to_nuc(cod[1]), n2 = char_to_nuc(cod[2]);
+                if (n0 >= 0 && n1 >= 0 && n2 >= 0) {
+                    cf(si) = aln.pi_f3x4[(n0 << 4) | (n1 << 2) | n2];
+                    cf_sum += cf(si);
+                }
+            }
+            if (cf_sum > 0.0) cf /= cf_sum;
+            MG94Matrix qm;
+            qm.update(mp, pf, cf, *base_gc);
+            Scalar conv = (qm.scale_factor > 1e-12) ? (3.0 / qm.scale_factor) : 1.0;
+            for (const auto& nd : work_tree.nodes) {
+                if (nd.id != work_tree.root_id) {
+                    base_bl[nd.id] = std::clamp<Scalar>(nd.branch_length * conv, 1e-5, 25.0);
+                }
+            }
+        } else {
             Tree mg_t = work_tree;
             MG94Fitter mg_f(mg_t, sense_aln);
             MG94Parameters mp;
@@ -722,41 +819,8 @@ public:
         // Reconstruct MAP ancestral 64-codon state at every node & site for flanking context
         const size_t N_nodes = work_tree.num_nodes();
         const size_t C = aln.num_codons;
-        std::vector<std::vector<int8_t>> anc_map(N_nodes, std::vector<int8_t>(C, -1));
-        {
-            Codon64RegimeParams p0;
-            p0.gtr = gtr; p0.omega = global_om; p0.stop_penalty = eps0;
-            Codon64RegimeEigen rg0;
-            rg0.update(base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, p0);
-            std::vector<Codon64RegimeEigen> regs0 = {rg0};
-            for (size_t s = 0; s < C; ++s) {
-                auto posts = CodeScanAnalyzer::compute_site_posteriors_64(work_tree, aln, l2t, br0, regs0, base_bl, s);
-                for (size_t nid = 0; nid < N_nodes; ++nid) {
-                    if (work_tree.nodes[nid].is_leaf && aln.codons[l2t[nid]][s] >= 0) {
-                        anc_map[nid][s] = aln.codons[l2t[nid]][s];
-                    } else {
-                        int best_k = 0;
-                        posts[nid].maxCoeff(&best_k);
-                        anc_map[nid][s] = static_cast<int8_t>(best_k);
-                    }
-                }
-            }
-        }
 
-        auto get_ctx = [&](size_t nid, size_t site_i) -> FlankCtx {
-            FlankCtx ctx;
-            if (site_i > 0) {
-                int8_t lc = anc_map[nid][site_i - 1];
-                if (lc >= 0) { ctx.b[0] = static_cast<int8_t>((lc >> 2) & 3); ctx.b[1] = static_cast<int8_t>(lc & 3); }
-            }
-            if (site_i + 1 < C) {
-                int8_t rc = anc_map[nid][site_i + 1];
-                if (rc >= 0) { ctx.b[2] = static_cast<int8_t>((rc >> 4) & 3); ctx.b[3] = static_cast<int8_t>((rc >> 2) & 3); }
-            }
-            return ctx;
-        };
-
-        // Resolve candidate windows
+        // Resolve candidate windows before ancestral reconstruction so explicit windows only decode [s0-1, e0+1]
         std::vector<std::tuple<size_t, size_t, std::string>> cand_windows = explicit_windows_0based;
         if (cand_windows.empty() && !GeneticCode::trim_copy(settings.window_spec).empty()) {
             for (auto [a, b] : parse_windows(settings.window_spec, C)) {
@@ -799,8 +863,9 @@ public:
                 }
             }
             // (b) Conserved stop-free alternative-frame ORFs across active frames
-            auto rc_ch = [](char c) -> char {
-                switch (c) { case 'A': return 'T'; case 'T': return 'A'; case 'C': return 'G'; case 'G': return 'C'; default: return c; }
+            auto rc_nuc = [](char c) -> int8_t {
+                int8_t n = char_to_nuc(c);
+                return (n >= 0) ? static_cast<int8_t>(3 - n) : int8_t(-1);
             };
             for (int fid : frame_ids) {
                 const bool is_rev = (fid == F_MINUS0 || fid == F_MINUS1 || fid == F_MINUS2);
@@ -818,7 +883,7 @@ public:
                         } else {
                             size_t r0 = raw.size() - 1 - j_nt;
                             if (r0 < 2) continue;
-                            n0 = char_to_nuc(rc_ch(raw[r0])); n1 = char_to_nuc(rc_ch(raw[r0 - 1])); n2 = char_to_nuc(rc_ch(raw[r0 - 2]));
+                            n0 = rc_nuc(raw[r0]); n1 = rc_nuc(raw[r0 - 1]); n2 = rc_nuc(raw[r0 - 2]);
                         }
                         if (n0 < 0 || n1 < 0 || n2 < 0) continue;
                         valid_t++;
@@ -853,31 +918,65 @@ public:
             cand_windows.emplace_back(0, C - 1, "full_alignment");
         }
 
+        // Reconstruct MAP ancestral 64-codon state only on [s0-1, e0+1] for candidate windows
+        std::vector<uint8_t> active_codon_mask(C, 0);
+        for (const auto& [s0, e0, src] : cand_windows) {
+            (void)src;
+            size_t lo = (s0 > 0) ? (s0 - 1) : 0;
+            size_t hi = std::min(C - 1, e0 + 1);
+            for (size_t s = lo; s <= hi; ++s) active_codon_mask[s] = 1;
+        }
+        std::vector<std::vector<int8_t>> anc_map;
+        {
+            Codon64RegimeParams p0;
+            p0.gtr = gtr; p0.omega = global_om; p0.stop_penalty = eps0;
+            Codon64RegimeEigen rg0;
+            rg0.update(base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, p0);
+            std::vector<Codon64RegimeEigen> regs0 = {rg0};
+            anc_map = CodeScanAnalyzer::compute_all_site_posteriors_64(
+                work_tree, aln, l2t, br0, regs0, base_bl, &active_codon_mask
+            );
+        }
+
+        auto get_ctx = [&](size_t nid, size_t site_i) -> FlankCtx {
+            FlankCtx ctx;
+            if (site_i > 0) {
+                int8_t lc = anc_map[nid][site_i - 1];
+                if (lc >= 0) { ctx.b[0] = static_cast<int8_t>((lc >> 2) & 3); ctx.b[1] = static_cast<int8_t>(lc & 3); }
+            }
+            if (site_i + 1 < C) {
+                int8_t rc = anc_map[nid][site_i + 1];
+                if (rc >= 0) { ctx.b[2] = static_cast<int8_t>((rc >> 4) & 3); ctx.b[3] = static_cast<int8_t>((rc >> 2) & 3); }
+            }
+            return ctx;
+        };
+
+        // Hoist the 4 rho_nt=1.0 Frame-0 eigensystems once for M0_F0 and all M1_RNA grid/Brent evaluations
+        std::array<BranchEigen64, 4> base_eigs;
+        for (int cl = 0; cl < 4; ++cl) {
+            if (om_w[cl] <= 1e-6) continue;
+            FlankCtx dummy;
+            base_eigs[cl] = build_branch_eigen(base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, gtr, inv_mu,
+                                               1.0, om_grid[cl], false, 0, 1.0, eps0, 1.0, dummy, dummy);
+        }
+
         // Helper: evaluate window site-wise marginal log-likelihoods under M0/M1 (context-free) or M2/M3 (context-conditioned)
         auto eval_window = [&](size_t s0, size_t e0, double rho_nt, bool use_alt, int fid, double omega_f, double eps_f,
                                double& out_tot, double& out_odd, double& out_even, double& out_db) {
             out_tot = 0.0; out_odd = 0.0; out_even = 0.0; out_db = 0.0;
             const size_t W = e0 - s0 + 1;
-            std::unordered_map<uint64_t, BranchEigen64> cache;
+            std::vector<Vec64> msg(N_nodes, Vec64::Ones());
+            Vec64 tmp, cm;
             if (!use_alt) {
-                std::array<std::vector<Mat64>, 4> P_cls;
                 for (int cl = 0; cl < 4; ++cl) {
                     if (om_w[cl] <= 1e-6) continue;
-                    FlankCtx dummy;
-                    auto eig = build_branch_eigen(base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, gtr, inv_mu,
-                                                  rho_nt, om_grid[cl], false, 0, 1.0, eps0, 1.0, dummy, dummy);
-                    out_db = std::max(out_db, eig.db_max_error);
-                    P_cls[cl].resize(N_nodes);
-                    for (int32_t nid : work_tree.post_order) {
-                        if (nid != work_tree.root_id) P_cls[cl][nid] = eig.transition_matrix(base_bl[nid]);
-                    }
+                    out_db = std::max(out_db, base_eigs[cl].db_max_error * rho_nt);
                 }
                 for (size_t i = s0; i <= e0; ++i) {
                     double mx = -1e18;
                     std::array<double, 4> terms{-1e18, -1e18, -1e18, -1e18};
                     for (int cl = 0; cl < 4; ++cl) {
                         if (om_w[cl] <= 1e-6) continue;
-                        std::vector<Vec64> msg(N_nodes, Vec64::Ones());
                         double ls = 0.0;
                         for (int32_t nid : work_tree.post_order) {
                             if (work_tree.nodes[nid].is_leaf) {
@@ -886,7 +985,7 @@ public:
                             } else {
                                 msg[nid].setOnes();
                                 for (int32_t ch : work_tree.nodes[nid].children) {
-                                    Vec64 cm = P_cls[cl][ch] * msg[ch];
+                                    base_eigs[cl].apply_transition_to_vec(rho_nt * base_bl[ch], msg[ch], tmp, cm);
                                     msg[nid].array() *= cm.array();
                                 }
                                 double mm = msg[nid].maxCoeff();
@@ -906,36 +1005,57 @@ public:
                     else out_even += sll;
                 }
             } else {
-                // Pre-pack branch contexts across window sites & cache eigensystems
+                // Pre-pack masked branch contexts across window sites & decompose unique eigensystems in parallel
                 std::vector<std::vector<uint64_t>> ctx_key(W, std::vector<uint64_t>(N_nodes, 0));
-                std::vector<std::vector<std::pair<FlankCtx, FlankCtx>>> ctx_pair(W, std::vector<std::pair<FlankCtx, FlankCtx>>(N_nodes));
+                std::unordered_map<uint64_t, BranchEigen64> cache;
+                std::unordered_map<uint64_t, size_t> seen_idx;
+                struct EigenJob {
+                    int cl;
+                    uint64_t key;
+                    FlankCtx cp;
+                    FlankCtx cc;
+                };
+                std::vector<EigenJob> jobs;
                 for (size_t i = s0; i <= e0; ++i) {
                     size_t wi = i - s0;
                     for (int32_t nid : work_tree.post_order) {
                         if (nid == work_tree.root_id) continue;
                         int32_t pid = work_tree.nodes[nid].parent_id;
-                        FlankCtx cp = get_ctx(static_cast<size_t>(pid), i);
-                        FlankCtx cc = get_ctx(static_cast<size_t>(nid), i);
-                        ctx_pair[wi][nid] = {cp, cc};
-                        ctx_key[wi][nid] = (static_cast<uint64_t>(cp.pack()) << 16) | static_cast<uint64_t>(cc.pack());
-                    }
-                }
-                for (int cl = 0; cl < 4; ++cl) {
-                    if (om_w[cl] <= 1e-6) continue;
-                    for (size_t wi = 0; wi < W; ++wi) {
-                        for (int32_t nid : work_tree.post_order) {
-                            if (nid == work_tree.root_id) continue;
-                            uint64_t key = (static_cast<uint64_t>(cl) << 32) | ctx_key[wi][nid];
-                            if (cache.find(key) == cache.end()) {
-                                auto eig = build_branch_eigen(
-                                    base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, gtr, inv_mu,
-                                    rho_nt, om_grid[cl], true, fid, omega_f, eps0, eps_f,
-                                    ctx_pair[wi][nid].first, ctx_pair[wi][nid].second);
-                                out_db = std::max(out_db, eig.db_max_error);
-                                cache.emplace(key, std::move(eig));
+                        FlankCtx cp = mask_flank_for_frame(fid, get_ctx(static_cast<size_t>(pid), i));
+                        FlankCtx cc = mask_flank_for_frame(fid, get_ctx(static_cast<size_t>(nid), i));
+                        uint64_t ckey = (static_cast<uint64_t>(cp.pack()) << 16) | static_cast<uint64_t>(cc.pack());
+                        ctx_key[wi][nid] = ckey;
+                        for (int cl = 0; cl < 4; ++cl) {
+                            if (om_w[cl] <= 1e-6) continue;
+                            uint64_t key = (static_cast<uint64_t>(cl) << 32) | ckey;
+                            if (seen_idx.emplace(key, jobs.size()).second) {
+                                jobs.push_back({cl, key, cp, cc});
                             }
                         }
                     }
+                }
+                std::vector<BranchEigen64> built(jobs.size());
+                const int n_job_threads = (jobs.size() >= 4) ? LikelihoodEngine::optimal_omp_threads(jobs.size(), 2) : 1;
+                if (n_job_threads <= 1) {
+                    for (size_t j = 0; j < jobs.size(); ++j) {
+                        built[j] = build_branch_eigen(
+                            base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, gtr, inv_mu,
+                            rho_nt, om_grid[jobs[j].cl], true, fid, omega_f, eps0, eps_f,
+                            jobs[j].cp, jobs[j].cc);
+                    }
+                } else {
+                    #pragma omp parallel for num_threads(n_job_threads) schedule(static)
+                    for (size_t j = 0; j < jobs.size(); ++j) {
+                        built[j] = build_branch_eigen(
+                            base_tbl, aln.pos_nuc_freqs, aln.pi_f3x4, gtr, inv_mu,
+                            rho_nt, om_grid[jobs[j].cl], true, fid, omega_f, eps0, eps_f,
+                            jobs[j].cp, jobs[j].cc);
+                    }
+                }
+                cache.reserve(jobs.size());
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    out_db = std::max(out_db, built[j].db_max_error);
+                    cache.emplace(jobs[j].key, std::move(built[j]));
                 }
                 for (size_t i = s0; i <= e0; ++i) {
                     size_t wi = i - s0;
@@ -943,7 +1063,6 @@ public:
                     std::array<double, 4> terms{-1e18, -1e18, -1e18, -1e18};
                     for (int cl = 0; cl < 4; ++cl) {
                         if (om_w[cl] <= 1e-6) continue;
-                        std::vector<Vec64> msg(N_nodes, Vec64::Ones());
                         double ls = 0.0;
                         for (int32_t nid : work_tree.post_order) {
                             if (work_tree.nodes[nid].is_leaf) {
@@ -953,8 +1072,7 @@ public:
                                 msg[nid].setOnes();
                                 for (int32_t ch : work_tree.nodes[nid].children) {
                                     uint64_t key = (static_cast<uint64_t>(cl) << 32) | ctx_key[wi][ch];
-                                    Mat64 P = cache.at(key).transition_matrix(base_bl[ch]);
-                                    Vec64 cm = P * msg[ch];
+                                    cache.at(key).apply_transition_to_vec(base_bl[ch], msg[ch], tmp, cm);
                                     msg[nid].array() *= cm.array();
                                 }
                                 double mm = msg[nid].maxCoeff();
@@ -1067,8 +1185,15 @@ public:
                 wr.alt_stop_free_fraction = bf.alt_stop_free_fraction;
                 wr.ll_stopfree = bf.ll_stopfree;
                 wr.ll_dual = bf.ll_dual;
+                const double m_frames = static_cast<double>(std::max<size_t>(1, wr.frame_fits.size()));
+                const double p_raw = std::clamp<double>(bf.p_dual_vs_stopfree, 0.0, 1.0);
+                const double p_adj = (m_frames <= 1.0)
+                    ? p_raw
+                    : ((p_raw < 1e-12)
+                        ? std::min(1.0, m_frames * p_raw)
+                        : std::clamp(-std::expm1(m_frames * std::log1p(-p_raw)), 0.0, 1.0));
                 wr.lrt_dual_vs_stopfree = bf.lrt_dual_vs_stopfree;
-                wr.p_dual_vs_stopfree = bf.p_dual_vs_stopfree;
+                wr.p_dual_vs_stopfree = p_adj;
                 wr.dll_dual_minus_rna = bf.delta_ll_dual_minus_rna;
                 wr.delta_aicc_rna_minus_dual = bf.delta_aicc_rna_minus_dual;
                 wr.dll_odd_dual_minus_rna = bf.dll_odd_dual_minus_rna;
@@ -1076,17 +1201,17 @@ public:
 
                 const bool stop_free_ok = (bf.alt_stop_free_fraction >= 0.80);
                 const bool split_ok = (bf.dll_odd_dual_minus_rna >= -0.25 && bf.dll_even_dual_minus_rna >= -0.25);
-                if (stop_free_ok && bf.omega_alt < 1.0 && bf.lrt_dual_vs_stopfree >= 3.8415 &&
+                if (stop_free_ok && bf.omega_alt < 1.0 && p_adj <= 0.05 &&
                     bf.delta_aicc_rna_minus_dual >= 4.0 && split_ok) {
                     wr.call = "Dual-Coding (" + bf.frame + ")";
                 } else if (stop_free_ok && bf.omega_alt < 1.0 &&
-                           (wr.lrt_rna_vs_f0 >= 3.8415 || bf.lrt_dual_vs_stopfree >= 3.8415) &&
+                           (wr.lrt_rna_vs_f0 >= 3.8415 || p_adj <= 0.05) &&
                            std::abs(bf.delta_aicc_rna_minus_dual) < 4.0) {
                     wr.call = "Ambiguous (Collinear Dual-Frame " + bf.frame + " vs Cis-RNA)";
                 } else if (wr.rho_rna < 1.0 && wr.lrt_rna_vs_f0 >= 3.8415) {
                     wr.call = "Cis-RNA / Regulatory Element";
                 } else if (stop_free_ok && (bf.ll_stopfree - wr.ll_f0) >= 2.0 &&
-                           bf.lrt_dual_vs_stopfree < 3.8415 && wr.lrt_rna_vs_f0 < 3.8415) {
+                           p_adj > 0.05 && wr.lrt_rna_vs_f0 < 3.8415) {
                     wr.call = "Stop-Free Non-Coding / Compositional (" + bf.frame + ")";
                 } else {
                     wr.call = "Frame-0 Only";

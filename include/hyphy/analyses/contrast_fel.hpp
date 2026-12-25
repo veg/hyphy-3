@@ -932,7 +932,7 @@ public:
         for (const auto& grp : testable_groups) {
             tbl += grp.total_branch_length;
         }
-        res.total_tested_branch_length = (conversion_factor > 0.0) ? (tbl / conversion_factor) : tbl;
+        res.total_tested_branch_length = tbl;
 
         // 3. Pairwise contrasts (for K == 2, reuse omnibus test; for K > 2, fit pairwise constrained models)
         if (K == 2) {
@@ -964,9 +964,9 @@ public:
                     // Null model where beta_i = beta_j
                     // Dimensions: (1 for alpha, K-1 non-synonymous rates, (1 for bg))
                     size_t pw_dim = 1 + (K - 1) + (has_background ? 1 : 0);
-                    std::vector<Scalar> lb_pw(pw_dim, 1e-4);
-                    std::vector<Scalar> ub_pw(pw_dim, 1000.0);
-                    lb_pw[0] = 1e-4; ub_pw[0] = 100.0;
+                    std::vector<Scalar> lb_pw(pw_dim, min_rate_bound);
+                    std::vector<Scalar> ub_pw(pw_dim, 10000.0);
+                    lb_pw[0] = 0.0; ub_pw[0] = 10000.0;
 
                     auto obj_pw = [&](const std::vector<Scalar>& x) -> Scalar {
                         Scalar a = x[0];

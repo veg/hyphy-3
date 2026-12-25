@@ -767,12 +767,14 @@ public:
         const MG94Parameters* custom_base_params = nullptr,
         const std::vector<Scalar>* custom_omegas_uncl = nullptr,
         const std::vector<Scalar>* custom_weights_uncl = nullptr,
-        const std::vector<size_t>* custom_pattern_weights = nullptr
+        const std::vector<size_t>* custom_pattern_weights = nullptr,
+        const Alignment* custom_aln = nullptr
     ) const {
-        size_t num_patterns = aln.patterns.size();
+        const Alignment& eval_aln = custom_aln ? *custom_aln : aln;
+        size_t num_patterns = eval_aln.patterns.size();
         size_t num_nodes = t.num_nodes();
         int S = code->num_sense_codons;
-        const Vector& eq_freqs = aln.codon_frequencies_f3x4;
+        const Vector& eq_freqs = eval_aln.codon_frequencies_f3x4;
         const MG94Parameters& bp = custom_base_params ? *custom_base_params : base_params;
         const bool has_unclassified = !unclassified_branch_names.empty();
         const std::vector<Scalar>& om_U = custom_omegas_uncl ? *custom_omegas_uncl : omegas_uncl;
@@ -789,7 +791,13 @@ public:
         }
 
         // Precompute transition matrices for all 3 classes across all tree branches
-        std::vector<std::vector<Matrix>> P_branches(3, std::vector<Matrix>(num_nodes));
+        const bool use_tl_P = !in_omp_parallel();
+        thread_local std::vector<std::vector<Matrix>> tl_P_branches;
+        std::vector<std::vector<Matrix>> local_P_branches;
+        auto& P_branches = use_tl_P ? tl_P_branches : local_P_branches;
+        if (P_branches.size() != 3 || P_branches[0].size() != num_nodes) {
+            P_branches.assign(3, std::vector<Matrix>(num_nodes));
+        }
 
         const bool shared_norm = (settings.normalization == RELAXNormalization::SharedMixture);
         const Scalar min_lookup_w = shared_norm ? 0.0 : 1e-12;
@@ -828,7 +836,7 @@ public:
         // by the pruning below and are skipped. In BranchSite mode (or on unclassified branches,
         // whose 3-class BS-REL mixture (om_U, wt_U) is independent of the Test/Reference coupling)
         // the classes are mixed on the branch using br_w.
-        int prep_threads = (branch_ids.size() >= 32 && !in_omp_parallel())
+        int prep_threads = (branch_ids.size() >= 16 && !in_omp_parallel())
             ? LikelihoodEngine::optimal_omp_threads(branch_ids.size(), 16)
             : 1;
         (void)prep_threads;
@@ -955,7 +963,7 @@ public:
 
                 if (branch_site) {
                     LikelihoodEngine::compute_inside_batch_in_place(
-                        t, aln, p_start, p_end, leaf_to_taxon, P_branches[0], eq_freqs, S, ws,
+                        t, eval_aln, p_start, p_end, leaf_to_taxon, P_branches[0], eq_freqs, S, ws,
                         t.bridges.empty() ? nullptr : &P_bridges[0]
                     );
                     for (Eigen::Index b = 0; b < B; ++b) {
@@ -963,7 +971,7 @@ public:
                         Scalar pll = ws.root_log_L(b);
                         Scalar pw = custom_pattern_weights
                             ? static_cast<Scalar>((*custom_pattern_weights)[p])
-                            : LikelihoodEngine::pattern_weight(aln.patterns[p]);
+                            : LikelihoodEngine::pattern_weight(eval_aln.patterns[p]);
                         weighted_pattern_ll[p] = pw * pll;
                         if (out_site_ll) pattern_ll[p] = pll;
                     }
@@ -973,7 +981,7 @@ public:
                         if (class_w[c] <= 1e-12) continue;
                         Scalar log_cw = std::log(class_w[c]);
                         LikelihoodEngine::compute_inside_batch_in_place(
-                            t, aln, p_start, p_end, leaf_to_taxon, P_branches[c], eq_freqs, S, ws,
+                            t, eval_aln, p_start, p_end, leaf_to_taxon, P_branches[c], eq_freqs, S, ws,
                             t.bridges.empty() ? nullptr : &P_bridges[c]
                         );
                         for (Eigen::Index b = 0; b < B; ++b) {
@@ -999,7 +1007,7 @@ public:
                         size_t p = p_start + b;
                         Scalar pw = custom_pattern_weights
                             ? static_cast<Scalar>((*custom_pattern_weights)[p])
-                            : LikelihoodEngine::pattern_weight(aln.patterns[p]);
+                            : LikelihoodEngine::pattern_weight(eval_aln.patterns[p]);
                         weighted_pattern_ll[p] = pw * pll;
                         if (out_site_ll) pattern_ll[p] = pll;
                     }
@@ -1089,7 +1097,7 @@ public:
         // P and dP/dt for every contributing (class, branch), built in parallel over branches.
         // In BranchSite mode (or on unclassified branches) the classes are mixed using br_w:
         //   P_mix = sum_c br_w[c] P_c,  dP_mix = sum_c br_w[c] conv_c Q_c P_c.
-        int prep_threads = (branch_ids.size() >= 32 && !in_omp_parallel())
+        int prep_threads = (branch_ids.size() >= 16 && !in_omp_parallel())
             ? LikelihoodEngine::optimal_omp_threads(branch_ids.size(), 16)
             : 1;
         (void)prep_threads;
@@ -1256,8 +1264,8 @@ public:
                         if (sv == 0.0) continue;
                         Scalar dL = dots(b);
                         int boost = io_c[c].boost_counts(uid, b);
-                        while (boost > 0) { dL *= 1e150; boost--; }
-                        while (boost < 0) { dL *= 1e-150; boost++; }
+                        while (boost > 0) { dL *= hyphy::core::kLikelihoodScalerUp; boost--; }
+                        while (boost < 0) { dL *= hyphy::core::kLikelihoodScalerDown; boost++; }
                         pattern_grad(bid, p_start + b) += sv * dL;
                     }
                 }
@@ -2564,14 +2572,14 @@ public:
                 if (cur - start_ll < 1e-3) break;
             }
             gtr_res.log_likelihood = cur;
-            const size_t Kg = 5 + tree.num_nodes() - 1;
-            const size_t Ng = nuc.num_nucleotides;
+            const size_t Kg = 5 + (tree.num_nodes() - 1) + 3;
+            const size_t Ng = nuc.num_nucleotides * nuc.num_taxa;
             gtr_res.aicc = hyphy::core::stats::compute_aicc(cur, Kg, Ng);
         }
 
         result.gtr_log_likelihood = gtr_res.log_likelihood;
         result.gtr_aicc = gtr_res.aicc;
-        result.gtr_parameters = 5 + (tree.num_nodes() - 1) + 2;
+        result.gtr_parameters = 5 + (tree.num_nodes() - 1) + 3;
         result.gtr_rates = gtr_res.params;
 
         for (const auto& node : gtr_res.tree.nodes) {
@@ -2757,8 +2765,9 @@ public:
         result.mg94_omega_T = mg_wT;
 
         size_t B = tree.num_nodes() - 1;
-        result.mg94_parameters = 5 + B + (has_unclassified ? 3 : 2) + 6; // GTR rates + branches + partition omegas + CF3x4
-        result.mg94_aicc = hyphy::core::stats::compute_aicc(result.mg94_log_likelihood, result.mg94_parameters, aln.num_codons);
+        const size_t n_obs_codons = aln.num_codons * aln.num_taxa;
+        result.mg94_parameters = 5 + B + (has_unclassified ? 3 : 2) + 9; // GTR rates + branches + partition omegas + CF3x4
+        result.mg94_aicc = hyphy::core::stats::compute_aicc(result.mg94_log_likelihood, result.mg94_parameters, n_obs_codons);
 
         for (const auto& node : gtr_res.tree.nodes) {
             if (node.id != gtr_res.tree.root_id) {
@@ -3031,12 +3040,12 @@ public:
             fit.log_likelihood = loglik_at(d, J.bl, &fit.site_log_likelihoods,
                                            &J.fit_base, &J.omegas_uncl, &J.weights_uncl);
             fit.parameters = n_params;
-            fit.aicc = hyphy::core::stats::compute_aicc(fit.log_likelihood, n_params, aln.num_codons);
+            fit.aicc = hyphy::core::stats::compute_aicc(fit.log_likelihood, n_params, n_obs_codons);
         };
 
-        // GTR rates + branches + 3 omegas + 2 weights (+ 5 uncl if present) (+ k) + CF3x4
-        record_fit(result.alternative_fit, J_alt, true, alt_s, 5 + B + 5 + uncl_extra_params + 1 + 6);
-        record_fit(result.null_fit, J_null, false, null_s, 5 + B + 5 + uncl_extra_params + 6);
+        // GTR rates + branches + 3 omegas + 2 weights (+ 5 uncl if present) (+ k) + CF3x4 (9)
+        record_fit(result.alternative_fit, J_alt, true, alt_s, 5 + B + 5 + uncl_extra_params + 1 + 9);
+        record_fit(result.null_fit, J_null, false, null_s, 5 + B + 5 + uncl_extra_params + 9);
         Scalar alt_k = result.alternative_fit.k;
 
         // F-076: Compute branch-switched per-site log-likelihoods at the alternative MLE
@@ -3350,9 +3359,28 @@ public:
             (settings.domain_omega_mode == RELAXDomainOmegaMode::Auto && min_dom_len >= 80);
         out.omega_mode = use_independent ? "independent" : "shared";
 
+        std::vector<Alignment> dom_alns(D);
+        for (size_t d = 0; d < D; ++d) {
+            dom_alns[d].num_taxa = aln.num_taxa;
+            dom_alns[d].taxon_names = aln.taxon_names;
+            dom_alns[d].taxon_to_index = aln.taxon_to_index;
+            dom_alns[d].lower_taxon_to_index = aln.lower_taxon_to_index;
+            dom_alns[d].pos_nuc_frequencies = aln.pos_nuc_frequencies;
+            dom_alns[d].codon_frequencies_f3x4 = aln.codon_frequencies_f3x4;
+            dom_alns[d].code = aln.code;
+            for (size_t p = 0; p < P; ++p) {
+                if (dom_pat_w[d][p] > 0) {
+                    SitePattern pat_copy = aln.patterns[p];
+                    pat_copy.has_custom_weight = false;
+                    pat_copy.weight = dom_pat_w[d][p];
+                    dom_alns[d].patterns.push_back(std::move(pat_copy));
+                }
+            }
+        }
+
         auto eval_dom = [&](size_t d, const std::vector<Scalar>& om, const std::vector<Scalar>& wt, Scalar k) -> Scalar {
             return evaluate_relax_mixture(
-                tree, om, wt, k, 1.0, nullptr, &fixed_bl, &fixed_base, &fixed_om_u, &fixed_wt_u, &dom_pat_w[d]);
+                tree, om, wt, k, 1.0, nullptr, &fixed_bl, &fixed_base, &fixed_om_u, &fixed_wt_u, nullptr, &dom_alns[d]);
         };
         auto decode_w = [](Scalar u0, Scalar u1) -> std::vector<Scalar> {
             Scalar p0 = std::clamp<Scalar>(u0, 0.0, 1.0);

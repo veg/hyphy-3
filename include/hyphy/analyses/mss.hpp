@@ -701,10 +701,8 @@ public:
             if (node.is_leaf) {
                 size_t t_idx = leaf_to_taxon[nid];
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    int8_t state = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
-                    if (state >= 0 && state < S) {
-                        D[nid][p].setZero();
-                        D[nid][p](state) = 1.0;
+                    if (t_idx != static_cast<size_t>(-1)) {
+                        LikelihoodEngine::init_leaf_likelihood(aln.patterns[p], t_idx, S, D[nid][p]);
                     } else {
                         D[nid][p].setOnes();
                     }
@@ -1083,8 +1081,8 @@ public:
             if (A_bridges.size() != n_br_arms) A_bridges.resize(n_br_arms);
             for (size_t kr = 0; kr < n_br_arms; ++kr) A_bridges[kr].setZero(S, S);
 
-            const Scalar SCALER_UP = 1e150;
-            const Scalar SCALER_DOWN = 1e-150;
+            const Scalar SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+            const Scalar SCALER_DOWN = hyphy::core::kLikelihoodScalerDown;
             const size_t tile_size = 64;
             const size_t cur_tile = std::min(tile_size, std::max<size_t>(1, num_patterns));
             if (V_scaled.rows() != S || static_cast<size_t>(V_scaled.cols()) < cur_tile) V_scaled.resize(S, cur_tile);
@@ -1974,10 +1972,12 @@ public:
                 Scalar h = std::max(0.05, 0.15 * best_r);
                 Scalar r_lo = std::max(0.01, best_r - h);
                 Scalar r_hi = best_r + h;
+                Scalar h_lo = std::max<Scalar>(1e-6, best_r - r_lo);
+                Scalar h_hi = std::max<Scalar>(1e-6, r_hi - best_r);
                 Scalar ll_mid = -best_nll;
                 Scalar ll_lo = -obj_p(r_lo);
                 Scalar ll_hi = -obj_p(r_hi);
-                Scalar d2 = (ll_hi - 2.0 * ll_mid + ll_lo) / (h * h);
+                Scalar d2 = 2.0 * (((ll_hi - ll_mid) / h_hi) - ((ll_mid - ll_lo) / h_lo)) / (h_hi + h_lo);
                 pair_curv[p] = std::max(1e-3, -d2);
                 cand[p] = 1.0;
             }
@@ -2081,7 +2081,7 @@ public:
             ArchivedModel am;
             am.assignment = std::move(canon_assign);
             am.log_l = ll;
-            am.ic = compute_ic(ll, K_cur - 1 + (settings.fix_omega ? 0 : genes.size()));
+            am.ic = compute_ic(ll, K_cur - 1);
             am.class_rates = std::move(sorted_rates);
             archive.push_back(am);
             eval_cache.emplace(key, am);
@@ -2335,7 +2335,7 @@ public:
         for (const auto& g : genes) {
             res.baseline_log_l += g.mg94_log_l;
             size_t n_branches = (g.tree.num_nodes() > 0) ? (g.tree.num_nodes() - 1) : 0;
-            baseline_params += (in_settings.use_f81 ? 0 : 5) + 9 + 1 + n_branches;
+            baseline_params += (in_settings.use_f81 ? 0 : 5) + 9 + (in_settings.fix_omega ? 0 : 1) + n_branches;
             total_samples += g.aln.num_taxa * g.aln.num_codons;
         }
         res.baseline_aicc = stats::compute_aicc(res.baseline_log_l, baseline_params, total_samples);
@@ -2525,10 +2525,23 @@ public:
                             est.ci_low = lo_bracket;
                         }
 
-                        Scalar hi_bracket = est.rate + 2.5 * est.std_error;
+                        Scalar max_feasible_r = 100.0;
+                        if (norm != MSSNormalization::NeutralRef && K > 1) {
+                            Scalar w_k = (norm == MSSNormalization::Unweighted)
+                                ? (1.0 / static_cast<Scalar>(K))
+                                : class_flux[k];
+                            if (w_k > 1e-9) {
+                                max_feasible_r = std::max(est.rate + 1e-4, (1.0 - 1e-4 * (1.0 - w_k)) / w_k);
+                            }
+                        }
+                        Scalar hi_bracket = std::min(max_feasible_r, est.rate + 2.5 * est.std_error);
                         Scalar f_hi = eval_profile_at(hi_bracket);
-                        if (f_hi > target_ll) {
-                            hi_bracket = std::max(est.rate + 1.0, est.rate * 3.0);
+                        if (f_hi > target_ll && hi_bracket < max_feasible_r) {
+                            hi_bracket = std::min(max_feasible_r, std::max(est.rate + 1.0, est.rate * 3.0));
+                            f_hi = eval_profile_at(hi_bracket);
+                        }
+                        if (f_hi > target_ll && hi_bracket < max_feasible_r) {
+                            hi_bracket = max_feasible_r;
                             f_hi = eval_profile_at(hi_bracket);
                         }
                         if (f_hi < target_ll && res.mss_log_l >= target_ll) {

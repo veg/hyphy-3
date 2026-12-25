@@ -56,7 +56,11 @@ nlohmann::json GARDResult::to_json() const {
             prov.execution.start_time = Provenance::current_iso8601();
             prov.execution.end_time = prov.execution.start_time;
             prov.execution.wall_time_seconds = std::isfinite(time_elapsed) ? time_elapsed : 0.0;
+#ifdef _OPENMP
+            prov.execution.cpu_threads = std::max(1, omp_get_max_threads());
+#else
             prov.execution.cpu_threads = 1;
+#endif
             prov.execution.hostname = Provenance::get_hostname();
             prov.execution.os = Provenance::detect_os();
             prov.execution.compiler = Provenance::detect_compiler();

@@ -729,7 +729,7 @@ public:
                     d_sc(nn * np, 0.0), v_msg_buf(4, P_idx), v_scaled_buf(4, P_idx), row_buf(P_idx)
                 {
                     for (size_t p = 0; p < n_pat; ++p) {
-                        pat_weights[p] = static_cast<Scalar>(aln_ref.patterns[p].weight);
+                        pat_weights[p] = LikelihoodEngine::pattern_weight(aln_ref.patterns[p]);
                     }
                     for (const auto& node : tree_ref.nodes) {
                         if (node.id != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
@@ -769,14 +769,9 @@ public:
                             size_t t_idx = l2t[nid];
                             Mat4X& d_mat = D[nid];
                             for (size_t p = 0; p < n_pat; ++p) {
-                                int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln_ref.patterns[p].states[t_idx] : -1;
                                 Eigen::Index ep = static_cast<Eigen::Index>(p);
-                                if (s >= 0 && s < 4) {
-                                    d_mat.col(ep).setZero();
-                                    d_mat(s, ep) = 1.0;
-                                } else {
-                                    d_mat.col(ep).setOnes();
-                                }
+                                auto col_view = d_mat.col(ep);
+                                LikelihoodEngine::init_leaf_likelihood(aln_ref.patterns[p], t_idx, 4, col_view);
                             }
                             if (nid != tree_ref.root_id && node.parent_id != INVALID_INDEX) {
                                 P_D[nid].noalias() = P_b[nid] * d_mat;
@@ -1005,17 +1000,7 @@ public:
                             const auto& node = tree_ref.nodes[nid];
                             if (node.is_leaf) {
                                 size_t t_idx = l2t[nid];
-                                if (t_idx != static_cast<size_t>(-1)) {
-                                    int8_t s = pattern.states[t_idx];
-                                    if (s >= 0 && s < 4) {
-                                        node_L[nid].setZero();
-                                        node_L[nid](s) = 1.0;
-                                    } else {
-                                        node_L[nid].setOnes();
-                                    }
-                                } else {
-                                    node_L[nid].setOnes();
-                                }
+                                LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, 4, node_L[nid]);
                                 node_log_scale[nid] = 0.0;
                                 boost_counts[nid] = 0;
                             } else {
@@ -1033,8 +1018,9 @@ public:
 
                         Scalar pat_l = gtr_ref.pi.dot(node_L[tree_ref.root_id]);
                         if (pat_l > 0.0) {
-                            pat_ll[p] = pattern.weight * (std::log(pat_l) + node_log_scale[tree_ref.root_id]);
-                            Scalar inv_L = pattern.weight / pat_l;
+                            const Scalar pw = LikelihoodEngine::pattern_weight(pattern);
+                            pat_ll[p] = pw * (std::log(pat_l) + node_log_scale[tree_ref.root_id]);
+                            Scalar inv_L = pw / pat_l;
 
                             // 2. Pre-order traversal (Outside pass)
                             U[tree_ref.root_id] = gtr_ref.pi;
@@ -1043,9 +1029,9 @@ public:
                                 const auto& node = tree_ref.nodes[uid];
                                 if (node.is_leaf) continue;
 
-                                const double SCALER_THRESH = 1e-150;
-                                const double SCALER_UP = 1e150;
-                                const double SCALER_DOWN = 1e-150;
+                                const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+                                const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+                                const double SCALER_DOWN = hyphy::core::kLikelihoodScalerDown;
                                 size_t num_children = node.children.size();
                                 for (size_t i = 0; i < num_children; ++i) {
                                     int32_t vid = node.children[i];
@@ -1178,7 +1164,7 @@ public:
 
         std::vector<Scalar> pat_weights(n_pat, 0.0);
         for (size_t p = 0; p < n_pat; ++p) {
-            pat_weights[p] = static_cast<Scalar>(aln.patterns[p].weight);
+            pat_weights[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]);
         }
         std::vector<Mat4X> leaf_D(n_nodes);
         for (int32_t nid : tree.post_order) {
@@ -1186,14 +1172,9 @@ public:
                 leaf_D[nid].resize(4, P_idx);
                 size_t t_idx = leaf_to_taxon[nid];
                 for (size_t p = 0; p < n_pat; ++p) {
-                    int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
                     Eigen::Index ep = static_cast<Eigen::Index>(p);
-                    if (s >= 0 && s < 4) {
-                        leaf_D[nid].col(ep).setZero();
-                        leaf_D[nid](s, ep) = 1.0;
-                    } else {
-                        leaf_D[nid].col(ep).setOnes();
-                    }
+                    auto col_view = leaf_D[nid].col(ep);
+                    LikelihoodEngine::init_leaf_likelihood(aln.patterns[p], t_idx, 4, col_view);
                 }
             }
         }
@@ -1489,7 +1470,7 @@ public:
 
         std::vector<Scalar> pat_weights(num_patterns, 0.0);
         for (size_t p = 0; p < num_patterns; ++p) {
-            pat_weights[p] = static_cast<Scalar>(aln.patterns[p].weight);
+            pat_weights[p] = LikelihoodEngine::pattern_weight(aln.patterns[p]);
         }
 
         std::vector<Mat4X> D_mat(num_nodes, Mat4X::Ones(4, P_idx));
@@ -1520,14 +1501,9 @@ public:
                     size_t t_idx = leaf_to_taxon[nid];
                     Mat4X& dm = D_mat[nid];
                     for (size_t p = 0; p < num_patterns; ++p) {
-                        int8_t s = (t_idx != static_cast<size_t>(-1)) ? aln.patterns[p].states[t_idx] : -1;
                         Eigen::Index ep = static_cast<Eigen::Index>(p);
-                        if (s >= 0 && s < 4) {
-                            dm.col(ep).setZero();
-                            dm(s, ep) = 1.0;
-                        } else {
-                            dm.col(ep).setOnes();
-                        }
+                        auto col_view = dm.col(ep);
+                        LikelihoodEngine::init_leaf_likelihood(aln.patterns[p], t_idx, 4, col_view);
                     }
                     if (nid != tree.root_id && node.parent_id != INVALID_INDEX) {
                         P_D_mat[nid].noalias() = P_b[nid] * dm;
@@ -1621,15 +1597,18 @@ public:
 
                     denom_row.noalias() = V_pair.cwiseProduct(D_pair).colwise().sum();
                     num_row.noalias() = V_pair.cwiseProduct(QD_pair).colwise().sum();
+                    Scalar sum_grad = 0.0, comp_grad = 0.0;
                     for (size_t p = 0; p < num_patterns; ++p) {
                         Eigen::Index ep = static_cast<Eigen::Index>(p);
                         if (denom_row(ep) <= 0.0) continue;
-                        Scalar grad = pat_weights[p] * (num_row(ep) / denom_row(ep));
-                        if (grad > best_grad) {
-                            best_grad = grad;
-                            best_i = i;
-                            best_j = j;
-                        }
+                        Scalar g_p = pat_weights[p] * (num_row(ep) / denom_row(ep));
+                        LikelihoodEngine::neumaier_acc(sum_grad, comp_grad, g_p);
+                    }
+                    Scalar pair_grad = sum_grad + comp_grad;
+                    if (pair_grad > best_grad) {
+                        best_grad = pair_grad;
+                        best_i = i;
+                        best_j = j;
                     }
                 }
             }

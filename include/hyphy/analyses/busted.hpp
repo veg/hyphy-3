@@ -30,6 +30,7 @@
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -76,11 +77,52 @@ public:
     Scalar mg94_tree_length = 0.0;
     mutable size_t num_mss_free_params = 0;
     uint64_t instance_id = 0;
+    mutable std::shared_ptr<std::mutex> sync_mutex = std::make_shared<std::mutex>();
 
     static uint64_t next_instance_id() {
         static std::atomic<uint64_t> counter{1};
         return counter.fetch_add(1, std::memory_order_relaxed);
     }
+
+    BUSTEDAnalyzer(const BUSTEDAnalyzer& other) {
+        std::lock_guard<std::mutex> lk(*other.sync_mutex);
+        tree = other.tree;
+        aln = other.aln;
+        code = other.code;
+        base_params = other.base_params;
+        syn_pair_rates_storage = other.syn_pair_rates_storage;
+        if (other.base_params.syn_pair_rates == &other.syn_pair_rates_storage && !syn_pair_rates_storage.empty()) {
+            base_params.syn_pair_rates = &syn_pair_rates_storage;
+        } else {
+            base_params.syn_pair_rates = nullptr;
+        }
+        branch_tau = other.branch_tau;
+        bridge_tau = other.bridge_tau;
+        is_test_branch = other.is_test_branch;
+        branch_partition = other.branch_partition;
+        leaf_to_taxon = other.leaf_to_taxon;
+        num_test_branches = other.num_test_branches;
+        num_background_branches = other.num_background_branches;
+        num_unclassified_branches = other.num_unclassified_branches;
+        P_sink = other.P_sink;
+        inv_one_minus_pi = other.inv_one_minus_pi;
+        has_gtr_fit = other.has_gtr_fit;
+        gtr_log_l = other.gtr_log_l;
+        gtr_aicc = other.gtr_aicc;
+        gtr_rates = other.gtr_rates;
+        gtr_branch_lengths = other.gtr_branch_lengths;
+        mg94_log_l = other.mg94_log_l;
+        mg94_omega = other.mg94_omega;
+        mg94_background_omega = other.mg94_background_omega;
+        mg94_tree_length = other.mg94_tree_length;
+        num_mss_free_params = other.num_mss_free_params;
+        instance_id = next_instance_id();
+        sync_mutex = std::make_shared<std::mutex>();
+    }
+
+    BUSTEDAnalyzer& operator=(const BUSTEDAnalyzer&) = delete;
+    BUSTEDAnalyzer(BUSTEDAnalyzer&&) = default;
+    BUSTEDAnalyzer& operator=(BUSTEDAnalyzer&&) = default;
 
     BUSTEDAnalyzer(
         Tree t,
@@ -921,8 +963,8 @@ public:
 
         #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
         {
-            const double SCALER_UP = 1e150;
-            const double SCALER_DOWN = 1e-150;
+            const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
+            const double SCALER_DOWN = hyphy::core::kLikelihoodScalerDown;
             thread_local std::vector<LikelihoodEngine::BatchedInsideOutsideWorkspace> io_m;
             if (io_m.size() != M) io_m.resize(M);
             for (size_t m = 0; m < M; ++m) io_m[m].init(num_nodes, S, tile_size);
@@ -1580,8 +1622,8 @@ public:
                         if (sv == 0.0) continue;
                         Scalar dL = dots(b);
                         int boost = io_m[m].boost_counts(uid, b);
-                        while (boost > 0) { dL *= 1e150; boost--; }
-                        while (boost < 0) { dL *= 1e-150; boost++; }
+                        while (boost > 0) { dL *= hyphy::core::kLikelihoodScalerUp; boost--; }
+                        while (boost < 0) { dL *= hyphy::core::kLikelihoodScalerDown; boost++; }
                         pat_grad_mat(bid, p_start + b) += sv * dL;
                     }
                 }
@@ -2030,6 +2072,8 @@ public:
             Scalar lo, hi;
             std::function<MG94Parameters(const Vector&)> unpack_fn;
             int (*pair_fn)(int, int);
+            std::vector<std::vector<Matrix>> P_mix;
+            std::vector<std::vector<std::vector<Matrix>>> thr_A;
 
             Scalar operator()(const Vector& x, Vector& grad) {
                 MG94Parameters cand = unpack_fn(x);
@@ -2054,7 +2098,9 @@ public:
                     mg_bg = &self->get_cached_mg94(p_bg, mg_bg_fallback);
                 }
 
-                std::vector<std::vector<Matrix>> P_mix(M, std::vector<Matrix>(num_nodes));
+                if (P_mix.size() != M || (M > 0 && P_mix[0].size() != num_nodes)) {
+                    P_mix.assign(M, std::vector<Matrix>(num_nodes));
+                }
                 const size_t total_branch_evals = M * num_nodes;
                 int prep_threads = (total_branch_evals >= 48 && !self->in_omp_parallel())
                     ? LikelihoodEngine::optimal_omp_threads(total_branch_evals, 16)
@@ -2091,9 +2137,21 @@ public:
                 compute_tile_schedule(num_patterns, M, num_nodes, n_threads, tile_size, num_tiles);
                 (void)n_threads;
 
-                std::vector<std::vector<std::vector<Matrix>>> thr_A(
-                    n_threads, std::vector<std::vector<Matrix>>(M, std::vector<Matrix>(num_nodes, Matrix::Zero(S, S)))
-                );
+                if (thr_A.size() != static_cast<size_t>(n_threads) ||
+                    (n_threads > 0 && thr_A[0].size() != M) ||
+                    (n_threads > 0 && M > 0 && thr_A[0][0].size() != num_nodes)) {
+                    thr_A.assign(n_threads, std::vector<std::vector<Matrix>>(M, std::vector<Matrix>(num_nodes, Matrix::Zero(S, S))));
+                } else {
+                    for (int t = 0; t < n_threads; ++t) {
+                        for (size_t m = 0; m < M; ++m) {
+                            for (const auto& node : self->tree.nodes) {
+                                if (node.id != self->tree.root_id && node.parent_id != INVALID_INDEX) {
+                                    thr_A[t][m][node.id].setZero();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
                 {
@@ -2113,6 +2171,10 @@ public:
                     if (V_sc.rows() != S || V_sc.cols() < static_cast<Eigen::Index>(tile_size)) {
                         V_sc.resize(S, std::max<Eigen::Index>(V_sc.cols(), static_cast<Eigen::Index>(tile_size)));
                     }
+                    thread_local Vector inv_L_vec;
+                    if (inv_L_vec.size() < static_cast<Eigen::Index>(tile_size)) {
+                        inv_L_vec.resize(static_cast<Eigen::Index>(tile_size));
+                    }
 
                     #pragma omp for schedule(static)
                     for (size_t t = 0; t < num_tiles; ++t) {
@@ -2126,23 +2188,22 @@ public:
                             );
                             for (Eigen::Index b = 0; b < B; ++b) {
                                 size_t p = p_start + b;
-                                if (io_m[0].likelihood(b) > 0.0) pat_ll_vec[p] = io_m[0].log_likelihood(b);
+                                Scalar L_b = io_m[0].likelihood(b);
+                                if (L_b > 0.0) {
+                                    pat_ll_vec[p] = io_m[0].log_likelihood(b);
+                                    inv_L_vec(b) = LikelihoodEngine::pattern_weight(self->aln.patterns[p]) / L_b;
+                                } else {
+                                    inv_L_vec(b) = 0.0;
+                                }
                             }
-                            auto V_sc_sub = V_sc.leftCols(B);
                             for (const auto& node : self->tree.nodes) {
                                 if (node.id == self->tree.root_id || node.parent_id == INVALID_INDEX) continue;
                                 int32_t bid = node.id;
-                                auto V_sub = io_m[0].V[bid].leftCols(B);
-                                auto D_sub = io_m[0].D[bid].leftCols(B);
-                                for (Eigen::Index b = 0; b < B; ++b) {
-                                    Scalar L_b = io_m[0].likelihood(b);
-                                    if (L_b > 0.0) {
-                                        V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) / L_b) * V_sub.col(b);
-                                    } else {
-                                        V_sc_sub.col(b).setZero();
-                                    }
-                                }
-                                thr_A[tid][0][bid].noalias() += V_sc_sub * D_sub.transpose();
+                                LikelihoodEngine::accum_node_outer_product_tile(
+                                    self->tree, self->aln, self->leaf_to_taxon, bid, p_start, B, S,
+                                    io_m[0].V[bid].leftCols(B), io_m[0].D[bid].leftCols(B), inv_L_vec,
+                                    V_sc, thr_A[tid][0][bid]
+                                );
                             }
                         } else {
                             post_w.topLeftCorner(M, B).setZero();
@@ -2280,7 +2341,7 @@ public:
         Obj obj{
             this, cur_s, eps_sink, use_bio, bg_omega,
             omegas, weights, syn_rates, syn_weights, bl_ptr, start_base,
-            has_bg, S, K, M, num_nodes, num_patterns, lo, hi, unpack, pair_to_theta_idx
+            has_bg, S, K, M, num_nodes, num_patterns, lo, hi, unpack, pair_to_theta_idx, {}, {}
         };
 
         Vector x(5), lb(5), ub(5);
@@ -4849,8 +4910,8 @@ public:
                         if (sv == 0.0) continue;
                         Scalar dL = dots(b);
                         int boost = io_m[m].boost_counts(uid, b);
-                        while (boost > 0) { dL *= 1e150; boost--; }
-                        while (boost < 0) { dL *= 1e-150; boost++; }
+                        while (boost > 0) { dL *= hyphy::core::kLikelihoodScalerUp; boost--; }
+                        while (boost < 0) { dL *= hyphy::core::kLikelihoodScalerDown; boost++; }
                         pat_grad_mat(bid, p_start + b) += sv * dL;
                     }
                 }
@@ -5264,6 +5325,8 @@ public:
             Scalar lo, hi;
             std::function<MG94Parameters(const Vector&)> unpack_fn;
             int (*pair_fn)(int, int);
+            std::vector<std::vector<Matrix>> P_mix;
+            std::vector<std::vector<std::vector<Matrix>>> thr_A;
 
             Scalar operator()(const Vector& x, Vector& grad) {
                 MG94Parameters cand = unpack_fn(x);
@@ -5289,7 +5352,9 @@ public:
                     mg_unclass = &self->get_cached_mg94(p, mg_unclass_fb);
                 }
 
-                std::vector<std::vector<Matrix>> P_mix(M, std::vector<Matrix>(num_nodes));
+                if (P_mix.size() != M || (M > 0 && P_mix[0].size() != num_nodes)) {
+                    P_mix.assign(M, std::vector<Matrix>(num_nodes));
+                }
                 const size_t total_branch_evals = M * num_nodes;
                 int prep_threads = (total_branch_evals >= 48 && !self->in_omp_parallel())
                     ? LikelihoodEngine::optimal_omp_threads(total_branch_evals, 16)
@@ -5336,9 +5401,21 @@ public:
                 compute_tile_schedule(num_patterns, M, num_nodes, n_threads, tile_size, num_tiles);
                 (void)n_threads;
 
-                std::vector<std::vector<std::vector<Matrix>>> thr_A(
-                    n_threads, std::vector<std::vector<Matrix>>(M, std::vector<Matrix>(num_nodes, Matrix::Zero(S, S)))
-                );
+                if (thr_A.size() != static_cast<size_t>(n_threads) ||
+                    (n_threads > 0 && thr_A[0].size() != M) ||
+                    (n_threads > 0 && M > 0 && thr_A[0][0].size() != num_nodes)) {
+                    thr_A.assign(n_threads, std::vector<std::vector<Matrix>>(M, std::vector<Matrix>(num_nodes, Matrix::Zero(S, S))));
+                } else {
+                    for (int t = 0; t < n_threads; ++t) {
+                        for (size_t m = 0; m < M; ++m) {
+                            for (const auto& node : self->tree.nodes) {
+                                if (node.id != self->tree.root_id && node.parent_id != INVALID_INDEX) {
+                                    thr_A[t][m][node.id].setZero();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 #pragma omp parallel num_threads(n_threads) if(n_threads > 1)
                 {
@@ -5358,6 +5435,10 @@ public:
                     if (V_sc.rows() != S || V_sc.cols() < static_cast<Eigen::Index>(tile_size)) {
                         V_sc.resize(S, std::max<Eigen::Index>(V_sc.cols(), static_cast<Eigen::Index>(tile_size)));
                     }
+                    thread_local Vector inv_L_vec;
+                    if (inv_L_vec.size() < static_cast<Eigen::Index>(tile_size)) {
+                        inv_L_vec.resize(static_cast<Eigen::Index>(tile_size));
+                    }
 
                     #pragma omp for schedule(static)
                     for (size_t t = 0; t < num_tiles; ++t) {
@@ -5371,23 +5452,22 @@ public:
                             );
                             for (Eigen::Index b = 0; b < B; ++b) {
                                 size_t p = p_start + b;
-                                if (io_m[0].likelihood(b) > 0.0) pat_ll_vec[p] = io_m[0].log_likelihood(b);
+                                Scalar L_b = io_m[0].likelihood(b);
+                                if (L_b > 0.0) {
+                                    pat_ll_vec[p] = io_m[0].log_likelihood(b);
+                                    inv_L_vec(b) = LikelihoodEngine::pattern_weight(self->aln.patterns[p]) / L_b;
+                                } else {
+                                    inv_L_vec(b) = 0.0;
+                                }
                             }
-                            auto V_sc_sub = V_sc.leftCols(B);
                             for (const auto& node : self->tree.nodes) {
                                 if (node.id == self->tree.root_id || node.parent_id == INVALID_INDEX) continue;
                                 int32_t bid = node.id;
-                                auto V_sub = io_m[0].V[bid].leftCols(B);
-                                auto D_sub = io_m[0].D[bid].leftCols(B);
-                                for (Eigen::Index b = 0; b < B; ++b) {
-                                    Scalar L_b = io_m[0].likelihood(b);
-                                    if (L_b > 0.0) {
-                                        V_sc_sub.col(b).noalias() = (LikelihoodEngine::pattern_weight(self->aln.patterns[p_start + b]) / L_b) * V_sub.col(b);
-                                    } else {
-                                        V_sc_sub.col(b).setZero();
-                                    }
-                                }
-                                thr_A[tid][0][bid].noalias() += V_sc_sub * D_sub.transpose();
+                                LikelihoodEngine::accum_node_outer_product_tile(
+                                    self->tree, self->aln, self->leaf_to_taxon, bid, p_start, B, S,
+                                    io_m[0].V[bid].leftCols(B), io_m[0].D[bid].leftCols(B), inv_L_vec,
+                                    V_sc, thr_A[tid][0][bid]
+                                );
                             }
                         } else {
                             post_w.topLeftCorner(M, B).setZero();
@@ -5551,7 +5631,7 @@ public:
             this, cur_s, eps_sink_test, eps_sink_bg, use_bio_t, use_bio_b, unclass_omega,
             omegas_test, weights_test, omegas_bg, weights_bg, syn_rates, syn_weights, bl_ptr,
             omegas_unclass, weights_unclass, has_unclass_dist,
-            S, K_t, K_b, K_u, M, num_nodes, num_patterns, lo, hi, unpack, pair_to_theta_idx
+            S, K_t, K_b, K_u, M, num_nodes, num_patterns, lo, hi, unpack, pair_to_theta_idx, {}, {}
         };
 
         Vector x(5), lb(5), ub(5);
@@ -7276,8 +7356,36 @@ public:
         }
     }
 
-    // Run complete BUSTED or BUSTED-PH analysis with options
+    // Run complete BUSTED or BUSTED-PH analysis with options (race-free across concurrent calls)
     BUSTEDResult run(
+        BUSTEDSettings settings = {},
+        bool show_progress = false,
+        bool force_progress = false
+    ) const {
+        BUSTEDAnalyzer worker(*this);
+        BUSTEDResult res = worker.run_impl(settings, show_progress, force_progress);
+        res.branch_partition = worker.branch_partition;
+        res.is_test_branch = worker.is_test_branch;
+        res.has_gtr_fit = worker.has_gtr_fit;
+        res.gtr_rates = worker.gtr_rates;
+        res.gtr_log_l = worker.gtr_log_l;
+        res.gtr_aicc = worker.gtr_aicc;
+        res.mg94_log_l = worker.mg94_log_l;
+        res.mg94_omega = worker.mg94_omega;
+        res.mg94_background_omega = worker.mg94_background_omega;
+        {
+            std::lock_guard<std::mutex> lk(*sync_mutex);
+            branch_partition = res.branch_partition;
+            is_test_branch = res.is_test_branch;
+            num_test_branches = worker.num_test_branches;
+            num_background_branches = worker.num_background_branches;
+            num_unclassified_branches = worker.num_unclassified_branches;
+            num_mss_free_params = worker.num_mss_free_params;
+        }
+        return res;
+    }
+
+    BUSTEDResult run_impl(
         BUSTEDSettings settings = {},
         bool show_progress = false,
         bool force_progress = false

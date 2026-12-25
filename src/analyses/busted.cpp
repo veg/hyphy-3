@@ -91,30 +91,39 @@ nlohmann::json BUSTEDAnalyzer::to_legacy_json(const BUSTEDResult& res) const {
         }
 
         // Fits
+        const bool use_res_meta = !res.branch_partition.empty();
+        const bool eff_has_gtr = use_res_meta ? res.has_gtr_fit : has_gtr_fit;
+        const Scalar eff_gtr_aicc = use_res_meta ? res.gtr_aicc : gtr_aicc;
+        const Scalar eff_gtr_log_l = use_res_meta ? res.gtr_log_l : gtr_log_l;
+        const GTRParameters& eff_gtr_rates = use_res_meta ? res.gtr_rates : gtr_rates;
+        const Scalar eff_mg94_log_l = use_res_meta ? res.mg94_log_l : mg94_log_l;
+        const Scalar eff_mg94_omega = use_res_meta ? res.mg94_omega : mg94_omega;
+        const Scalar eff_mg94_bg_omega = use_res_meta ? res.mg94_background_omega : mg94_background_omega;
+
         nlohmann::json fits;
-        if (has_gtr_fit) {
+        if (eff_has_gtr) {
             fits["Nucleotide GTR"] = {
-                {"AIC-c", finite_or_null(gtr_aicc)},
-                {"Log Likelihood", finite_or_null(gtr_log_l)},
+                {"AIC-c", finite_or_null(eff_gtr_aicc)},
+                {"Log Likelihood", finite_or_null(eff_gtr_log_l)},
                 {"Rate Distributions", {
-                    {"Substitution rate from nucleotide A to nucleotide C", finite_or_null(gtr_rates.theta_AC)},
+                    {"Substitution rate from nucleotide A to nucleotide C", finite_or_null(eff_gtr_rates.theta_AC)},
                     {"Substitution rate from nucleotide A to nucleotide G", 1.0},
-                    {"Substitution rate from nucleotide A to nucleotide T", finite_or_null(gtr_rates.theta_AT)},
-                    {"Substitution rate from nucleotide C to nucleotide G", finite_or_null(gtr_rates.theta_CG)},
-                    {"Substitution rate from nucleotide C to nucleotide T", finite_or_null(gtr_rates.theta_CT)},
-                    {"Substitution rate from nucleotide G to nucleotide T", finite_or_null(gtr_rates.theta_GT)}
+                    {"Substitution rate from nucleotide A to nucleotide T", finite_or_null(eff_gtr_rates.theta_AT)},
+                    {"Substitution rate from nucleotide C to nucleotide G", finite_or_null(eff_gtr_rates.theta_CG)},
+                    {"Substitution rate from nucleotide C to nucleotide T", finite_or_null(eff_gtr_rates.theta_CT)},
+                    {"Substitution rate from nucleotide G to nucleotide T", finite_or_null(eff_gtr_rates.theta_GT)}
                 }}
             };
         }
 
         nlohmann::json mg94_rates = {
-            {"non-synonymous/synonymous rate ratio for *test*", {{finite_or_null(mg94_omega), 1.0}}}
+            {"non-synonymous/synonymous rate ratio for *test*", {{finite_or_null(eff_mg94_omega), 1.0}}}
         };
-        if (mg94_background_omega >= 0.0) {
-            mg94_rates["non-synonymous/synonymous rate ratio for *background*"] = {{finite_or_null(mg94_background_omega), 1.0}};
+        if (eff_mg94_bg_omega >= 0.0) {
+            mg94_rates["non-synonymous/synonymous rate ratio for *background*"] = {{finite_or_null(eff_mg94_bg_omega), 1.0}};
         }
         fits["MG94xREV with separate rates for branch sets"] = {
-            {"Log Likelihood", finite_or_null(mg94_log_l)},
+            {"Log Likelihood", finite_or_null(eff_mg94_log_l)},
             {"Rate Distributions", mg94_rates}
         };
 
@@ -293,7 +302,9 @@ nlohmann::json BUSTEDAnalyzer::to_legacy_json(const BUSTEDResult& res) const {
                     b_entry["Empirical Bayes Factor for positive selection"] = {sanitized_doubles(it_ebf->second)};
                 }
                 branch_attr[node.name] = b_entry;
-                int part = (static_cast<size_t>(node.id) < branch_partition.size()) ? branch_partition[node.id] : (is_test_branch[node.id] ? 0 : 1);
+                const auto& eff_part = use_res_meta ? res.branch_partition : branch_partition;
+                const auto& eff_test = use_res_meta ? res.is_test_branch : is_test_branch;
+                int part = (static_cast<size_t>(node.id) < eff_part.size()) ? eff_part[node.id] : (eff_test[node.id] ? 0 : 1);
                 tested_map[node.name] = (part == 0) ? "test" : ((part == 1) ? "background" : "unclassified");
             }
         }
@@ -431,12 +442,15 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
                 }
                 return lengths;
             },
-            [this](const TreeNode& node) {
+            [this, &res](const TreeNode& node) {
                 nlohmann::json extras;
                 if (node.id != tree.root_id) {
-                    int part = (node.id >= 0 && static_cast<size_t>(node.id) < branch_partition.size())
-                        ? branch_partition[node.id]
-                        : (static_cast<size_t>(node.id) < is_test_branch.size() && is_test_branch[node.id] ? 0 : 1);
+                    const bool use_res_meta = !res.branch_partition.empty();
+                    const auto& eff_part = use_res_meta ? res.branch_partition : branch_partition;
+                    const auto& eff_test = use_res_meta ? res.is_test_branch : is_test_branch;
+                    int part = (node.id >= 0 && static_cast<size_t>(node.id) < eff_part.size())
+                        ? eff_part[node.id]
+                        : (static_cast<size_t>(node.id) < eff_test.size() && eff_test[node.id] ? 0 : 1);
                     extras["tested"] = (part == 0);
                     extras["partition"] = (part == 0) ? "test" : ((part == 1) ? "background" : "unclassified");
                 }
@@ -561,16 +575,31 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
             j["model_fits"]["relax_alternative"] = relax_json;
         }
 
-        if (has_gtr_fit) {
+        const bool use_res_meta = !res.branch_partition.empty();
+        const bool eff_has_gtr = use_res_meta ? res.has_gtr_fit : has_gtr_fit;
+        const GTRParameters& eff_gtr_rates = use_res_meta ? res.gtr_rates : gtr_rates;
+        const Scalar eff_gtr_log_l = use_res_meta ? res.gtr_log_l : gtr_log_l;
+        const Scalar eff_gtr_aicc = use_res_meta ? res.gtr_aicc : gtr_aicc;
+        const Scalar eff_mg94_log_l = use_res_meta ? res.mg94_log_l : mg94_log_l;
+        const Scalar eff_mg94_omega = use_res_meta ? res.mg94_omega : mg94_omega;
+
+        if (eff_has_gtr) {
             j["model_fits"]["nucleotide_gtr"] = nucleotide_gtr_fit(
-                aln, gtr_rates, gtr_log_l, gtr_aicc,
+                aln, eff_gtr_rates, eff_gtr_log_l, eff_gtr_aicc,
                 5 + static_cast<int>(tree.nodes.size()) - 1);
         }
 
+        const int mg94_params_cnt = 5 + 9 + static_cast<int>(tree.nodes.size()) - 1 + 1;
+        const double mg94_n_obs = static_cast<double>(aln.num_codons * aln.num_taxa);
+        const double mg94_aicc = (mg94_n_obs > mg94_params_cnt + 1.0)
+            ? (-2.0 * eff_mg94_log_l + 2.0 * mg94_params_cnt * mg94_n_obs / (mg94_n_obs - mg94_params_cnt - 1.0))
+            : (-2.0 * eff_mg94_log_l + 2.0 * mg94_params_cnt);
         j["model_fits"]["codon_mg94"]["description"] = "Muse-Gaut 1994 x GTR codon model with shared global omega";
-        j["model_fits"]["codon_mg94"]["log_likelihood"] = finite_or_null(mg94_log_l);
+        j["model_fits"]["codon_mg94"]["log_likelihood"] = finite_or_null(eff_mg94_log_l);
+        j["model_fits"]["codon_mg94"]["parameters_count"] = mg94_params_cnt;
+        j["model_fits"]["codon_mg94"]["aicc"] = finite_or_null(mg94_aicc);
         j["model_fits"]["codon_mg94"]["global_parameters"] = {
-            {"omega", finite_or_null(mg94_omega)}
+            {"omega", finite_or_null(eff_mg94_omega)}
         };
 
         // Statistical tests

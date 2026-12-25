@@ -122,7 +122,8 @@ static int run_fel_impl(int argc, char* argv[], bool force_esm) {
     }
 
     finalize_common_cli_options(opts, invoked_as_esm ? ".ESM_FEL.json" : ".FEL.json");
-    print_banner(invoked_as_esm || opts.use_esm);
+    ScopedQuietCout quiet_guard(opts.quiet);
+    if (!opts.quiet) print_banner(invoked_as_esm || opts.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();

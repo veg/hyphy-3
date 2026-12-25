@@ -96,7 +96,7 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
         } else if ((arg == "--pvalue" || arg == "--p-value" || arg == "-p") && i + 1 < argc) {
             pvalue_threshold = parse_probability("--pvalue", argv[++i]);
             continue;
-        } else if ((arg == "--qvalue" || arg == "--q-value" || arg == "-q") && i + 1 < argc) {
+        } else if ((arg == "--qvalue" || arg == "--q-value") && i + 1 < argc) {
             qvalue_threshold = parse_probability("--qvalue", argv[++i]);
             continue;
         } else if (arg == "--help" || arg == "-h") {
@@ -124,7 +124,8 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
     }
 
     finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_CONTRAST_FEL.json" : ".CONTRAST-FEL.json");
-    print_banner(invoked_as_esm || cli.use_esm);
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_banner(invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();

@@ -61,12 +61,12 @@ jobs:
           restore-keys: ccache-fast-${{ runner.os }}-
 
       - name: Configure
-        run: cmake -S . -B build $CMAKE_ARGS
+        run: cmake -S . -B build $CMAKE_ARGS -DHYPHY3_STANDALONE_SYMLINKS=ON
 
       - name: Build
         run: |
           ccache --zero-stats
-          cmake --build build -j"$(nproc)"
+          cmake --build build -j2
           ccache --show-stats
 
       # Save immediately after Build rather than in the post-job hook, which is
@@ -80,7 +80,7 @@ jobs:
           key: ccache-fast-${{ runner.os }}-${{ github.sha }}-${{ github.run_attempt }}
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure -LE deep -j2
+        run: OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE ctest --test-dir build --output-on-failure -LE deep -j2
 
   symlinks:
     # Exercises HYPHY3_STANDALONE_SYMLINKS=ON: the hyphy3-* names must install
@@ -110,7 +110,7 @@ jobs:
       - name: Build
         run: |
           ccache --zero-stats
-          cmake --build build -j"$(nproc)"
+          cmake --build build -j2
           ccache --show-stats
 
       # Save before verification for the same reason as in the fast job.
@@ -192,7 +192,7 @@ jobs:
         if: steps.changed.outputs.run == 'true'
         run: |
           ccache --zero-stats
-          cmake --build build -j"$(nproc)"
+          cmake --build build -j2
           ccache --show-stats
 
       # Save right after Build; the post-job hook would be skipped if the full
@@ -206,4 +206,4 @@ jobs:
 
       - name: Test
         if: steps.changed.outputs.run == 'true'
-        run: OMP_NUM_THREADS=2 ctest --test-dir build --output-on-failure -j2
+        run: OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE ctest --test-dir build --output-on-failure -j2

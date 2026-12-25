@@ -43,6 +43,7 @@ inline ViterbiReconstructionResult reconstruct_viterbi_states(
     // 1. Check if pattern is constant across all observed leaf taxa
     int8_t const_state = -1;
     bool is_constant = true;
+    const uint64_t all_states_mask = (num_states >= 64) ? ~uint64_t(0) : ((uint64_t(1) << num_states) - 1);
     for (size_t nid = 0; nid < num_nodes; ++nid) {
         if (tree.nodes[nid].is_leaf) {
             size_t t_idx = leaf_to_taxon[nid];
@@ -52,6 +53,30 @@ inline ViterbiReconstructionResult reconstruct_viterbi_states(
                     if (const_state == -1) {
                         const_state = st;
                     } else if (const_state != st) {
+                        is_constant = false;
+                        break;
+                    }
+                } else if (t_idx < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t_idx] != 0) {
+                    uint64_t eff_mask = pattern.ambiguous_masks[t_idx] & all_states_mask;
+                    if (eff_mask != 0 && eff_mask != all_states_mask) {
+                        if (const_state == -1 || !((eff_mask >> const_state) & uint64_t(1))) {
+                            is_constant = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (is_constant && const_state >= 0) {
+        // Re-check any partial ambiguity masks encountered before const_state was set
+        for (size_t nid = 0; nid < num_nodes; ++nid) {
+            if (tree.nodes[nid].is_leaf) {
+                size_t t_idx = leaf_to_taxon[nid];
+                if (t_idx != static_cast<size_t>(-1) && pattern.states[t_idx] < 0 &&
+                    t_idx < pattern.ambiguous_masks.size() && pattern.ambiguous_masks[t_idx] != 0) {
+                    uint64_t eff_mask = pattern.ambiguous_masks[t_idx] & all_states_mask;
+                    if (eff_mask != 0 && eff_mask != all_states_mask && !((eff_mask >> const_state) & uint64_t(1))) {
                         is_constant = false;
                         break;
                     }
@@ -81,6 +106,12 @@ inline ViterbiReconstructionResult reconstruct_viterbi_states(
             if (st >= 0 && st < num_states) {
                 for (int c = 0; c < num_states; ++c) {
                     M_node[nid][c] = (c == st) ? 1.0 : 0.0;
+                }
+            } else if (t_idx != static_cast<size_t>(-1) && t_idx < pattern.ambiguous_masks.size() &&
+                       pattern.ambiguous_masks[t_idx] != 0) {
+                uint64_t mask = pattern.ambiguous_masks[t_idx];
+                for (int c = 0; c < num_states; ++c) {
+                    M_node[nid][c] = (c < 64 && ((mask >> c) & uint64_t(1))) ? 1.0 : 0.0;
                 }
             } else {
                 for (int c = 0; c < num_states; ++c) {

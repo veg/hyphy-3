@@ -150,11 +150,12 @@ int run_mss(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".MSS.json");
+    ScopedQuietCout quiet_guard(cli.quiet);
     if (cli.output_file.empty() && !filelist_path.empty()) {
         cli.output_file = filelist_path + ".MSS.json";
     }
 
-    print_mss_banner();
+    if (!cli.quiet) print_mss_banner();
 
     auto code = GeneticCode::from_name(cli.code_name);
     MSSAnalyzer analyzer(code);

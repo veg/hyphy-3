@@ -62,7 +62,7 @@ static void print_characterize_usage(const char* prog) {
               << "  " << Console::brand("--divergent") << "                  Relaxed Gate 3/4 preset for deep homologs (Z>=2.2, median>=2.8, ID>=12%)\n"
               << "  " << Console::brand("--no-spr") << "                     Disable coupled SPR + indel search\n"
               << "  " << Console::brand("--spr") << "                        Force coupled SPR search even on tagged/labeled trees\n"
-              << "  " << Console::brand("--threads") << " <int>              Number of OpenMP threads (0 = auto)\n"
+              << "  " << Console::brand("--threads, -T") << " <int>          Number of OpenMP threads (0 = auto)\n"
               << "  " << Console::brand("--esm [MODEL]") << "                Add ESM-2 Selection Layer (default: esm2_t33_650M_UR50D)\n"
               << "  " << Console::brand("--site-priors") << " <json>         Use precomputed hyphy3_site_priors_v1 JSON\n"
               << "  " << Console::brand("--quiet, -q") << "                  Suppress progress output\n";
@@ -111,8 +111,12 @@ int run_characterize(int argc, char* argv[])
             tree_path = argv[++i];
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             out_json_path = argv[++i];
-        } else if (arg == "--html" && i + 1 < argc) {
-            out_html_path = argv[++i];
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                out_html_path = argv[++i];
+            } else {
+                out_html_path = "__auto__";
+            }
             html_explicit = true;
         } else if (arg == "--no-html") {
             no_html = true;
@@ -227,7 +231,7 @@ int run_characterize(int argc, char* argv[])
         } else if (arg == "--spr") {
             settings.enable_coupled_spr = true;
             settings.force_spr_on_tagged_tree = true;
-        } else if (arg == "--threads" && i + 1 < argc) {
+        } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             std::string val_str = argv[++i];
             try {
                 // 0 (the default) means "auto"; negatives and partial parses are rejected.
@@ -314,6 +318,8 @@ int run_characterize(int argc, char* argv[])
     }
     if (no_html) {
         out_html_path.clear();
+    } else if (out_html_path == "__auto__") {
+        out_html_path = output_stem + ".CHARACTERIZE.html";
     } else if (out_html_path.empty() && !html_explicit) {
         // Derive the HTML path only when -o is (or will be) a regular file.
         // `-o /dev/null` / `-o /dev/stdout` are legitimate JSON targets but a
@@ -365,6 +371,7 @@ int run_characterize(int argc, char* argv[])
         settings.esm_options.quiet = settings.quiet;
     }
 
+    settings.emit_alignment_exports = (!out_sto_path.empty() || !out_poa_path.empty());
     CharacterizeEngine engine(settings);
     CharacterizeResult res;
 

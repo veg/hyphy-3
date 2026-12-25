@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 #include <memory>
 #include <random>
@@ -741,60 +742,83 @@ public:
                 }
             }
             const Scalar fallback_pos = pos_mask.sum() / static_cast<Scalar>(G);
+            const bool is_mcmc = (settings.method == FUBARMethod::MetropolisHastings ||
+                                  settings.method == FUBARMethod::CollapsedGibbs);
 
-            #pragma omp parallel num_threads(n_threads_p4) if(num_patterns > 1 && n_threads_p4 > 1)
-            {
-                Vector denom_vec(total_draws);
-                Vector inv_denom_vec(total_draws);
-                Vector c_pos_p(G);
-                Vector pos_num_vec(total_draws);
-                Vector mean_mult(G);
-                std::vector<std::vector<Scalar>> chain_trace(num_chains);
-                for (size_t c = 0; c < num_chains; ++c) {
-                    chain_trace[c].resize(chains_samples[c].size());
+            if (total_draws > 0) {
+                // Batched BLAS dgemm products replacing 3*P separate dgemv calls
+                std::vector<size_t> pos_indices;
+                pos_indices.reserve(G);
+                for (size_t g = 0; g < G; ++g) {
+                    if (grid[g].second > grid[g].first) pos_indices.push_back(g);
+                }
+                const size_t G_pos = pos_indices.size();
+
+                Matrix Denom_mat(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(num_patterns));
+                Denom_mat.noalias() = W_draws * C_pat;
+
+                Matrix PosNum_mat;
+                if (is_mcmc) {
+                    if (G_pos > 0) {
+                        Matrix W_draws_pos(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(G_pos));
+                        Matrix C_pat_pos(static_cast<Eigen::Index>(G_pos), static_cast<Eigen::Index>(num_patterns));
+                        for (size_t k = 0; k < G_pos; ++k) {
+                            Eigen::Index gk = static_cast<Eigen::Index>(pos_indices[k]);
+                            W_draws_pos.col(static_cast<Eigen::Index>(k)) = W_draws.col(gk);
+                            C_pat_pos.row(static_cast<Eigen::Index>(k)) = C_pat.row(gk);
+                        }
+                        PosNum_mat.resize(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(num_patterns));
+                        PosNum_mat.noalias() = W_draws_pos * C_pat_pos;
+                    } else {
+                        PosNum_mat = Matrix::Zero(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(num_patterns));
+                    }
                 }
 
-                #pragma omp for schedule(dynamic)
+                const Scalar inv_draws = 1.0 / static_cast<Scalar>(total_draws);
+                Matrix InvDenom_mat(static_cast<Eigen::Index>(total_draws), static_cast<Eigen::Index>(num_patterns));
+                std::vector<Scalar> zero_draw_shares(num_patterns, 0.0);
+
+                #pragma omp parallel for schedule(static) num_threads(n_threads_p4) if(num_patterns > 1 && n_threads_p4 > 1)
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    FUBARSiteResult& pr = pat_results[p];
-                    pr.posterior_weights.assign(G, 0.0);
-
-                    if (total_draws > 0) {
-                        const auto col_p = C_pat.col(static_cast<Eigen::Index>(p));
-                        denom_vec.noalias() = W_draws * col_p;
-                        if (settings.method == FUBARMethod::MetropolisHastings) {
-                            c_pos_p.array() = col_p.array() * pos_mask.array();
-                            pos_num_vec.noalias() = W_draws * c_pos_p;
+                    Eigen::Index pi = static_cast<Eigen::Index>(p);
+                    const Scalar* den_col = Denom_mat.col(pi).data();
+                    Scalar* inv_col = InvDenom_mat.col(pi).data();
+                    Scalar z_share = 0.0;
+                    for (size_t d = 0; d < total_draws; ++d) {
+                        Scalar den = den_col[d];
+                        if (den > 0.0) {
+                            inv_col[d] = inv_draws / den;
+                        } else {
+                            inv_col[d] = 0.0;
+                            z_share += inv_draws / static_cast<Scalar>(G);
                         }
+                    }
+                    zero_draw_shares[p] = z_share;
+                }
 
-                        Scalar zero_draw_share = 0.0;
-                        Eigen::Index d_idx = 0;
-                        const Scalar inv_draws = 1.0 / static_cast<Scalar>(total_draws);
+                Matrix MeanMult_mat(static_cast<Eigen::Index>(G), static_cast<Eigen::Index>(num_patterns));
+                MeanMult_mat.noalias() = W_draws.transpose() * InvDenom_mat;
 
-                        for (size_t c = 0; c < num_chains; ++c) {
-                            size_t n_c = chains_samples[c].size();
-                            for (size_t m = 0; m < n_c; ++m, ++d_idx) {
-                                Scalar den = denom_vec(d_idx);
-                                if (den > 0.0) {
-                                    inv_denom_vec(d_idx) = inv_draws / den;
-                                    if (settings.method == FUBARMethod::MetropolisHastings) {
-                                        chain_trace[c][m] = pos_num_vec(d_idx) / den;
-                                    }
-                                } else {
-                                    inv_denom_vec(d_idx) = 0.0;
-                                    zero_draw_share += inv_draws / static_cast<Scalar>(G);
-                                    if (settings.method == FUBARMethod::MetropolisHastings) {
-                                        chain_trace[c][m] = fallback_pos;
-                                    }
-                                }
-                            }
-                        }
+                std::vector<size_t> chain_lens(num_chains, 0);
+                for (size_t c = 0; c < num_chains; ++c) chain_lens[c] = chains_samples[c].size();
 
-                        mean_mult.noalias() = W_draws.transpose() * inv_denom_vec;
+                #pragma omp parallel num_threads(n_threads_p4) if(num_patterns > 1 && n_threads_p4 > 1)
+                {
+                    std::vector<Scalar> chain_means_buf(num_chains, 0.0);
+                    std::vector<Scalar> chain_vars_buf(num_chains, 0.0);
+
+                    #pragma omp for schedule(static)
+                    for (size_t p = 0; p < num_patterns; ++p) {
+                        Eigen::Index pi = static_cast<Eigen::Index>(p);
+                        FUBARSiteResult& pr = pat_results[p];
+                        pr.posterior_weights.resize(G);
+                        const Scalar z_share = zero_draw_shares[p];
+                        const Scalar* c_col = C_pat.col(pi).data();
+                        const Scalar* m_col = MeanMult_mat.col(pi).data();
 
                         Scalar mean_a = 0.0, mean_b = 0.0, p_neg = 0.0, p_pos = 0.0;
                         for (size_t g = 0; g < G; ++g) {
-                            Scalar pp = col_p(static_cast<Eigen::Index>(g)) * mean_mult(static_cast<Eigen::Index>(g)) + zero_draw_share;
+                            Scalar pp = c_col[g] * m_col[g] + z_share;
                             pr.posterior_weights[g] = pp;
                             mean_a += grid[g].first * pp;
                             mean_b += grid[g].second * pp;
@@ -810,16 +834,29 @@ public:
                         pr.beta_minus_alpha = mean_b - mean_a;
                         pr.prob_neg = p_neg;
                         pr.prob_pos = p_pos;
-                    }
 
-                    if (settings.method == FUBARMethod::MetropolisHastings) {
-                        auto [psrf_val, neff_val] = compute_psrf_and_neff(chain_trace);
-                        pr.psrf = psrf_val;
-                        pr.neff = neff_val;
-                    } else {
-                        pr.psrf = 0.0;
-                        pr.neff = 0.0;
+                        if (is_mcmc) {
+                            auto [psrf_val, neff_val] = compute_psrf_and_neff_cols(
+                                PosNum_mat.col(pi).data(),
+                                Denom_mat.col(pi).data(),
+                                chain_lens,
+                                fallback_pos,
+                                chain_means_buf,
+                                chain_vars_buf
+                            );
+                            pr.psrf = psrf_val;
+                            pr.neff = neff_val;
+                        } else {
+                            pr.psrf = 0.0;
+                            pr.neff = 0.0;
+                        }
                     }
+                }
+            } else {
+                for (size_t p = 0; p < num_patterns; ++p) {
+                    pat_results[p].posterior_weights.assign(G, 0.0);
+                    pat_results[p].psrf = 0.0;
+                    pat_results[p].neff = 0.0;
                 }
             }
         }
@@ -867,6 +904,75 @@ public:
 
         if (progress_cb) progress_cb("FUBAR Analysis Complete", 1.0);
         return res;
+    }
+
+    // Zero-allocation PSRF & N_eff directly over contiguous column pointers of PosNum_mat and Denom_mat
+    static std::pair<Scalar, Scalar> compute_psrf_and_neff_cols(
+        const Scalar* pos_col,
+        const Scalar* den_col,
+        const std::vector<size_t>& chain_lens,
+        Scalar fallback_val,
+        std::vector<Scalar>& chain_means,
+        std::vector<Scalar>& chain_vars
+    ) {
+        if (chain_lens.size() <= 1) return {0.0, 0.0};
+        size_t M = 0;
+        size_t N = std::numeric_limits<size_t>::max();
+        for (size_t len : chain_lens) {
+            if (len >= 2) {
+                M++;
+                if (len < N) N = len;
+            }
+        }
+        if (M <= 1 || N < 2) return {0.0, 0.0};
+
+        Scalar grand_mean = 0.0;
+        size_t offset = 0;
+        size_t valid_idx = 0;
+        for (size_t len : chain_lens) {
+            if (len >= 2) {
+                Scalar m = 0.0;
+                for (size_t i = 0; i < N; ++i) {
+                    Scalar den = den_col[offset + i];
+                    m += (den > 0.0) ? (pos_col[offset + i] / den) : fallback_val;
+                }
+                m /= static_cast<Scalar>(N);
+                chain_means[valid_idx] = m;
+                grand_mean += m;
+
+                Scalar v = 0.0;
+                for (size_t i = 0; i < N; ++i) {
+                    Scalar den = den_col[offset + i];
+                    Scalar val = (den > 0.0) ? (pos_col[offset + i] / den) : fallback_val;
+                    Scalar d = val - m;
+                    v += d * d;
+                }
+                chain_vars[valid_idx] = v / static_cast<Scalar>(N - 1);
+                valid_idx++;
+            }
+            offset += len;
+        }
+        grand_mean /= static_cast<Scalar>(M);
+
+        Scalar W = 0.0;
+        Scalar B = 0.0;
+        for (size_t c = 0; c < M; ++c) {
+            W += chain_vars[c];
+            Scalar d = chain_means[c] - grand_mean;
+            B += d * d;
+        }
+        W /= static_cast<Scalar>(M);
+        B *= static_cast<Scalar>(N) / static_cast<Scalar>(M - 1);
+
+        if (W <= 1e-16 || B <= 1e-16) {
+            return {0.0, 0.0};
+        }
+
+        Scalar total_draws = static_cast<Scalar>(M * N);
+        Scalar var_hat = ((static_cast<Scalar>(N - 1)) / static_cast<Scalar>(N)) * W + (B / static_cast<Scalar>(N));
+        Scalar psrf = std::sqrt(var_hat / W);
+        Scalar neff = total_draws * var_hat / B;
+        return {psrf, neff};
     }
 
     // Compute Gelman-Rubin PSRF (R-hat) and Effective Sample Size (N_eff) across chains (FUBAR.bf ComputeRandNeff)
@@ -1129,8 +1235,8 @@ public:
         out_samples.clear();
         if (samples > 0) out_samples.reserve(static_cast<size_t>(samples));
         int64_t samples_drawn = 0;
-        int64_t accepted_steps = 0;
-        const int64_t contracting_interval = std::max<int64_t>(1, 50 * chain_length);
+        int64_t window_accepted = 0;
+        const int64_t contracting_interval = std::max<int64_t>(100, chain_length / 50);
 
         for (int64_t step = 1; step <= chain_length; ++step) {
             size_t idx1 = portable_uniform_int(rng, G);
@@ -1140,9 +1246,11 @@ public:
             }
 
             if (step < burn_in && step % contracting_interval == 0) {
-                Scalar acc_rate = static_cast<Scalar>(accepted_steps) / static_cast<Scalar>(step);
+                Scalar acc_rate = static_cast<Scalar>(window_accepted) / static_cast<Scalar>(contracting_interval);
+                window_accepted = 0;
                 if (acc_rate < 0.25) baseline_step /= 1.6;
                 else if (acc_rate > 0.5) baseline_step *= 1.6;
+                baseline_step = std::clamp<Scalar>(baseline_step, 1e-7, 0.5);
             }
 
             Scalar change = portable_uniform01(rng) * baseline_step;
@@ -1170,7 +1278,7 @@ public:
                     cur_log_lik.swap(prop_log_lik);
                     weights(idx1) -= change;
                     weights(idx2) += change;
-                    accepted_steps++;
+                    window_accepted++;
                 }
             }
 

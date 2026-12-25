@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/veg/hyphy-3/main/schemas/v3/toggle.v3.schema.json",
+  "title": "HyPhy 3 TOGGLE-BS Analysis Schema v3.0",
+  "description": "Standardized output schema for HyPhy 3 Closed-Alphabet Super-Toggling Codon Model (TOGGLE-BS) oligo-allelic balancing selection analyses.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "schema_version",
+    "analysis",
+    "software",
+    "provenance",
+    "dataset",
+    "phylogeny",
+    "model_fits",
+    "statistical_tests",
+    "site_results"
+  ],
+  "properties": {
+    "$schema": { "type": "string", "format": "uri" },
+    "schema_version": { "type": "string", "pattern": "^3\\.[0-9]+\\.[0-9]+$" },
+    "analysis": {
+      "type": "object",
+      "required": ["id", "name", "version", "category", "description"],
+      "properties": {
+        "id": { "type": "string", "enum": ["toggle"] },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "category": { "type": "string" },
+        "description": { "type": "string" },
+        "citations": { "type": "array" },
+        "settings": { "type": "object" }
+      }
+    },
+    "software": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "git_commit": { "type": "string" },
+        "build_type": { "type": "string" },
+        "compiler": { "type": "string" }
+      }
+    },
+    "provenance": { "type": "object" },
+    "dataset": {
+      "type": "object",
+      "required": ["taxa_count", "codon_sites", "nucleotide_sites", "unique_patterns", "taxa", "genetic_code"],
+      "properties": {
+        "taxa_count": { "type": "integer", "minimum": 1 },
+        "codon_sites": { "type": "integer", "minimum": 1 },
+        "nucleotide_sites": { "type": "integer", "minimum": 3 },
+        "unique_patterns": { "type": "integer", "minimum": 1 },
+        "taxa": { "type": "array", "items": { "type": "string" } },
+        "genetic_code": { "type": "object" },
+        "partitions": { "type": "array" }
+      }
+    },
+    "phylogeny": {
+      "type": "object",
+      "required": ["newick", "nodes"],
+      "properties": {
+        "newick": { "type": "string" },
+        "nodes": { "type": "object" },
+        "tree_lengths": { "type": "object" }
+      }
+    },
+    "model_fits": {
+      "type": "object",
+      "required": ["codon_mg94"],
+      "properties": {
+        "nucleotide_gtr": { "type": "object" },
+        "codon_mg94": { "type": "object" }
+      }
+    },
+    "statistical_tests": {
+      "type": "object",
+      "required": ["site_level_summary"],
+      "properties": {
+        "site_level_summary": {
+          "type": "object",
+          "required": [
+            "method",
+            "total_sites",
+            "variable_aa_sites",
+            "oligo_balancing_count",
+            "shallow_ils_count",
+            "open_diversifying_count",
+            "purifying_count",
+            "neutral_constrained_count",
+            "invariable_count"
+          ]
+        }
+      }
+    },
+    "site_results": {
+      "type": "object",
+      "required": ["columns", "data"],
+      "properties": {
+        "row_count": { "type": "integer", "minimum": 0 },
+        "columns": { "type": "object" },
+        "data": {
+          "type": "object",
+          "required": ["site", "active_set", "n_aa", "omega_in", "omega_out", "lrt_super", "p_super", "lrt_closed", "p_closed", "p_joint", "bh_q_value", "classification"]
+        }
+      }
+    },
+    "timers": { "type": "object" }
+  }
+}

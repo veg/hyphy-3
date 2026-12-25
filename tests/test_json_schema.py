@@ -888,6 +888,122 @@ def test_esm_selection_and_characterize_schemas():
     print("ESM selection & ESM characterize JSON schema tests passed successfully!")
 
 
+def test_wave5c_additional_v3_schemas():
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    cd2_aln = os.path.join(repo_root, "benchmarks", "data", "cd2.fna")
+    cd2_tree = os.path.join(repo_root, "benchmarks", "data", "cd2_fitted.nwk")
+    coxi_aln = os.path.join(repo_root, "benchmarks", "data", "COXI.nex")
+    hyphy3_bin = os.environ.get("HYPHY3_BIN", os.path.join(repo_root, "build", "hyphy3"))
+
+    schemas = {}
+    for key, fname in [
+        ("busted", "busted.v3.schema.json"),
+        ("relax", "relax.v3.schema.json"),
+        ("toggle", "toggle.v3.schema.json"),
+        ("dfel", "dfel.v3.schema.json"),
+        ("contrast_fel", "contrast_fel.v3.schema.json"),
+        ("code_scan", "code_scan.v3.schema.json"),
+        ("dual_frame", "dual_frame.v3.schema.json"),
+    ]:
+        spath = os.path.join(repo_root, "schemas", "v3", fname)
+        assert os.path.exists(spath), f"Missing schema: {spath}"
+        with open(spath) as f:
+            schemas[key] = json.load(f)
+
+    for p in (cd2_aln, cd2_tree, coxi_aln, hyphy3_bin):
+        assert os.path.exists(p), f"Missing required path: {p}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. BUSTED-PH (--branches / --comparison)
+        bph_out = os.path.join(tmpdir, "cd2.BUSTED_PH.json")
+        subprocess.run(
+            [hyphy3_bin, "busted-ph", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--branches", "Node3", "--comparison", "Node2", "--rates", "2", "--srv", "No",
+             "-q", "--output", bph_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(bph_out) as f:
+            bph_doc = json.load(f)
+        jsonschema.validate(instance=bph_doc, schema=schemas["busted"])
+        assert "phenotype_association" in bph_doc["statistical_tests"]
+        assert "background_selection" in bph_doc["statistical_tests"]
+
+        # 2. RELAX --domains
+        rel_out = os.path.join(tmpdir, "cd2.RELAX_DOM.json")
+        subprocess.run(
+            [hyphy3_bin, "relax", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--test", "Node3", "--reference", "Node2", "--domains", "D1:1-90,D2:91-187",
+             "--fast", "-q", "--output", rel_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(rel_out) as f:
+            rel_doc = json.load(f)
+        jsonschema.validate(instance=rel_doc, schema=schemas["relax"])
+        assert "domain_relax" in rel_doc
+
+        # 3. TOGGLE
+        tog_out = os.path.join(tmpdir, "cd2.TOGGLE.json")
+        subprocess.run(
+            [hyphy3_bin, "toggle", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--quick", "-q", "--output", tog_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(tog_out) as f:
+            tog_doc = json.load(f)
+        jsonschema.validate(instance=tog_doc, schema=schemas["toggle"])
+
+        # 4. Live dFEL CLI output
+        dfel_out = os.path.join(tmpdir, "cd2.DFEL.json")
+        subprocess.run(
+            [hyphy3_bin, "dfel", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--quick", "-q", "--output", dfel_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(dfel_out) as f:
+            dfel_doc = json.load(f)
+        jsonschema.validate(instance=dfel_doc, schema=schemas["dfel"])
+        assert dfel_doc["phylogeny"]["newick"]
+        assert len(dfel_doc["dataset"]["taxa"]) == 10
+        assert len(dfel_doc["phylogeny"]["nodes"]) > 0
+        assert "statistical_tests" in dfel_doc
+
+        # 5. Contrast-FEL
+        cfel_out = os.path.join(tmpdir, "cd2.CONTRAST_FEL.json")
+        subprocess.run(
+            [hyphy3_bin, "contrast-fel", "--alignment", cd2_aln, "--tree", cd2_tree,
+             "--branches", "Internal,Leaves", "--quick", "-q", "--output", cfel_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(cfel_out) as f:
+            cfel_doc = json.load(f)
+        jsonschema.validate(instance=cfel_doc, schema=schemas["contrast_fel"])
+
+        # 6. code-scan
+        cs_out = os.path.join(tmpdir, "coxi.CODE_SCAN.json")
+        subprocess.run(
+            [hyphy3_bin, "code-scan", "--alignment", coxi_aln, "--code", "Vertebrate-mtDNA",
+             "--branches", "H_sapiens,P_troglodytes", "--null-controls", "1",
+             "--no-html", "-q", "--output", cs_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(cs_out) as f:
+            cs_doc = json.load(f)
+        jsonschema.validate(instance=cs_doc, schema=schemas["code_scan"])
+
+        # 7. dual-frame
+        df_out = os.path.join(tmpdir, "coxi.DUAL_FRAME.json")
+        subprocess.run(
+            [hyphy3_bin, "dual-frame", "--alignment", coxi_aln, "--code", "Vertebrate-mtDNA",
+             "--window", "1-30", "--no-html", "-q", "--output", df_out],
+            capture_output=True, text=True, check=True,
+        )
+        with open(df_out) as f:
+            df_doc = json.load(f)
+        jsonschema.validate(instance=df_doc, schema=schemas["dual_frame"])
+
+    print("Wave 5C additional v3 JSON schema tests passed successfully!")
+
+
 if __name__ == "__main__":
     test_fel_modern_and_legacy_json_schema()
     test_fel_branch_subset_json_schema()
@@ -904,6 +1020,7 @@ if __name__ == "__main__":
     test_forecast_modern_json_schema_and_numpy()
     test_hierarchical_squint_bindings_and_schemas()
     test_esm_selection_and_characterize_schemas()
+    test_wave5c_additional_v3_schemas()
 
 
 

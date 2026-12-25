@@ -33,7 +33,7 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--alignment, -a") << " <file>         Path to existing codon alignment (FASTA or NEXUS; runs Stages 1-3)\n"
               << "  " << Console::brand("--score-alignments") << " <f1,f2,...> Objective comparison of multiple candidate alignments (Options 1, 3 & 5)\n\n"
               << Console::bold("Optional arguments:") << "\n"
-              << "  " << Console::brand("--tree") << " <file>           Path to initial Newick tree (when using --alignment or --score-alignments)\n"
+              << "  " << Console::brand("--tree, -t") << " <file>       Path to initial Newick tree (when using --alignment or --score-alignments)\n"
               << "  " << Console::brand("--code") << " <name>           Genetic code (default: Universal)\n"
               << "  " << Console::brand("--pvalue") << " <float>        Significance threshold for FEL selection calls (default: 0.10)\n"
               << "  " << Console::brand("--gap-open") << " <float>      Codon deletion opening penalty in nats (default: 3.2)\n"
@@ -52,7 +52,7 @@ static void print_usage(const char* prog) {
               << "  " << Console::brand("--out-tree") << " <file>       Write co-estimated Newick phylogeny to file\n"
               << "  " << Console::brand("--out-enewick") << " <file>    Write Extended Newick (eNewick) network with #H<k> Wheatstone bridges & NHX support\n"
               << "  " << Console::brand("--output, -o") << " <file>     Write JSON summary results (including column posteriors, bridges & eNewick) to file\n"
-              << "  " << Console::brand("--threads, -t") << " <N>       Number of OpenMP worker threads (0 = auto)\n"
+              << "  " << Console::brand("--threads, -T") << " <N>       Number of OpenMP worker threads (0 = auto)\n"
               << "  " << Console::brand("--quiet, -q") << "             Suppress console progress panels\n"
               << "  " << Console::brand("--help, -h") << "              Show this help message\n\n"
               << Console::bold("Examples:") << "\n"
@@ -108,7 +108,7 @@ int run_joint_align(int argc, char* argv[]) {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 add_score_paths(argv[++i]);
             }
-        } else if (arg == "--tree" && i + 1 < argc) {
+        } else if ((arg == "--tree" || arg == "-t") && i + 1 < argc) {
             tree_path = argv[++i];
         } else if (arg == "--code" && i + 1 < argc) {
             code_name = argv[++i];
@@ -190,7 +190,7 @@ int run_joint_align(int argc, char* argv[]) {
             out_enewick_path = argv[++i];
         } else if ((arg == "--output" || arg == "-o" || arg == "--json") && i + 1 < argc) {
             out_json_path = argv[++i];
-        } else if ((arg == "--threads" || arg == "-t") && i + 1 < argc) {
+        } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             // 0 means "auto"; negatives and partial parses are rejected.
             num_threads = static_cast<int>(
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));

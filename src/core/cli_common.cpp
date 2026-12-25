@@ -1,5 +1,9 @@
 #include "hyphy/core/cli_common.hpp"
 #include "hyphy/core/hierarchical_alignment.hpp"
+#include "hyphy/analyses/characterize.hpp"
+#include "hyphy/analyses/code_scan.hpp"
+#include "hyphy/analyses/dual_frame.hpp"
+#include "hyphy/analyses/epistatic_landscape.hpp"
 #include "hyphy/analyses/tree_engine.hpp"
 #include "hyphy/analyses/joint_align.hpp"
 
@@ -316,6 +320,36 @@ Provenance build_cli_provenance(
     return prov;
 }
 
+std::string render_any_html_report(const std::string& json_text, const std::string& source_name) {
+#ifdef HYPHY3_HAS_HTML_REPORT
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(json_text);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("Cannot create HTML report: input is not valid JSON (" + std::string(e.what()) + ")");
+    }
+    const std::string method = hyphy::report::detect_analysis(j);
+    if (method == "characterize" || method == "walrus") {
+        return hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(
+            json_text, hyphy::report::detail::basename(source_name));
+    }
+    if (method == "hyphaeon-gen" || method == "hyphaeon_gen") {
+        return hyphy::analyses::EpistaticLandscape::render_standalone_html_from_json_string(json_text);
+    }
+    if (method == "code-scan" || method == "code_scan") {
+        return hyphy::analyses::CodeScanResult::render_standalone_html_from_json_string(json_text);
+    }
+    if (method == "dual-frame" || method == "dual_frame") {
+        return hyphy::analyses::DualFrameResult::render_standalone_html_from_json_string(json_text);
+    }
+    return hyphy::report::render_html(json_text, source_name);
+#else
+    (void)json_text;
+    (void)source_name;
+    throw std::runtime_error("Cannot create HTML report: HTML reporting was not compiled into this binary.");
+#endif
+}
+
 bool write_cli_json_and_html(
     const CommonCLIOptions& opts,
     const std::string& json_str
@@ -339,7 +373,8 @@ bool write_cli_json_and_html(
 #ifdef HYPHY3_HAS_HTML_REPORT
     if (!opts.html_file.empty()) {
         try {
-            hyphy::report::write_html_report(opts.output_file, opts.html_file);
+            const std::string html = render_any_html_report(json_str, opts.output_file);
+            write_file_or_throw(opts.html_file, html);
             if (!opts.quiet) {
                 std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
                           << Console::brand(opts.html_file) << "\n\n";

@@ -2847,7 +2847,7 @@ private:
                     p_bridges_ptr = &P_bridges;
                 }
 
-                const int gtr_threads = forecast_omp_threads(nuc.num_patterns, 32, 8);
+                [[maybe_unused]] const int gtr_threads = forecast_omp_threads(nuc.num_patterns, 32, 8);
                 std::vector<Scalar> pattern_ll(nuc.num_patterns, 0.0);
                 #pragma omp parallel num_threads(gtr_threads) if(nuc.num_patterns > 1 && gtr_threads > 1)
                 {

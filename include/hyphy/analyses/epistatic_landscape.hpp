@@ -1222,21 +1222,32 @@ public:
 
         std::vector<HyphAeonSiteEigen> eig_null(deduplicate_zero_w ? 1 : U);
         Eigen::Matrix<Scalar, 20, 1> zero_w = Eigen::Matrix<Scalar, 20, 1>::Zero();
+        std::vector<hyphy::core::SiteHyphAeonLinearSplit> splits(deduplicate_zero_w ? 1 : U);
+        if (deduplicate_zero_w) {
+            build_site_hyphaeon_linear_split(code_struct, qmut, zero_w, m_max, splits[0]);
+        } else {
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic) if(U >= 16)
+            #endif
+            for (int64_t ui = 0; ui < static_cast<int64_t>(U); ++ui) {
+                const size_t s = unique_rep[static_cast<size_t>(ui)];
+                build_site_hyphaeon_linear_split(
+                    code_struct, qmut, w_mat.row(static_cast<Eigen::Index>(s)), m_max, splits[static_cast<size_t>(ui)]
+                );
+            }
+        }
 
         for (Scalar om_val : OMEGA_GRID) {
             std::vector<HyphAeonSiteEigen> eigs(deduplicate_zero_w ? 1 : U);
             if (deduplicate_zero_w) {
-                build_hyphaeon_site_eigen(code_struct, qmut, zero_w, 1.0, om_val, m_max, eigs[0]);
+                splits[0].decompose_for_omega(om_val, eigs[0]);
                 if (std::abs(om_val - 1.0) < 1e-12) eig_null[0] = eigs[0];
             } else {
                 #ifdef _OPENMP
                 #pragma omp parallel for schedule(dynamic) if(U >= 16)
                 #endif
                 for (int64_t ui = 0; ui < static_cast<int64_t>(U); ++ui) {
-                    const size_t s = unique_rep[static_cast<size_t>(ui)];
-                    build_hyphaeon_site_eigen(
-                        code_struct, qmut, w_mat.row(static_cast<Eigen::Index>(s)), 1.0, om_val, m_max, eigs[static_cast<size_t>(ui)]
-                    );
+                    splits[static_cast<size_t>(ui)].decompose_for_omega(om_val, eigs[static_cast<size_t>(ui)]);
                 }
                 if (std::abs(om_val - 1.0) < 1e-12) eig_null = eigs;
             }
@@ -1298,11 +1309,8 @@ public:
             Scalar om = best_om_alt[u];
             Scalar lla = best_ll_alt[u];
             HyphAeonSiteEigen eg_a;
-            auto get_w = [&]() {
-                return deduplicate_zero_w ? zero_w : Eigen::Matrix<Scalar, 20, 1>(w_mat.row(static_cast<Eigen::Index>(s)).transpose());
-            };
-            const auto ws = get_w();
-            build_hyphaeon_site_eigen(code_struct, qmut, ws, 1.0, om, m_max, eg_a);
+            const hyphy::core::SiteHyphAeonLinearSplit& sp_u = deduplicate_zero_w ? splits[0] : splits[u];
+            sp_u.decompose_for_omega(om, eg_a);
             for (Scalar mult : {Scalar(1.35), Scalar(1.15), Scalar(1.06)}) {
                 for (Scalar cand : {
                     std::clamp<Scalar>(aa / mult, 3.35e-4, 54.5),
@@ -1317,7 +1325,7 @@ public:
                 for (Scalar fac : {Scalar(1.0) / mult, mult}) {
                     Scalar cand_om = std::clamp<Scalar>(om * fac, 3.35e-4, 54.5);
                     HyphAeonSiteEigen eg_c;
-                    build_hyphaeon_site_eigen(code_struct, qmut, ws, 1.0, cand_om, m_max, eg_c);
+                    sp_u.decompose_for_omega(cand_om, eg_c);
                     Scalar ll = epistatic_detail::eval_site_felsenstein_f64(bundle, s, eg_c, c_tree * aa);
                     if (ll > lla) {
                         lla = ll;
@@ -2535,9 +2543,19 @@ public:
                 const Scalar om = std::exp(xo);
 
                 std::vector<Scalar> oms(L, om);
-                auto eigs0 = epistatic_detail::build_all_site_eigs(
-                    code_struct, qmut, beta * land.w_esm, ones_L, oms, land.m_max
-                );
+                std::vector<hyphy::core::SiteHyphAeonLinearSplit> splits0(L);
+                std::vector<HyphAeonSiteEigen> eigs0(L);
+                const auto w_scaled = (beta * land.w_esm).eval();
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) if(L >= 16)
+                #endif
+                for (int64_t ii = 0; ii < static_cast<int64_t>(L); ++ii) {
+                    const size_t s = static_cast<size_t>(ii);
+                    build_site_hyphaeon_linear_split(
+                        code_struct, qmut, w_scaled.row(static_cast<Eigen::Index>(s)), land.m_max, splits0[s]
+                    );
+                    splits0[s].decompose_for_omega(om, eigs0[s]);
+                }
                 Scalar s0 = epistatic_detail::sum_site_lls(
                     epistatic_detail::eval_all_site_lls_given_eigs(bundle, eigs0, c)
                 );
@@ -2576,13 +2594,18 @@ public:
                 }
                 grad(1) = fwd_b ? ((f_b - f0) / eps_fd) : ((f0 - f_b) / eps_fd);
 
-                // Forward (or backward at ub) FD on log omega
+                // Forward (or backward at ub) FD on log omega reusing splits0
                 bool fwd_o = (xo + eps_fd <= ub(2));
                 Scalar xo_p = fwd_o ? (xo + eps_fd) : (xo - eps_fd);
-                std::vector<Scalar> oms_p(L, std::exp(xo_p));
-                auto eigs_o = epistatic_detail::build_all_site_eigs(
-                    code_struct, qmut, beta * land.w_esm, ones_L, oms_p, land.m_max
-                );
+                const Scalar om_p = std::exp(xo_p);
+                std::vector<HyphAeonSiteEigen> eigs_o(L);
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) if(L >= 16)
+                #endif
+                for (int64_t ii = 0; ii < static_cast<int64_t>(L); ++ii) {
+                    const size_t s = static_cast<size_t>(ii);
+                    splits0[s].decompose_for_omega(om_p, eigs_o[s]);
+                }
                 Scalar s_o = epistatic_detail::sum_site_lls(
                     epistatic_detail::eval_all_site_lls_given_eigs(bundle, eigs_o, c)
                 );
@@ -4512,6 +4535,7 @@ public:
                     case '<': out += "&lt;"; break;
                     case '>': out += "&gt;"; break;
                     case '"': out += "&quot;"; break;
+                    case '\'': out += "&#39;"; break;
                     default: out += c; break;
                 }
             }
@@ -4551,22 +4575,23 @@ public:
              << "<script>const DATA=" << safe_json << ";\n"
              << "(function(){\n"
              << "const fmt=(x,d=3)=>(x===null||x===undefined||Number.isNaN(Number(x)))?'n/a':Number(x).toFixed(d);\n"
+             << "const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');\n"
              << "const inp=DATA.input||{}, inv=DATA.sparsej_invariants||{}, hs=DATA.hobolth_stone_diagnostic||{};\n"
              << "const kpis=[['Codons (L)',inp.num_sites],['Taxa (N)',inp.num_taxa],['Observed Codons',inp.n_observed_codons],"
              << "['Active Edges',inv.n_active_undir_edges],['DB 61^L Max Err',inv.db_61L_max_error!==undefined?Number(inv.db_61L_max_error).toExponential(2):'n/a'],"
              << "['Hobolth-Stone dLL (nats)',hs.hobolth_stone_delta_nats!==undefined?fmt(hs.hobolth_stone_delta_nats,2):'n/a']];\n"
-             << "document.getElementById('kpis').innerHTML=kpis.map(([k,v])=>`<div class='kpi'><div class='k'>${k}</div><div class='v'>${v}</div></div>`).join('');\n"
+             << "document.getElementById('kpis').innerHTML=kpis.map(([k,v])=>`<div class='kpi'><div class='k'>${esc(k)}</div><div class='v'>${esc(v)}</div></div>`).join('');\n"
              << "const rungs=(DATA.fits||{}).ladder_rungs||{};\n"
              << "const rkeys=Object.keys(rungs);\n"
              << "document.getElementById('ladder').innerHTML='<table><thead><tr><th>Rung</th><th>k</th><th>Status</th><th>LogL</th><th>AIC</th><th>BIC</th><th>Details</th></tr></thead><tbody>'+"
              << "rkeys.map(k=>{const r=rungs[k];const det=r.c_tree!==undefined?`c=${fmt(r.c_tree,4)}`:(r.hobolth_stone_delta_nats!==undefined&&r.hobolth_stone_delta_nats!==null?`dHS=${fmt(r.hobolth_stone_delta_nats,2)}, ESS=${fmt(r.hobolth_stone_mean_ESS,1)}`:'-');"
-             << "return `<tr><td><b>${k}</b></td><td>${r.n_params}</td><td>${r.fit_status||'-'}</td><td>${fmt(r.tree_total_ll,3)}</td><td>${fmt(r.aic,2)}</td><td>${fmt(r.bic,2)}</td><td>${det}</td></tr>`;}).join('')+'</tbody></table>';\n"
+             << "return `<tr><td><b>${esc(k)}</b></td><td>${esc(r.n_params)}</td><td>${esc(r.fit_status||'-')}</td><td>${fmt(r.tree_total_ll,3)}</td><td>${fmt(r.aic,2)}</td><td>${fmt(r.bic,2)}</td><td>${esc(det)}</td></tr>`;}).join('')+'</tbody></table>';\n"
              << "const prs=(DATA.epistatic_pairs||[]).slice(0,50);\n"
              << "document.getElementById('pairs').innerHTML='<table><thead><tr><th>#</th><th>Sites (1b)</th><th>Ref AA</th><th>||J||_F</th><th>J_ref</th><th>ESM2</th><th>Co-mut / Tot</th><th>Fisher p</th><th>Favorable</th></tr></thead><tbody>'+"
-             << "prs.map(p=>`<tr><td>${p.rank}</td><td>${p.codon_i_1based}:${p.codon_j_1based}</td><td>${p.ref_aa_i}${p.ref_aa_j}</td><td>${fmt(p.J_frobenius,4)}</td><td>${fmt(p.J_ref_pair,4)}</td><td>${fmt(p.esm2_contact_prob,3)}</td><td>${p.n_same_branch_co_mut}/${p.n_branches_total}</td><td>${Number(p.branch_co_mut_fisher_p).toExponential(2)}</td><td>${p.top_favorable_pairs||'-'}</td></tr>`).join('')+'</tbody></table>';\n"
+             << "prs.map(p=>`<tr><td>${esc(p.rank)}</td><td>${esc(p.codon_i_1based)}:${esc(p.codon_j_1based)}</td><td>${esc(p.ref_aa_i)}${esc(p.ref_aa_j)}</td><td>${fmt(p.J_frobenius,4)}</td><td>${fmt(p.J_ref_pair,4)}</td><td>${fmt(p.esm2_contact_prob,3)}</td><td>${esc(p.n_same_branch_co_mut)}/${esc(p.n_branches_total)}</td><td>${Number(p.branch_co_mut_fisher_p).toExponential(2)}</td><td>${esc(p.top_favorable_pairs||'-')}</td></tr>`).join('')+'</tbody></table>';\n"
              << "const vs=DATA.scored_variants||[]; if(vs.length>0){document.getElementById('variants-card').style.display='block';"
              << "document.getElementById('variants').innerHTML='<table><thead><tr><th>Mutation</th><th>Depth</th><th>dE Rung3</th><th>dE Rung4</th><th>Sum Singles</th><th>ddE Epistasis</th><th>Damage</th></tr></thead><tbody>'+"
-             << "vs.map(v=>`<tr><td><b>${v.mutation}</b></td><td>${v.depth}</td><td>${fmt(v.delta_E_rung3,4)}</td><td>${fmt(v.delta_E_rung4_sparsej,4)}</td><td>${fmt(v.sum_single_delta_E_rung4,4)}</td><td>${fmt(v.epistatic_ddE_rung4,4)}</td><td>${fmt(v.predicted_damage_score,4)}</td></tr>`).join('')+'</tbody></table>';}\n"
+             << "vs.map(v=>`<tr><td><b>${esc(v.mutation)}</b></td><td>${esc(v.depth)}</td><td>${fmt(v.delta_E_rung3,4)}</td><td>${fmt(v.delta_E_rung4_sparsej,4)}</td><td>${fmt(v.sum_single_delta_E_rung4,4)}</td><td>${fmt(v.epistatic_ddE_rung4,4)}</td><td>${fmt(v.predicted_damage_score,4)}</td></tr>`).join('')+'</tbody></table>';}\n"
              << "})();\n</script></body></html>\n";
         return html.str();
     }

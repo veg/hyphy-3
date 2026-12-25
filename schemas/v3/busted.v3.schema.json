@@ -23,7 +23,7 @@
       "type": "object",
       "required": ["id", "name", "version", "category", "description"],
       "properties": {
-        "id": { "type": "string", "enum": ["busted"] },
+        "id": { "type": "string", "enum": ["busted", "busted-ph"] },
         "name": { "type": "string" },
         "version": { "type": "string" },
         "category": { "type": "string" },
@@ -133,6 +133,13 @@
         }
       }
     },
+    "status": { "type": "string", "enum": ["completed", "failed"] },
+    "error": { "type": "string" },
+    "auto_model_selection": { "type": "object" },
+    "error_sink_diagnostics": { "type": "object" },
+    "mss_rates": { "type": "object" },
+    "branch_site_posteriors": { "type": "object" },
+    "multiple_hit_branch_evidence_ratios": { "type": "object" },
     "hierarchical": { "type": "object" },
     "components": { "type": "array" }
   }

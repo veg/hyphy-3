@@ -30,6 +30,14 @@ constexpr int32_t INVALID_INDEX = -1;
 constexpr size_t NUM_NUCLEOTIDES = 4;
 constexpr size_t NUM_SENSE_CODONS = 61;
 
+// Exact IEEE-754 power-of-two Felsenstein pruning underflow rescaling constants.
+// Using 2^128 avoids decimal mantissa rounding and prevents (10^150)^3 overflow on
+// high-degree polytomies and Wheatstone bridges.
+inline constexpr double kLikelihoodScalerThresh = 0x1.0p-128; // 2^-128 (~2.938735877e-39)
+inline constexpr double kLikelihoodScalerUp     = 0x1.0p+128; // 2^+128 (~3.402823669e+38)
+inline constexpr double kLikelihoodScalerDown   = 0x1.0p-128; // 2^-128
+inline constexpr double kLikelihoodLogScaler    = 128.0 * 0.6931471805599453094172321214581766; // ln(2^128)
+
 // Standard Nucleotide Indices: A=0, C=1, G=2, T=3
 inline constexpr int8_t char_to_nuc(char c) {
     switch (c) {

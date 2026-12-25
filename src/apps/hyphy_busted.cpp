@@ -136,6 +136,18 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
                 "--rates", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--srv") {
             settings.srv = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                std::string sv = argv[i + 1];
+                std::transform(sv.begin(), sv.end(), sv.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (sv == "yes" || sv == "true" || sv == "1") {
+                    settings.srv = true;
+                    ++i;
+                } else if (sv == "no" || sv == "false" || sv == "0") {
+                    settings.srv = false;
+                    ++i;
+                }
+            }
         } else if (arg == "--no-srv") {
             settings.srv = false;
         } else if (arg == "--syn-rates" && i + 1 < argc) {
@@ -194,7 +206,8 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
     finalize_common_cli_options(
         cli, invoked_as_esm ? ".ESM_BUSTED.json" : (settings.phenotype_mode ? ".BUSTED-PH.json" : ".BUSTED.json")
     );
-    print_banner(settings.phenotype_mode, invoked_as_esm || cli.use_esm);
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_banner(settings.phenotype_mode, invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();

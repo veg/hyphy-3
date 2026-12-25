@@ -92,14 +92,28 @@ foreach(needle "<!DOCTYPE html>" "WALRUS" "characterize")
     endif()
 endforeach()
 
-# 9. Analyses without a viewer are refused with a clear error rather than mis-rendered
-file(WRITE "${WORK_DIR}/busted.json" "{\"analysis\": {\"id\": \"busted\"}}")
-execute_process(COMMAND "${HYPHY3}" report busted.json --html busted.html WORKING_DIRECTORY "${WORK_DIR}"
+# 9. Standalone summary reports render for methods without a bespoke hyphy-eye element
+file(WRITE "${WORK_DIR}/busted.json" "{\"analysis\": {\"id\": \"busted\"}, \"statistical_tests\": {\"gene_level\": {\"statistic_value\": 4.2, \"p_value\": 0.04}}}")
+run("${HYPHY3}" report busted.json --html busted.html)
+if(NOT EXISTS "${WORK_DIR}/busted.html")
+    message(FATAL_ERROR "BUSTED standalone HTML report not written: ${WORK_DIR}/busted.html")
+endif()
+file(READ "${WORK_DIR}/busted.html" busted_html)
+foreach(needle "<!DOCTYPE html>" "BUSTED" "const payload = {")
+    string(FIND "${busted_html}" "${needle}" bpos)
+    if(bpos EQUAL -1)
+        message(FATAL_ERROR "busted.html is missing '${needle}'")
+    endif()
+endforeach()
+
+# 10. Analyses without any viewer or summary renderer are refused with a clear error
+file(WRITE "${WORK_DIR}/bgm.json" "{\"analysis\": {\"id\": \"bgm\"}}")
+execute_process(COMMAND "${HYPHY3}" report bgm.json --html bgm.html WORKING_DIRECTORY "${WORK_DIR}"
                 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)
-if(rc EQUAL 0 OR EXISTS "${WORK_DIR}/busted.html")
+if(rc EQUAL 0 OR EXISTS "${WORK_DIR}/bgm.html")
     message(FATAL_ERROR "hyphy3 report should refuse results without a viewer")
 endif()
-string(FIND "${err}" "no HTML viewer for 'busted'" pos)
+string(FIND "${err}" "no HTML viewer for 'bgm'" pos)
 if(pos EQUAL -1)
     message(FATAL_ERROR "Unexpected refusal message: ${err}")
 endif()

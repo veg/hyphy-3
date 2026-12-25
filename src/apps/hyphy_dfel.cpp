@@ -138,7 +138,8 @@ int run_dfel(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".dFEL.json");
-    print_dfel_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_dfel_banner();
 
     auto start_time = std::chrono::high_resolution_clock::now();
 

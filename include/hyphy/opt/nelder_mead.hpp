@@ -150,6 +150,7 @@ public:
         const Scalar sigma = 0.5; // shrink
 
         int iters_done = 0;
+        int flat_f_streak = 0;
         bool converged = false;
         for (int iter = 0; iter < max_iter; ++iter) {
             iters_done = iter + 1;
@@ -158,11 +159,21 @@ public:
                 return p1.f < p2.f;
             });
 
-            if (std::abs(s[2].f - s[0].f) < tol &&
-                std::abs(s[2].a - s[0].a) < tol &&
-                std::abs(s[2].b - s[0].b) < tol) {
+            const Scalar f_span = std::abs(s[2].f - s[0].f);
+            const Scalar rel_a_diff = std::abs(s[2].a - s[0].a) / std::max<Scalar>(Scalar(1.0), std::abs(s[0].a));
+            const Scalar rel_b_diff = std::abs(s[2].b - s[0].b) / std::max<Scalar>(Scalar(1.0), std::abs(s[0].b));
+            if (f_span < tol && rel_a_diff < tol && rel_b_diff < tol) {
                 converged = true;
                 break;
+            }
+            const Scalar flat_tol = std::min<Scalar>(Scalar(1e-7), Scalar(0.01) * tol);
+            if (std::isfinite(s[0].f) && s[0].f < Scalar(1e19) && f_span <= flat_tol) {
+                if (++flat_f_streak >= 16) {
+                    converged = true;
+                    break;
+                }
+            } else {
+                flat_f_streak = 0;
             }
 
             // Centroid of s[0] and s[1]
@@ -269,6 +280,7 @@ public:
         const Scalar sigma = 0.5; // shrink
 
         int iters_done = 0;
+        int flat_f_streak = 0;
         bool converged = false;
         for (int iter = 0; iter < max_iter; ++iter) {
             iters_done = iter + 1;
@@ -277,14 +289,27 @@ public:
                 return p1.f < p2.f;
             });
 
-            // Convergence check
-            Scalar max_x_diff = 0.0;
+            // Convergence check (relative-scaled coordinates + flat-ridge plateau termination)
+            const Scalar f_span = std::abs(s[Dim].f - s[0].f);
+            Scalar rel_x_diff = 0.0;
             for (size_t d = 0; d < Dim; ++d) {
-                max_x_diff = std::max(max_x_diff, std::abs(s[Dim].x[d] - s[0].x[d]));
+                rel_x_diff = std::max(
+                    rel_x_diff,
+                    std::abs(s[Dim].x[d] - s[0].x[d]) / std::max<Scalar>(Scalar(1.0), std::abs(s[0].x[d]))
+                );
             }
-            if (std::abs(s[Dim].f - s[0].f) < tol && max_x_diff < tol) {
+            if (f_span < tol && rel_x_diff < tol) {
                 converged = true;
                 break;
+            }
+            const Scalar flat_tol = std::min<Scalar>(Scalar(1e-7), Scalar(0.01) * tol);
+            if (std::isfinite(s[0].f) && s[0].f < Scalar(1e19) && f_span <= flat_tol) {
+                if (++flat_f_streak >= static_cast<int>(4 * Dim + 8)) {
+                    converged = true;
+                    break;
+                }
+            } else {
+                flat_f_streak = 0;
             }
 
             // Centroid of best Dim vertices
@@ -418,6 +443,7 @@ public:
         const Scalar sigma = 0.5; // shrink
 
         int iters_done = 0;
+        int flat_f_streak = 0;
         bool converged = false;
         for (int iter = 0; iter < max_iter; ++iter) {
             iters_done = iter + 1;
@@ -425,13 +451,26 @@ public:
                 return p1.f < p2.f;
             });
 
-            Scalar max_x_diff = 0.0;
+            const Scalar f_span = std::abs(s[dim].f - s[0].f);
+            Scalar rel_x_diff = 0.0;
             for (size_t d = 0; d < dim; ++d) {
-                max_x_diff = std::max(max_x_diff, std::abs(s[dim].x[d] - s[0].x[d]));
+                rel_x_diff = std::max(
+                    rel_x_diff,
+                    std::abs(s[dim].x[d] - s[0].x[d]) / std::max<Scalar>(Scalar(1.0), std::abs(s[0].x[d]))
+                );
             }
-            if (std::abs(s[dim].f - s[0].f) < tol && max_x_diff < tol) {
+            if (f_span < tol && rel_x_diff < tol) {
                 converged = true;
                 break;
+            }
+            const Scalar flat_tol = std::min<Scalar>(Scalar(1e-7), Scalar(0.01) * tol);
+            if (std::isfinite(s[0].f) && s[0].f < Scalar(1e19) && f_span <= flat_tol) {
+                if (++flat_f_streak >= static_cast<int>(4 * dim + 8)) {
+                    converged = true;
+                    break;
+                }
+            } else {
+                flat_f_streak = 0;
             }
 
             std::vector<Scalar> centroid(dim, 0.0);

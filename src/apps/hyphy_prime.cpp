@@ -160,7 +160,8 @@ int run_prime(int argc, char* argv[]) {
     }
 
     finalize_common_cli_options(cli, ".PRIME.json");
-    print_prime_banner();
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_prime_banner();
 
     PRIMESettings settings;
     settings.property_set = property_set;

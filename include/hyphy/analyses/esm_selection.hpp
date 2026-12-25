@@ -198,19 +198,24 @@ struct ESMContrastFelResult {
 
 namespace esm_internal {
 
+inline int32_t bridge_branch_node_id(const WheatstoneBridge& wb) {
+    return (wb.bridge_node_id >= 0 && wb.bridge_node_id != wb.hub_node_id)
+        ? wb.bridge_node_id : wb.hub_node_id;
+}
+
 struct SiteLinearSplit {
     Vector61Codon pi_site;
     Vector61Codon sqrt_pi;
     Vector61Codon inv_sqrt_pi;
-    Matrix61Codon::Base S_syn;
-    Matrix61Codon::Base S_nonsyn;
+    Eigen::MatrixXd S_syn;
+    Eigen::MatrixXd S_nonsyn;
     bool reversible = true;
     Matrix61Codon P_syn;
     Matrix61Codon P_nonsyn;
 
     void decompose_for_omega(Scalar omega, ExpCMSiteEigen& out_eigen, Scalar alpha_scale = 1.0) const {
         if (reversible) {
-            Matrix61Codon::Base S_mat = alpha_scale * (S_syn + omega * S_nonsyn);
+            Eigen::MatrixXd S_mat = alpha_scale * (S_syn + omega * S_nonsyn);
             out_eigen.decompose_symmetric(S_mat, pi_site, sqrt_pi, inv_sqrt_pi);
         } else {
             Matrix61Codon P_mat = alpha_scale * (P_syn + omega * P_nonsyn);
@@ -288,8 +293,8 @@ inline void build_site_linear_split(
     }
     out.reversible = (q0_asym <= Scalar(1e-7) * q0_max);
 
-    out.S_syn = Matrix61Codon::Base::Zero(N, N);
-    out.S_nonsyn = Matrix61Codon::Base::Zero(N, N);
+    out.S_syn = Eigen::MatrixXd::Zero(N, N);
+    out.S_nonsyn = Eigen::MatrixXd::Zero(N, N);
     Vector61Codon diag_syn = Vector61Codon::Zero(N);
     Vector61Codon diag_non = Vector61Codon::Zero(N);
     if (!out.reversible) {
@@ -946,6 +951,7 @@ public:
 
             // Precompute neutral (beta=0) branch transition matrices once if branch-subset branch-site mode
             std::vector<Matrix> P_bg_neut, P_fg_neut;
+            std::vector<std::array<Matrix, 3>> P_bridges_fg_neut;
             if (!all_branches_tested && is_escape) {
                 ExpCMSiteEigen eig_b0_w1;
                 neutral_split_.decompose_for_omega(1.0, eig_b0_w1, 1.0);
@@ -958,6 +964,17 @@ public:
                             eig_b0_w3.transition_matrix_into(node.branch_length, P_fg_neut[node.id]);
                         } else {
                             P_fg_neut[node.id] = P_bg_neut[node.id];
+                        }
+                    }
+                }
+                if (!tree.bridges.empty()) {
+                    P_bridges_fg_neut.resize(tree.bridges.size());
+                    for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                        int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                        bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
+                        const ExpCMSiteEigen& br_eig = is_sel ? eig_b0_w3 : eig_b0_w1;
+                        for (int ri = 0; ri < 3; ++ri) {
+                            P_bridges_fg_neut[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
                         }
                     }
                 }
@@ -1002,18 +1019,9 @@ public:
                             );
                         } else {
                             pi_dyn = eig_b0_w3.pi;
-                            if (!tree.bridges.empty()) {
-                                ExpCMSiteEigen eig_b0_w1;
-                                neutral_split_.decompose_for_omega(1.0, eig_b0_w1, 1.0);
-                                for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
-                                    for (int ri = 0; ri < 3; ++ri) {
-                                        P_bridges_custom[bi][ri] = eig_b0_w1.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
-                                    }
-                                }
-                            }
                             out_class_lls[s][3] = esm_internal::eval_pattern_custom_matrices(
                                 tree, pat, leaf_to_taxon_, P_fg_neut, pi_dyn, N, ws,
-                                tree.bridges.empty() ? nullptr : &P_bridges_custom
+                                tree.bridges.empty() ? nullptr : &P_bridges_fg_neut
                             );
                         }
                     } else {
@@ -1036,8 +1044,11 @@ public:
                             }
                             pi_dyn = site_eig.pi;
                             for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                                int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                                bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
+                                const ExpCMSiteEigen& br_eig = is_sel ? eig_fg : site_eig;
                                 for (int ri = 0; ri < 3; ++ri) {
-                                    P_bridges_custom[bi][ri] = site_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
+                                    P_bridges_custom[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
                                 }
                             }
                             out_class_lls[s][3] = esm_internal::eval_pattern_custom_matrices(
@@ -1382,8 +1393,11 @@ public:
                     }
                     pi_dyn = eig_test.pi;
                     for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                        int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                        bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
+                        const ExpCMSiteEigen& br_eig = is_sel ? eig_test : eig_bg;
                         for (int ri = 0; ri < 3; ++ri) {
-                            P_bridges[bi][ri] = eig_bg.transition_matrix(tree.bridges[bi].branch_lengths[ri] * alpha);
+                            P_bridges[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri] * alpha);
                         }
                     }
                     return esm_internal::eval_pattern_custom_matrices(
@@ -1549,6 +1563,10 @@ public:
             std::vector<std::array<Matrix, 3>> P_bridges(tree.bridges.size());
             Vector pi_dyn(N);
             Vector D_leaf(N), PD_m(N), PD_p(N);
+            std::vector<Vector> spec_node_L(num_nodes, Vector::Zero(N));
+            std::vector<double> spec_node_scale(num_nodes, 0.0);
+            std::vector<int8_t> spec_exact_st(num_nodes, -1);
+            Vector spec_msg(N), spec_tmp(N), spec_out_m(N), spec_out_p(N);
 
             #ifdef _OPENMP
             #pragma omp for schedule(dynamic, 2)
@@ -1573,15 +1591,42 @@ public:
                 const auto& split = baseline_splits_[s];
 
                 // Helper: evaluate Matched-Landscape 2-class branch-site mixture
+                Scalar cached_wm = -1.0, cached_wp = -1.0;
+                bool has_eig_m = false, has_eig_p = false;
                 auto eval_meme = [&](Scalar alpha, Scalar w_m, Scalar p_p, Scalar w_p, bool keep_P_mats) -> Scalar {
-                    split.decompose_for_omega(w_m, eig_m, 1.0);
-                    split.decompose_for_omega(w_p, eig_p, 1.0);
+                    if (!has_eig_m || std::abs(w_m - cached_wm) > 1e-12) {
+                        split.decompose_for_omega(w_m, eig_m, 1.0);
+                        cached_wm = w_m;
+                        has_eig_m = true;
+                    }
+                    const bool need_p = (!tree.bridges.empty() ? (p_p > 0.0) : (p_p > 1e-8)) && std::abs(w_p - w_m) > 1e-8;
+                    if (need_p && (!has_eig_p || std::abs(w_p - cached_wp) > 1e-12)) {
+                        split.decompose_for_omega(w_p, eig_p, 1.0);
+                        cached_wp = w_p;
+                        has_eig_p = true;
+                    }
                     const Scalar p_m = 1.0 - p_p;
+                    if (tree.bridges.empty() && !keep_P_mats && eig_m.is_reversible && (!need_p || eig_p.is_reversible)) {
+                        auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
+                            const Scalar tb = tree.nodes[static_cast<size_t>(cid)].branch_length * alpha;
+                            if (br_sel.is_selected[static_cast<size_t>(cid)] && need_p) {
+                                eig_m.apply_transition_to_vec(tb, v, leaf_st, spec_tmp, spec_out_m, 0.0);
+                                eig_p.apply_transition_to_vec(tb, v, leaf_st, spec_tmp, spec_out_p, 0.0);
+                                out.noalias() = p_m * spec_out_m + p_p * spec_out_p;
+                            } else {
+                                eig_m.apply_transition_to_vec(tb, v, leaf_st, spec_tmp, out, 0.0);
+                            }
+                        };
+                        return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
+                            tree, pat, leaf_to_taxon_, eig_m.pi, apply_br,
+                            spec_node_L, spec_node_scale, spec_exact_st, spec_msg
+                        );
+                    }
                     for (const auto& node : tree.nodes) {
                         if (node.id != tree.root_id) {
                             Scalar tb = node.branch_length * alpha;
                             eig_m.transition_matrix_into(tb, P_m[node.id]);
-                            if (br_sel.is_selected[node.id] && p_p > 1e-8 && std::abs(w_p - w_m) > 1e-8) {
+                            if (br_sel.is_selected[node.id] && need_p) {
                                 eig_p.transition_matrix_into(tb, P_p[node.id]);
                                 P_mix[node.id].noalias() = p_m * P_m[node.id] + p_p * P_p[node.id];
                             } else {
@@ -1592,9 +1637,15 @@ public:
                     }
                     pi_dyn = eig_m.pi;
                     for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                        int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                        bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
                         for (int ri = 0; ri < 3; ++ri) {
                             Scalar tb = tree.bridges[bi].branch_lengths[ri] * alpha;
-                            eig_m.transition_matrix_into(tb, P_bridges[bi][ri]);
+                            if (is_sel && need_p) {
+                                P_bridges[bi][ri].noalias() = p_m * eig_m.transition_matrix(tb) + p_p * eig_p.transition_matrix(tb);
+                            } else {
+                                eig_m.transition_matrix_into(tb, P_bridges[bi][ri]);
+                            }
                         }
                     }
                     return esm_internal::eval_pattern_custom_matrices(
@@ -1611,29 +1662,22 @@ public:
                 Scalar best_a0 = a_init, best_w0 = w0_init;
                 Scalar best_ll0 = eval_meme(best_a0, best_w0, 0.0, 1.0, false);
 
-                auto opt_h0_res = NelderMead2D::minimize(
-                    [&](Scalar la, Scalar lw0) -> Scalar {
-                        Scalar a = std::exp(la);
-                        Scalar wm = std::exp(lw0);
-                        Scalar ll = eval_meme(a, wm, 0.0, 1.0, false);
-                        return -ll;
+                std::array<Scalar, 2> x0_h0 = {
+                    std::log(std::clamp<Scalar>(a_init, 0.005, 30.0)),
+                    std::log(std::clamp<Scalar>(w0_init, 0.005, 1.0))
+                };
+                std::array<Scalar, 2> lb_h0 = {std::log(0.005), std::log(0.005)};
+                std::array<Scalar, 2> ub_h0 = {std::log(30.0), Scalar(0.0)};
+                auto opt_h0_res = NelderMeadND<2>::minimize(
+                    [&](const std::array<Scalar, 2>& v) -> Scalar {
+                        return -eval_meme(std::exp(v[0]), std::exp(v[1]), 0.0, 1.0, false);
                     },
-                    std::log(a_init), std::log(w0_init),
-                    std::log(0.005), std::log(30.0),
-                    1e-4, 35
+                    x0_h0, lb_h0, ub_h0, 1e-4, 40
                 );
-                if (opt_h0_res.b > std::log(1.0)) {
-                    // Enforce w_minus <= 1.0 cleanly via Brent on bounded range
-                    Brent1D::minimize([&](Scalar lw) {
-                        Scalar wm = std::exp(lw);
-                        Scalar ll = eval_meme(std::exp(opt_h0_res.a), wm, 0.0, 1.0, false);
-                        if (ll > best_ll0) { best_ll0 = ll; best_w0 = wm; best_a0 = std::exp(opt_h0_res.a); }
-                        return -ll;
-                    }, std::log(0.005), std::log(0.5), std::log(1.0), 1e-3, 12);
-                } else if (-opt_h0_res.f > best_ll0) {
+                if (-opt_h0_res.f > best_ll0) {
                     best_ll0 = -opt_h0_res.f;
-                    best_a0 = std::exp(opt_h0_res.a);
-                    best_w0 = std::exp(opt_h0_res.b);
+                    best_a0 = std::exp(opt_h0_res.x[0]);
+                    best_w0 = std::exp(opt_h0_res.x[1]);
                 }
 
                 // H1 candidate screen (w_-, w_+, p_+) at alpha = best_a0
@@ -1759,12 +1803,14 @@ public:
         const auto& topo = ExpCMCodeStructure::get(*gcode_);
         const int N = topo.N;
 
-        size_t n_test = 0, n_ref = 0;
+        size_t n_test = 0, n_ref = 0, n_uncl = 0;
         for (const auto& node : tree.nodes) {
             if (node.id == tree.root_id || node.parent_id == INVALID_INDEX) continue;
             if (static_cast<size_t>(node.id) < is_test_branch.size() && is_test_branch[node.id]) n_test++;
             else if (static_cast<size_t>(node.id) < is_ref_branch.size() && is_ref_branch[node.id]) n_ref++;
+            else n_uncl++;
         }
+        const bool has_uncl = (n_uncl > 0);
         if (n_test == 0 || n_ref == 0) {
             throw std::invalid_argument("ESM-RELAX requires non-empty Test and Reference branch partitions");
         }
@@ -1781,6 +1827,7 @@ public:
                 std::clamp<Scalar>(std::pow(std::max<Scalar>(1e-4, omegas[2]), K), 1e-4, 100.0)
             };
             const bool k_is_one = (std::abs(K - 1.0) <= 1e-9);
+            const Scalar uncl_omega = std::clamp<Scalar>(baseline_.omega_0, 1e-3, 50.0);
 
             #ifdef _OPENMP
             #pragma omp parallel if(!omp_in_parallel() && L >= 16)
@@ -1789,7 +1836,7 @@ public:
                 LikelihoodEngine::ExpCMSiteEvalWorkspace ws;
                 ws.init(num_nodes, tree.bridges.size(), N);
                 esm_internal::SiteLinearSplit split_test;
-                ExpCMSiteEigen eig_ref, eig_tst;
+                ExpCMSiteEigen eig_ref, eig_tst, eig_uncl;
                 std::vector<Matrix> P_br(num_nodes, Matrix::Identity(N, N));
                 std::vector<std::array<Matrix, 3>> P_bridges(tree.bridges.size());
                 Vector pi_dyn(N);
@@ -1805,24 +1852,37 @@ public:
                             topo, q0_baseline_, prefs_, s, beta_t, settings_.delta_2h, split_test
                         );
                     }
+                    if (has_uncl) {
+                        baseline_splits_[s].decompose_for_omega(uncl_omega, eig_uncl, 1.0);
+                    }
                     for (size_t k = 0; k < 3; ++k) {
                         baseline_splits_[s].decompose_for_omega(omegas[k], eig_ref, 1.0);
-                        if (k_is_one) {
+                        if (k_is_one && !has_uncl) {
                             out_lls[s][k] = LikelihoodEngine::eval_expcm_pattern_from_eigen(
                                 tree, pat, leaf_to_taxon_, eig_ref, N, 1.0, ws
                             );
                         } else {
-                            split_test.decompose_for_omega(w_test[k], eig_tst, 1.0);
+                            if (!k_is_one) {
+                                split_test.decompose_for_omega(w_test[k], eig_tst, 1.0);
+                            }
                             for (const auto& node : tree.nodes) {
                                 if (node.id != tree.root_id) {
                                     bool is_t = (static_cast<size_t>(node.id) < is_test_branch.size() && is_test_branch[node.id]);
-                                    P_br[node.id] = (is_t ? eig_tst : eig_ref).transition_matrix(node.branch_length);
+                                    bool is_r = (static_cast<size_t>(node.id) < is_ref_branch.size() && is_ref_branch[node.id]);
+                                    const ExpCMSiteEigen& br_eig = is_t ? (k_is_one ? eig_ref : eig_tst)
+                                        : ((is_r || !has_uncl) ? eig_ref : eig_uncl);
+                                    P_br[node.id] = br_eig.transition_matrix(node.branch_length);
                                 }
                             }
                             pi_dyn = eig_ref.pi;
                             for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                                int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                                bool is_t = (bid >= 0 && static_cast<size_t>(bid) < is_test_branch.size() && is_test_branch[bid]);
+                                bool is_r = (bid >= 0 && static_cast<size_t>(bid) < is_ref_branch.size() && is_ref_branch[bid]);
+                                const ExpCMSiteEigen& br_eig = is_t ? (k_is_one ? eig_ref : eig_tst)
+                                    : ((is_r || !has_uncl) ? eig_ref : eig_uncl);
                                 for (int ri = 0; ri < 3; ++ri) {
-                                    P_bridges[bi][ri] = eig_ref.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
+                                    P_bridges[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
                                 }
                             }
                             out_lls[s][k] = esm_internal::eval_pattern_custom_matrices(
@@ -1920,6 +1980,32 @@ public:
             return -ll;
         }, std::log(0.05), std::log(std::clamp<Scalar>(best_k, 0.06, 15.0)), std::log(15.0), 1e-3, 14);
         (void)k_brent;
+
+        // Alternating H1 refinement of (alt_om, K) so branch-site omegas co-adapt with K != 1
+        if (std::abs(best_k - 1.0) > 1e-3) {
+            std::array<Scalar, 3> x0_alt = {std::log(alt_om[0]), std::log(alt_om[1]), std::log(alt_om[2])};
+            std::array<Scalar, 3> lb_alt = {std::log(1e-3), std::log(0.1), std::log(1.0)};
+            std::array<Scalar, 3> ub_alt = {std::log(0.95), std::log(1.0), std::log(25.0)};
+            auto nm_alt = NelderMeadND<3>::minimize([&](const std::array<Scalar, 3>& xv) {
+                std::array<Scalar, 3> cand_om = {std::exp(xv[0]), std::exp(xv[1]), std::exp(xv[2])};
+                std::array<Scalar, 3> cand_w = alt_w;
+                Scalar ll = fit_given_k(best_k, cand_om, cand_w);
+                if (ll > alt_ll) { alt_ll = ll; alt_om = cand_om; alt_w = cand_w; }
+                return -ll;
+            }, x0_alt, lb_alt, ub_alt, 1e-3, 14);
+            (void)nm_alt;
+
+            auto k_brent2 = Brent1D::minimize([&](Scalar lk) {
+                Scalar ck = std::exp(lk);
+                std::array<Scalar, 3> cw = alt_w;
+                Scalar ll = fit_given_k(ck, alt_om, cw);
+                if (ll > alt_ll) {
+                    alt_ll = ll; best_k = ck; alt_w = cw;
+                }
+                return -ll;
+            }, std::log(0.05), std::log(std::clamp<Scalar>(best_k, 0.06, 15.0)), std::log(15.0), 1e-3, 10);
+            (void)k_brent2;
+        }
 
         if (alt_ll < null_ll) { alt_ll = null_ll; best_k = 1.0; alt_w = ref_w; }
 
@@ -2019,8 +2105,11 @@ public:
                     }
                     pi_dyn = eig_bg.pi;
                     for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                        int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                        int g = (bid >= 0 && static_cast<size_t>(bid) < node_group.size()) ? node_group[bid] : -1;
+                        const ExpCMSiteEigen& br_eig = (g >= 0) ? group_eigs[static_cast<size_t>(g)] : eig_bg;
                         for (int ri = 0; ri < 3; ++ri) {
-                            P_bridges[bi][ri] = eig_bg.transition_matrix(tree.bridges[bi].branch_lengths[ri] * alpha);
+                            P_bridges[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri] * alpha);
                         }
                     }
                     return esm_internal::eval_pattern_custom_matrices(

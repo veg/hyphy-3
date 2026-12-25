@@ -984,9 +984,6 @@ public:
             }
             core::Alignment slice;
             slice.taxon_names = alignment.taxon_names;
-            slice.taxon_to_index = alignment.taxon_to_index;
-            slice.lower_taxon_to_index = alignment.lower_taxon_to_index;
-            slice.embedded_tree_newick = alignment.embedded_tree_newick;
             slice.code = alignment.code;
             slice.num_taxa = alignment.num_taxa;
             slice.num_nucleotides = end - start;
@@ -1341,20 +1338,29 @@ public:
             }
         };
 
-        // Master list of evaluated models: canonical key -> c-AIC
-        std::unordered_map<std::string, Scalar> master_list;
+        // Master list of evaluated models: sorted breakpoint vector -> c-AIC
+        struct BreakpointVecHash {
+            size_t operator()(const std::vector<size_t>& v) const noexcept {
+                uint64_t h = 1469598103934665603ULL;
+                for (size_t x : v) {
+                    h ^= static_cast<uint64_t>(x);
+                    h *= 1099511628211ULL;
+                }
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<std::vector<size_t>, Scalar, BreakpointVecHash> master_list;
         std::mutex master_mutex;
-        master_list[best_overall_model.to_key()] = result.baseline_aicc;
+        master_list[best_overall_model.breakpoints] = result.baseline_aicc;
 
         auto evaluate_candidate_model = [&](const std::vector<size_t>& bps, bool build_partitions = false) -> GARDModel {
             GARDModel model;
             model.breakpoints = bps;
             std::sort(model.breakpoints.begin(), model.breakpoints.end());
 
-            std::string key = model.to_key();
             if (!build_partitions) {
                 std::lock_guard<std::mutex> lock(master_mutex);
-                auto it = master_list.find(key);
+                auto it = master_list.find(model.breakpoints);
                 if (it != master_list.end()) {
                     model.aicc = it->second;
                     // If cached aicc already known, return stub model with aicc
@@ -1397,7 +1403,7 @@ public:
 
             {
                 std::lock_guard<std::mutex> lock(master_mutex);
-                master_list[key] = model.aicc;
+                master_list[model.breakpoints] = model.aicc;
             }
 
             return model;
@@ -1983,12 +1989,11 @@ public:
         std::unordered_map<size_t, Scalar> site_weights;
         Scalar total_aic_weight = 0.0;
 
-        for (const auto& [key, score] : master_list) {
+        for (const auto& [bps, score] : master_list) {
             if (std::isinf(score) || std::isnan(score)) continue;
             Scalar aicw = std::exp(-0.5 * (score - min_master_caic));
             if (aicw > 0.0) {
                 total_aic_weight += aicw;
-                std::vector<size_t> bps = GARDModel::parse_key(key);
                 for (size_t bp : bps) {
                     site_weights[bp] += aicw;
                 }

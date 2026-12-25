@@ -1333,6 +1333,8 @@ NB_MODULE(_hyphy3, m) {
         .def_rw("delta_2h", &ESMSelectionSettings::delta_2h)
         .def_rw("test_branches", &ESMSelectionSettings::test_branches)
         .def_rw("test_branch_regex", &ESMSelectionSettings::test_branch_regex)
+        .def_rw("reference_branches", &ESMSelectionSettings::reference_branches)
+        .def_rw("reference_branch_regex", &ESMSelectionSettings::reference_branch_regex)
         .def_rw("quiet", &ESMSelectionSettings::quiet);
 
     nb::class_<ESMBaselineFit>(m, "ESMBaselineFit")
@@ -1445,6 +1447,13 @@ NB_MODULE(_hyphy3, m) {
         .def(nb::init<Tree, Alignment, Preferences, ESMSelectionSettings>(),
              "tree"_a, "alignment"_a, "priors"_a, "settings"_a = ESMSelectionSettings{})
         .def("baseline", &ESMSelectionAnalyzer::baseline)
+        .def("set_precomputed_mg94", [](ESMSelectionAnalyzer& an, const Tree& tree, const MG94Parameters& params, Scalar log_likelihood) {
+            FitResult fr;
+            fr.tree = tree;
+            fr.params = params;
+            fr.log_likelihood = log_likelihood;
+            an.set_precomputed_mg94(fr);
+        }, "tree"_a, "params"_a, "log_likelihood"_a = 0.0)
         .def("fit_baseline", &ESMSelectionAnalyzer::fit_baseline, nb::call_guard<nb::gil_scoped_release>())
         .def("run_busted", &ESMSelectionAnalyzer::run_busted, "escape_mode"_a = true, nb::call_guard<nb::gil_scoped_release>())
         .def("run_fel", &ESMSelectionAnalyzer::run_fel, nb::call_guard<nb::gil_scoped_release>())
@@ -1454,15 +1463,28 @@ NB_MODULE(_hyphy3, m) {
         .def_static("busted_to_modern_json",
                     [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMBustedResult& r) {
                         return ESMSelectionAnalyzer::to_modern_json("esm_busted", t, a, b, s, Provenance{}, "", &r).dump(2);
-                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a)
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a,
+                    nb::call_guard<nb::gil_scoped_release>())
         .def_static("fel_to_modern_json",
                     [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMFelResult& r) {
                         return ESMSelectionAnalyzer::to_modern_json("esm_fel", t, a, b, s, Provenance{}, "", nullptr, &r).dump(2);
-                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a)
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a,
+                    nb::call_guard<nb::gil_scoped_release>())
         .def_static("meme_to_modern_json",
                     [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMMemeResult& r) {
                         return ESMSelectionAnalyzer::to_modern_json("esm_meme", t, a, b, s, Provenance{}, "", nullptr, nullptr, &r).dump(2);
-                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a,
+                    nb::call_guard<nb::gil_scoped_release>())
+        .def_static("relax_to_modern_json",
+                    [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMRelaxResult& r) {
+                        return ESMSelectionAnalyzer::to_modern_json("esm_relax", t, a, b, s, Provenance{}, "", nullptr, nullptr, nullptr, &r).dump(2);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a,
+                    nb::call_guard<nb::gil_scoped_release>())
+        .def_static("contrast_fel_to_modern_json",
+                    [](const Tree& t, const Alignment& a, const ESMBaselineFit& b, const ESMSelectionSettings& s, const ESMContrastFelResult& r) {
+                        return ESMSelectionAnalyzer::to_modern_json("esm_contrast_fel", t, a, b, s, Provenance{}, "", nullptr, nullptr, nullptr, nullptr, &r).dump(2);
+                    }, "tree"_a, "alignment"_a, "baseline"_a, "settings"_a, "result"_a,
+                    nb::call_guard<nb::gil_scoped_release>());
 
     // HyphAeon-Gen Epistatic Landscape (v0.4.0, v4 Sparse-J)
     nb::class_<LandscapeCalib>(m, "LandscapeCalib")
@@ -1754,7 +1776,7 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("clash_sites", &EpistaticASRResult::clash_sites)
         .def_ro("branch_orders", &EpistaticASRResult::branch_orders)
         .def_ro("orig_codon_pos_1based", &EpistaticASRResult::orig_codon_pos_1based)
-        .def("to_json_str", [](const EpistaticASRResult& r) { return r.to_json().dump(2); })
+        .def("to_json_str", [](const EpistaticASRResult& r) { return r.to_json().dump(2); }, nb::call_guard<nb::gil_scoped_release>())
         .def("to_fasta", static_cast<std::string (EpistaticASRResult::*)() const>(&EpistaticASRResult::to_fasta));
 
     nb::class_<EpistaticAnalysisResult>(m, "EpistaticAnalysisResult")
@@ -1946,7 +1968,7 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("null_controls", &CodeScanResult::null_controls)
         .def_ro("site_audits", &CodeScanResult::site_audits)
         .def_ro("terminal_boundary_audit", &CodeScanResult::terminal_boundary_audit)
-        .def("to_v3_json_str", [](const CodeScanResult& r) { return r.to_v3_json().dump(2); });
+        .def("to_v3_json_str", [](const CodeScanResult& r) { return r.to_v3_json().dump(2); }, nb::call_guard<nb::gil_scoped_release>());
 
     m.def("run_code_scan",
           [](const std::string& alignment_path, const Tree& tree, const CodeScanSettings& settings) {
@@ -2022,7 +2044,7 @@ NB_MODULE(_hyphy3, m) {
         .def_ro("frames_tested", &DualFrameResult::frames_tested)
         .def_ro("windows", &DualFrameResult::windows)
         .def_ro("runtime_seconds", &DualFrameResult::runtime_seconds)
-        .def("to_v3_json_str", [](const DualFrameResult& r) { return r.to_v3_json().dump(2); });
+        .def("to_v3_json_str", [](const DualFrameResult& r) { return r.to_v3_json().dump(2); }, nb::call_guard<nb::gil_scoped_release>());
 
     m.def("run_dual_frame",
           [](const Alignment& aln, const Tree& tree, const DualFrameSettings& settings) {

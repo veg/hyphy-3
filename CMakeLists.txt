@@ -1,12 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(hyphy3 VERSION 3.0.0 LANGUAGES CXX)
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR "In-source builds are not permitted. Please configure an out-of-source build directory (e.g. cmake -B build).")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Optimization flags
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -Wall -Wextra")
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the type of build." FORCE)
+endif()
+
+# Base warning flags (optimization level is applied per-config on hyphy3_core below)
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 
 # Build-speed options -----------------------------------------------------------
 # All targets share the same large header stack (nlohmann/json, Eigen, core and
@@ -22,10 +30,8 @@ endif()
 # - HYPHY3_FAST_COMPILE=ON: compiles at -O1 for faster iteration builds.
 #   Release artifacts must be built without it.
 option(HYPHY3_FAST_COMPILE "Trade optimization for compile speed (dev builds)" OFF)
-if(HYPHY3_FAST_COMPILE)
-    string(REGEX REPLACE "-O3" "-O1" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-    string(REGEX REPLACE "-O3" "-O1" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-endif()
+option(HYPHY3_NATIVE_ARCH "Enable host-specific SIMD (-march=native / -mcpu=native)" OFF)
+option(HYPHY3_X86_AVX2 "Enable AVX2+FMA on x86_64 non-Debug builds" ON)
 #
 # - HYPHY3_PCH (default ON): precompile the stable part of the shared header
 #   stack once (src/pch.hpp) and reuse it for every target. Set
@@ -89,10 +95,27 @@ if(NOT CMAKE_BUILD_TYPE)
 else()
     set(HYPHY3_BUILD_TYPE_VALUE "${CMAKE_BUILD_TYPE}")
 endif()
+if(HYPHY3_FAST_COMPILE)
+    target_compile_options(hyphy3_core INTERFACE -O1)
+else()
+    target_compile_options(hyphy3_core INTERFACE $<$<NOT:$<CONFIG:Debug>>:-O3>)
+endif()
+if(NOT EMSCRIPTEN)
+    if(HYPHY3_NATIVE_ARCH)
+        if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+            target_compile_options(hyphy3_core INTERFACE -mcpu=native)
+        else()
+            target_compile_options(hyphy3_core INTERFACE -march=native)
+        endif()
+    elseif(HYPHY3_X86_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        target_compile_options(hyphy3_core INTERFACE $<$<NOT:$<CONFIG:Debug>>:-mavx2 -mfma>)
+    endif()
+endif()
 target_compile_definitions(hyphy3_core INTERFACE
     HYPHY3_VERSION="${PROJECT_VERSION}"
     HYPHY3_GIT_COMMIT="${HYPHY3_GIT_COMMIT}"
     HYPHY3_BUILD_TYPE="${HYPHY3_BUILD_TYPE_VALUE}"
+    $<$<NOT:$<CONFIG:Debug>>:NDEBUG EIGEN_NO_DEBUG>
 )
 
 # OpenMP support (skipped under Emscripten WASM cross-compilation)
@@ -212,7 +235,6 @@ add_dependencies(hyphy3_emitters hyphy3_viewer_assets)
 # The nanobind module links this static lib into a MODULE: it needs PIC.
 set_target_properties(hyphy3_emitters PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(HYPHY3_PCH)
-    target_link_libraries(hyphy3_emitters PRIVATE hyphy3_pch_pic)
     target_precompile_headers(hyphy3_emitters REUSE_FROM hyphy3_pch_pic)
 endif()
 
@@ -251,7 +273,6 @@ add_library(hyphy3_expcm_opt STATIC
 )
 target_link_libraries(hyphy3_expcm_opt PUBLIC hyphy3_core hyphy3_emitters)
 if(HYPHY3_PCH)
-    target_link_libraries(hyphy3_expcm_opt PRIVATE hyphy3_pch)
     target_precompile_headers(hyphy3_expcm_opt REUSE_FROM hyphy3_pch)
 endif()
 
@@ -422,14 +443,27 @@ if(HYPHY3_BUILD_TESTS)
     list(APPEND _hyphy3_test_targets hyphy_wave4_extensions_test)
     add_test(NAME Wave4ExtensionsTests COMMAND hyphy_wave4_extensions_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+    add_executable(hyphy_wave5a_qc_fixes_test tests/test_wave5a_qc_fixes.cpp)
+    target_link_libraries(hyphy_wave5a_qc_fixes_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_wave5a_qc_fixes_test)
+    add_test(NAME Wave5AQCFixesTests COMMAND hyphy_wave5a_qc_fixes_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_wave5b_speedups_test tests/test_wave5b_speedups.cpp)
+    target_link_libraries(hyphy_wave5b_speedups_test PRIVATE hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_wave5b_speedups_test)
+    add_test(NAME Wave5BSpeedupsTests COMMAND hyphy_wave5b_speedups_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_wave5c_integration_test tests/test_wave5c_integration.cpp)
+    target_link_libraries(hyphy_wave5c_integration_test PRIVATE hyphy3_report hyphy3_expcm_opt)
+    list(APPEND _hyphy3_test_targets hyphy_wave5c_integration_test)
+    add_test(NAME Wave5CIntegrationTests COMMAND hyphy_wave5c_integration_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
     foreach(_test_tgt IN LISTS _hyphy3_test_targets)
         target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
         if(HYPHY3_PCH AND NOT "${_test_tgt}" STREQUAL "hyphy_mss_test")
-            target_link_libraries(${_test_tgt} PRIVATE hyphy3_test_pch)
             target_precompile_headers(${_test_tgt} REUSE_FROM hyphy3_test_pch)
-        else()
-            target_compile_definitions(${_test_tgt} PRIVATE HYPHY3_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         endif()
+        target_compile_definitions(${_test_tgt} PRIVATE HYPHY3_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
 
     add_test(NAME HTMLReportEndToEndTest
@@ -447,6 +481,8 @@ if(HYPHY3_BUILD_TESTS)
     set_tests_properties(
         MultiDatasetParityTest MEMEParityTest BUSTEDTest BUSTEDMHTest ABSRELTest
         RELAXTest ContrastFELTest PRIMETest MSSTest JointAlignTest
+        ToggleTest ForecastTest OhmicTest CharacterizeTest HierarchicalAlignmentTest
+        ESMSelectionTest HyphaeonGenTest Wave1AndCodeScanTest Wave3AuditFixesTests Wave4ExtensionsTests
         PROPERTIES LABELS deep
     )
 
@@ -495,7 +531,6 @@ add_library(hyphy3_apps STATIC
 )
 target_link_libraries(hyphy3_apps PUBLIC hyphy3_core hyphy3_report hyphy3_emitters hyphy3_expcm_opt)
 if(HYPHY3_PCH)
-    target_link_libraries(hyphy3_apps PRIVATE hyphy3_pch)
     target_precompile_headers(hyphy3_apps REUSE_FROM hyphy3_pch)
 endif()
 
@@ -503,7 +538,6 @@ endif()
 add_executable(hyphy3 src/apps/hyphy3.cpp)
 target_link_libraries(hyphy3 PRIVATE hyphy3_apps)
 if(HYPHY3_PCH)
-    target_link_libraries(hyphy3 PRIVATE hyphy3_pch)
     target_precompile_headers(hyphy3 REUSE_FROM hyphy3_pch)
 endif()
 

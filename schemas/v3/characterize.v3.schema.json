@@ -50,6 +50,7 @@
         "compiler"
       ]
     },
+    "provenance": { "type": "object" },
     "analysis": {
       "type": "object",
       "additionalProperties": false,

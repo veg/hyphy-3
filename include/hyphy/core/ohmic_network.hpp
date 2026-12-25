@@ -967,6 +967,9 @@ struct OhmicNetwork {
                     uint8_t st = static_cast<uint8_t>(pat.states[i] + 2);
                     h ^= st;
                     h *= 1099511628211ULL;
+                    uint64_t mk = (i < pat.ambiguous_masks.size()) ? pat.ambiguous_masks[i] : 0ULL;
+                    h ^= mk;
+                    h *= 1099511628211ULL;
                 }
             } else {
                 for (char c : aln.sequences[i].raw_seq) {
@@ -995,7 +998,9 @@ struct OhmicNetwork {
                 bool identical = true;
                 if (!aln.patterns.empty()) {
                     for (const auto& pat : aln.patterns) {
-                        if (pat.states[i] != pat.states[j]) {
+                        uint64_t mi = (i < pat.ambiguous_masks.size()) ? pat.ambiguous_masks[i] : 0ULL;
+                        uint64_t mj = (j < pat.ambiguous_masks.size()) ? pat.ambiguous_masks[j] : 0ULL;
+                        if (pat.states[i] != pat.states[j] || mi != mj) {
                             identical = false;
                             break;
                         }

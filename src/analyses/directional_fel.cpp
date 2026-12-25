@@ -63,6 +63,7 @@ nlohmann::json DirectionalFELAnalyzer::to_modern_json(const std::string& input_f
         j["dataset"]["taxa_count"] = aln.num_taxa;
         j["dataset"]["codon_sites"] = aln.num_codons;
         j["dataset"]["patterns_count"] = aln.patterns.size();
+        j["dataset"]["taxa"] = aln.taxon_names;
         j["dataset"]["genetic_code"] = aln.code ? aln.code->name : "Universal";
 
         // Phylogeny — schema-pinned custom shape (rooted auto-root details).
@@ -71,9 +72,17 @@ nlohmann::json DirectionalFELAnalyzer::to_modern_json(const std::string& input_f
         j["phylogeny"]["root_log_likelihood"] = finite_or_null(root_result.chosen_log_l);
         j["phylogeny"]["root_weight"] = finite_or_null(root_result.chosen_weight);
         j["phylogeny"]["tree_length"] = finite_or_null(baseline_tree_length);
-        if (!tree_string.empty()) {
-            j["phylogeny"]["newick"] = tree_string;
+        j["phylogeny"]["newick"] = !tree_string.empty() ? tree_string : tree.to_newick();
+        nlohmann::json nodes_j = nlohmann::json::object();
+        for (const auto& nd : tree.nodes) {
+            if (!nd.name.empty()) {
+                nodes_j[nd.name] = {
+                    {"branch_length", finite_or_null(nd.branch_length)},
+                    {"is_leaf", nd.is_leaf}
+                };
+            }
         }
+        j["phylogeny"]["nodes"] = nodes_j;
 
         // Compositional heterogeneity test
         nlohmann::json comp_j;
@@ -161,6 +170,28 @@ nlohmann::json DirectionalFELAnalyzer::to_modern_json(const std::string& input_f
             class_vec.push_back(c_type);
             subs_vec.push_back(r.subs.summary_string);
         }
+
+        int n_pos_dfel = 0, n_neg_dfel = 0;
+        for (const auto& c : class_vec) {
+            if (c == "diversifying") n_pos_dfel++;
+            else if (c == "purifying") n_neg_dfel++;
+        }
+        j["statistical_tests"] = {
+            {"compositional_heterogeneity", {
+                {"is_heterogeneous", comp_test.is_heterogeneous},
+                {"overall_chi2", finite_or_null(comp_test.chi2_overall)},
+                {"overall_p_value", finite_or_null(comp_test.p_value_overall)},
+                {"cp3_chi2", finite_or_null(comp_test.chi2_cp3)},
+                {"cp3_p_value", finite_or_null(comp_test.p_value_cp3)}
+            }},
+            {"site_level_summary", {
+                {"method", "Directional Fixed Effects Likelihood (dFEL)"},
+                {"threshold", finite_or_null(p_value_threshold)},
+                {"total_sites", static_cast<int>(site_results.size())},
+                {"positive_sites", n_pos_dfel},
+                {"purifying_sites", n_neg_dfel}
+            }}
+        };
 
         table.add_column("site", {"integer", "1-based codon site index"}, sites_vec);
         table.add_column("alpha", {"number", "Synonymous rate under the directional model"}, alpha_vec);

@@ -1,7 +1,4 @@
-#include "hyphy/analyses/characterize.hpp"
-#include "hyphy/analyses/code_scan.hpp"
-#include "hyphy/analyses/dual_frame.hpp"
-#include "hyphy/analyses/epistatic_landscape.hpp"
+#include "hyphy/core/cli_common.hpp"
 #include "hyphy/core/console.hpp"
 #include "hyphy/report/html_report.hpp"
 
@@ -22,33 +19,14 @@ void write_report_from_file(const std::string& json_path, const std::string& htm
     }
     std::ostringstream buffer;
     buffer << in.rdbuf();
-    const std::string json_text = buffer.str();
-
-    nlohmann::json j;
-    try {
-        j = nlohmann::json::parse(json_text);
-    } catch (const std::exception& e) {
-        throw std::runtime_error("Cannot create HTML report: input is not valid JSON (" + std::string(e.what()) + ")");
-    }
-
-    const std::string method = hyphy::report::detect_analysis(j);
-    const std::string html =
-        (method == "characterize" || method == "walrus")
-            ? hyphy::analyses::CharacterizeEngine::render_standalone_html_from_json_string(
-                  json_text, hyphy::report::detail::basename(json_path))
-            : ((method == "hyphaeon-gen" || method == "hyphaeon_gen")
-                   ? hyphy::analyses::EpistaticLandscape::render_standalone_html_from_json_string(json_text)
-                   : ((method == "code-scan" || method == "code_scan")
-                          ? hyphy::analyses::CodeScanResult::render_standalone_html_from_json_string(json_text)
-                          : ((method == "dual-frame" || method == "dual_frame")
-                                 ? hyphy::analyses::DualFrameResult::render_standalone_html_from_json_string(json_text)
-                                 : hyphy::report::render_html(json_text, json_path))));
+    const std::string html = render_any_html_report(buffer.str(), json_path);
 
     std::ofstream out(html_path, std::ios::binary | std::ios::trunc);
     if (!out) {
         throw std::runtime_error("Cannot create HTML report: unable to write " + html_path);
     }
     out << html;
+    out.flush();
     if (!out) {
         throw std::runtime_error("Cannot create HTML report: write failed for " + html_path);
     }
@@ -62,7 +40,7 @@ static void print_report_usage(const char* prog) {
               << "Write a self-contained interactive HTML report for an existing result JSON\n"
               << "(hyphy3 v3 or legacy HyPhy 2.5 / Datamonkey format). The report needs no network\n"
               << "access and opens directly from disk in any browser.\n\n"
-              << Console::bold("Supported analyses:") << " " << hyphy::report::supported_analyses_text()
+              << Console::bold("Supported analyses:") << " " << hyphy::report::all_supported_analyses_text()
               << ", WALRUS, HYPHAEON-GEN, CODE-SCAN, DUAL-FRAME\n\n"
               << Console::bold("Options:") << "\n"
               << "  " << Console::brand("--html") << " <file>   Output HTML file (default: <result.json> with .html extension)\n"

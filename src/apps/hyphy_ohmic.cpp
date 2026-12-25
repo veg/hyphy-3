@@ -53,7 +53,7 @@ static void print_ohmic_usage(const char* prog) {
               << "  " << Console::brand("--min-stress") << " <tau>             Minimum shunt stress tau_Ohm to promote a bridge (default: 0.05)\n"
               << "  " << Console::brand("--max-bridges") << " <K>              Maximum disjoint Wheatstone bridges (default: 64)\n"
               << "  " << Console::brand("--woodbury-rank") << " <p>            Rank p for ScalableWoodbury landmarks (default: 256)\n"
-              << "  " << Console::brand("--threads, -t") << " <N>              Number of OpenMP worker threads (0 = auto)\n"
+              << "  " << Console::brand("--threads, -T") << " <N>              Number of OpenMP worker threads (0 = auto)\n"
               << "  " << Console::brand("--output, -o") << " <file>            Path to output JSON file (default: <alignment>.OHMIC.json)\n"
               << "  " << Console::brand("--html") << " <file>                  Also write a self-contained interactive HTML report\n"
               << "  " << Console::brand("--format") << " <fmt>                 Output format: 'modern' (default) or 'legacy'\n"
@@ -90,8 +90,12 @@ int run_ohmic(int argc, char* argv[]) {
             alignment_file = argv[++i];
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             output_file = argv[++i];
-        } else if (arg == "--html" && i + 1 < argc) {
-            html_file = argv[++i];
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                html_file = argv[++i];
+            } else {
+                html_file = "__auto__";
+            }
         } else if (arg == "--no-html") {
             html_file.clear();
         } else if ((arg == "--datatype" || arg == "-d" || arg == "--model" || arg == "-m") && i + 1 < argc) {
@@ -126,7 +130,7 @@ int run_ohmic(int argc, char* argv[]) {
             max_bridges = parse_nonneg_ull("--max-bridges", argv[++i]);
         } else if (arg == "--woodbury-rank" && i + 1 < argc) {
             woodbury_rank = parse_nonneg_ull("--woodbury-rank", argv[++i]);
-        } else if ((arg == "--threads" || arg == "-t") && i + 1 < argc) {
+        } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             // 0 means "auto"; negatives and partial parses are rejected.
             num_threads = static_cast<int>(
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));
@@ -174,6 +178,9 @@ int run_ohmic(int argc, char* argv[]) {
 
     if (output_file.empty()) {
         output_file = alignment_file + ".OHMIC.json";
+    }
+    if (html_file == "__auto__") {
+        html_file = output_file + ".html";
     }
 
     if (!quiet) {

@@ -59,6 +59,40 @@ inline const std::vector<std::string>& supported_analyses() {
 
 inline bool has_viewer(const std::string& method) { return find_viewer(method) != nullptr; }
 
+// Standalone interactive summary reports for methods without a bespoke hyphy-eye custom element.
+struct SummaryReportSpec {
+    std::string method;
+    std::string badge;
+};
+
+inline const std::vector<SummaryReportSpec>& summary_reports() {
+    static const std::vector<SummaryReportSpec> specs = {
+        {"busted", "BUSTED &bull; Gene-Wide Episodic Selection"},
+        {"busted-ph", "BUSTED-PH &bull; Phenotype-Associated Selection"},
+        {"relax", "RELAX &bull; Selection Intensity"},
+        {"prime", "PRIME &bull; Property-Informed Selection"},
+        {"contrast-fel", "Contrast-FEL &bull; Differential Site Selection"},
+        {"toggle", "TOGGLE &bull; Episodic Balancing &amp; Toggling"},
+        {"mss", "MSS &bull; Synonymous Substitution Selection"},
+        {"forecast", "FORECAST &bull; Mutational Fitness Projection"},
+        {"tree", "TREE &bull; Maximum-Likelihood Phylogeny"},
+        {"joint-align", "JOINT-ALIGN &bull; Phylogenetic Codon Alignment"},
+        {"expcm", "ExpCM &bull; Experimentally Informed Codon Model"},
+        {"esm-busted", "ESM-BUSTED-E &bull; Landscape-Informed Episodic Selection"},
+        {"esm-fel", "ESM-FEL &bull; Landscape-Informed Pervasive Selection"},
+        {"esm-meme", "ESM-MEME &bull; Matched-Landscape Episodic Selection"},
+        {"esm-relax", "ESM-RELAX &bull; Landscape-Informed Intensity Shift"},
+        {"esm-contrast-fel", "ESM-Contrast-FEL &bull; Landscape-Informed Differential Selection"},
+    };
+    return specs;
+}
+
+inline const SummaryReportSpec* find_summary_report(const std::string& method) {
+    const auto& s = summary_reports();
+    auto it = std::find_if(s.begin(), s.end(), [&](const SummaryReportSpec& r) { return r.method == method; });
+    return it == s.end() ? nullptr : &*it;
+}
+
 namespace detail {
 
 inline std::string lower(std::string s) {
@@ -181,6 +215,15 @@ inline std::string detect_analysis(const nlohmann::json& j) {
         if (id == "directional_fel" || id == "directional-fel") return "dfel";
         if (id == "code_scan" || id == "code-scan") return "code-scan";
         if (id == "dual_frame" || id == "dual-frame") return "dual-frame";
+        if (id == "busted_ph") return "busted-ph";
+        if (id == "contrast_fel") return "contrast-fel";
+        if (id == "joint_align") return "joint-align";
+        if (id == "esm_busted") return "esm-busted";
+        if (id == "esm_fel") return "esm-fel";
+        if (id == "esm_meme") return "esm-meme";
+        if (id == "esm_relax") return "esm-relax";
+        if (id == "esm_contrast_fel") return "esm-contrast-fel";
+        if (id == "hyphaeon_gen") return "hyphaeon-gen";
         return id;
     }
 
@@ -220,8 +263,381 @@ inline std::string supported_analyses_text() {
     return s;
 }
 
+inline std::string all_supported_analyses_text() {
+    std::string s = supported_analyses_text();
+    for (const auto& r : summary_reports()) {
+        std::string m = r.method;
+        std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return std::toupper(c); });
+        if (!s.empty()) s += ", ";
+        s += m;
+    }
+    return s;
+}
+
+namespace detail {
+
+inline std::string render_summary_report_html(
+    const std::string& json_text,
+    const std::string& method,
+    const std::string& badge,
+    const std::string& source_name
+) {
+    const std::string name = html_escape(basename(source_name));
+    const std::string method_esc = html_escape(method);
+    const std::string safe_json = json_for_script(json_text);
+
+    std::ostringstream html;
+    html << R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HyPhy )HTML" << badge << " &mdash; " << name << R"HTML(</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background-color: #F2F2EF; color: #1A1A18;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+      font-size: 13px; line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    .app-nav {
+      position: sticky; top: 0; height: 42px; background-color: #FFFFFF;
+      border-bottom: 1px solid #D1D1CB;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 20px; font-size: 11px; z-index: 100;
+    }
+    .app-brand {
+      display: flex; align-items: center; gap: 10px; font-weight: 700; color: #1A1A18;
+      letter-spacing: 1.2px; text-transform: uppercase;
+    }
+    .app-brand-badge {
+      background-color: #1A1A18; color: #FFFFFF; padding: 2px 6px; border-radius: 2px;
+      font-size: 10px; font-weight: 700; letter-spacing: 0.8px;
+    }
+    .app-brand-dot { color: #EB5E28; font-size: 12px; }
+    .app-nav-meta { display: flex; align-items: center; gap: 8px; }
+    .app-nav-title {
+      color: #767672; font-family: "SF Mono", Monaco, monospace; font-size: 11px;
+      background-color: #EDEDE9; border: 1px solid #D1D1CB; border-radius: 2px; padding: 2px 8px;
+    }
+    .app-nav-format { font-weight: 700; letter-spacing: 0.5px; color: #1A1A18; }
+    .btn {
+      background: #1A1A18; color: #FFFFFF; border: none; border-radius: 2px;
+      padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .btn:hover { background: #33332F; }
+    main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
+    .card {
+      background: #FFFFFF; border: 1px solid #D1D1CB; border-radius: 4px;
+      padding: 16px; margin-bottom: 14px;
+    }
+    .card h2 {
+      font-size: 12px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.8px; color: #4A4A46; margin-bottom: 10px;
+      border-bottom: 1px solid #EDEDE9; padding-bottom: 6px;
+    }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px;
+    }
+    .kpi {
+      background: #F8F8F6; border: 1px solid #E2E2DC; border-radius: 3px; padding: 10px 12px;
+    }
+    .kpi .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; color: #767672; }
+    .kpi .v {
+      font-size: 17px; font-weight: 700; color: #1A1A18; margin-top: 2px;
+      font-variant-numeric: tabular-nums; word-break: break-word;
+    }
+    .kv-block {
+      background: #F8F8F6; border: 1px solid #E2E2DC; border-radius: 3px;
+      padding: 10px 12px; margin-bottom: 8px;
+    }
+    .kv-block h3 { font-size: 12px; font-weight: 700; color: #EB5E28; margin-bottom: 6px; }
+    .kv-row { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; }
+    .kv-item b { color: #4A4A46; font-weight: 600; }
+    .controls { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .controls input {
+      border: 1px solid #D1D1CB; border-radius: 2px; padding: 5px 9px; font-size: 12px;
+      width: 260px; background: #FFFFFF; color: #1A1A18;
+    }
+    .table-wrap { overflow-x: auto; max-height: 560px; overflow-y: auto; border: 1px solid #E2E2DC; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td {
+      padding: 6px 9px; border-bottom: 1px solid #EDEDE9; text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      position: sticky; top: 0; background: #F5F5F2; color: #33332F;
+      font-weight: 700; cursor: pointer; user-select: none; border-bottom: 1px solid #D1D1CB;
+    }
+    th:hover { background: #E9E9E4; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr:hover td { background: #FAF9F5; }
+    .pill {
+      display: inline-block; padding: 1px 6px; border-radius: 2px; font-size: 11px;
+      background: #EDEDE9; color: #1A1A18; font-weight: 600;
+    }
+    .muted { color: #767672; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <nav class="app-nav">
+    <div class="app-brand">
+      <span class="app-brand-badge">HYPHY 3</span>
+      <span>)HTML" << badge << R"HTML(</span>
+      <span class="app-brand-dot">&#9679;</span>
+    </div>
+    <div class="app-nav-meta">
+      <div class="app-nav-title app-nav-format" id="format-chip">JSON</div>
+      <div class="app-nav-title"><span>)HTML" << name << R"HTML(</span></div>
+      <button class="btn" id="btn-download" type="button">Download JSON</button>
+    </div>
+  </nav>
+  <main id="report-root"></main>
+  <script>
+    const payload = )HTML" << safe_json << R"HTML(;
+    (function () {
+      const METHOD = ')HTML" << method_esc << R"HTML(';
+      const SOURCE_NAME = ')HTML" << name << R"HTML(';
+      const esc = (s) => String(s ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      const fmtVal = (v) => {
+        if (v === null || v === undefined) return '—';
+        if (typeof v === 'number') {
+          if (!Number.isFinite(v)) return '—';
+          if (Number.isInteger(v)) return String(v);
+          const av = Math.abs(v);
+          if (av > 0 && (av < 1e-3 || av >= 1e5)) return v.toExponential(3);
+          return v.toFixed(4);
+        }
+        if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+        if (Array.isArray(v)) return v.map((x) => (typeof x === 'number' ? fmtVal(x) : String(x ?? ''))).join(', ');
+        if (typeof v === 'object') return JSON.stringify(v);
+        return String(v);
+      };
+
+      const isV3 = Boolean(payload && payload.schema_version);
+      document.getElementById('format-chip').textContent = isV3 ? ('hyphy3 v' + String(payload.schema_version)) : 'HyPhy 2.5 legacy';
+      document.getElementById('btn-download').addEventListener('click', function () {
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = (SOURCE_NAME || (METHOD + '.json')).replace(/&[a-z0-9#]+;/gi, '_');
+        a.click();
+      });
+
+      const sections = [];
+
+      // 1. Summary KPIs
+      const kpis = [];
+      const ds = payload.dataset || payload.input || {};
+      const nTaxa = Array.isArray(ds.taxa) ? ds.taxa.length : (ds['number of sequences'] ?? ds.num_taxa);
+      const nSites = ds.codon_sites ?? ds['number of sites'] ?? ds.num_sites ?? ds.sites;
+      const nPats = ds.unique_patterns ?? ds.num_patterns;
+      const gcode = ds.genetic_code ?? (payload.analysis && payload.analysis.settings && payload.analysis.settings.genetic_code);
+      if (nTaxa !== undefined) kpis.push(['Taxa', nTaxa]);
+      if (nSites !== undefined) kpis.push(['Sites / Codons', nSites]);
+      if (nPats !== undefined) kpis.push(['Unique Patterns', nPats]);
+      if (gcode !== undefined) kpis.push(['Genetic Code', gcode]);
+      if (payload.analysis && payload.analysis.name) kpis.push(['Analysis', payload.analysis.name]);
+      if (payload.esm_baseline) {
+        const eb = payload.esm_baseline;
+        if (eb.beta_0 !== undefined) kpis.push(['ESM beta_0', eb.beta_0]);
+        if (eb.omega_0 !== undefined) kpis.push(['ESM omega_0', eb.omega_0]);
+        if (eb.delta_log_likelihood !== undefined) kpis.push(['ESM dLL vs MG94', eb.delta_log_likelihood]);
+      }
+      if (kpis.length > 0) {
+        sections.push('<section class="card"><h2>Summary</h2><div class="kpi-grid">' +
+          kpis.map(([k, v]) => '<div class="kpi"><div class="k">' + esc(k) + '</div><div class="v">' + esc(fmtVal(v)) + '</div></div>').join('') +
+          '</div></section>');
+      }
+
+      // 2. Statistical tests
+      const testsObj = payload.statistical_tests || payload['test results'] || null;
+      if (testsObj && typeof testsObj === 'object') {
+        let html = '';
+        const flat = [];
+        Object.entries(testsObj).forEach(([k, v]) => {
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const items = Object.entries(v).map(([sk, sv]) =>
+              '<span class="kv-item"><b>' + esc(sk) + ':</b> ' + esc(fmtVal(sv)) + '</span>').join('');
+            html += '<div class="kv-block"><h3>' + esc(k) + '</h3><div class="kv-row">' + items + '</div></div>';
+          } else {
+            flat.push('<span class="kv-item"><b>' + esc(k) + ':</b> ' + esc(fmtVal(v)) + '</span>');
+          }
+        });
+        if (flat.length > 0) {
+          html = '<div class="kv-block"><div class="kv-row">' + flat.join('') + '</div></div>' + html;
+        }
+        sections.push('<section class="card"><h2>Statistical Tests</h2>' + html + '</section>');
+      }
+
+      // 3. Domain RELAX table (when present)
+      if (payload.domain_relax && typeof payload.domain_relax === 'object') {
+        const dr = payload.domain_relax;
+        let hdr = '';
+        const meta = [];
+        if (dr.omega_mode !== undefined) meta.push('omega_mode=' + fmtVal(dr.omega_mode));
+        if (dr.heterogeneity_lrt !== undefined) meta.push('het LRT=' + fmtVal(dr.heterogeneity_lrt));
+        if (dr.heterogeneity_p_value !== undefined) meta.push('het p=' + fmtVal(dr.heterogeneity_p_value));
+        if (dr.domains_decoupled !== undefined) meta.push('decoupled=' + fmtVal(dr.domains_decoupled));
+        if (meta.length > 0) hdr = '<p class="muted" style="margin-bottom:8px;">' + esc(meta.join(' • ')) + '</p>';
+        const doms = Array.isArray(dr.domains) ? dr.domains : [];
+        if (doms.length > 0) {
+          const cols = Object.keys(doms[0]);
+          const thead = cols.map((c) => '<th>' + esc(c) + '</th>').join('');
+          const tbody = doms.map((d) => '<tr>' + cols.map((c) => {
+            const val = d[c];
+            return '<td' + (typeof val === 'number' ? ' class="num"' : '') + '>' + esc(fmtVal(val)) + '</td>';
+          }).join('') + '</tr>').join('');
+          sections.push('<section class="card"><h2>Domain RELAX</h2>' + hdr +
+            '<div class="table-wrap"><table><thead><tr>' + thead + '</tr></thead><tbody>' + tbody + '</tbody></table></div></section>');
+        }
+      }
+
+      // 4. Model fits
+      const fitsObj = payload.model_fits || payload.fits || null;
+      if (fitsObj && typeof fitsObj === 'object' && Object.keys(fitsObj).length > 0) {
+        const colSet = new Set();
+        Object.values(fitsObj).forEach((fv) => {
+          if (fv && typeof fv === 'object' && !Array.isArray(fv)) {
+            Object.keys(fv).forEach((ck) => colSet.add(ck));
+          }
+        });
+        const preferred = ['log_likelihood', 'Log Likelihood', 'parameters_count', 'estimated parameters', 'aic', 'aicc', 'AIC-c', 'omega', 'k'];
+        const cols = Array.from(colSet).sort((a, b) => {
+          const ia = preferred.indexOf(a), ib = preferred.indexOf(b);
+          if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+          return a.localeCompare(b);
+        }).slice(0, 12);
+        const thead = '<th>Model</th>' + cols.map((c) => '<th>' + esc(c) + '</th>').join('');
+        const tbody = Object.entries(fitsObj).map(([mname, fv]) => {
+          if (!fv || typeof fv !== 'object' || Array.isArray(fv)) {
+            return '<tr><td><b>' + esc(mname) + '</b></td><td colspan="' + Math.max(1, cols.length) + '">' + esc(fmtVal(fv)) + '</td></tr>';
+          }
+          return '<tr><td><b>' + esc(mname) + '</b></td>' + cols.map((c) => {
+            const val = fv[c];
+            return '<td' + (typeof val === 'number' ? ' class="num"' : '') + '>' + esc(fmtVal(val)) + '</td>';
+          }).join('') + '</tr>';
+        }).join('');
+        sections.push('<section class="card"><h2>Model Fits</h2><div class="table-wrap"><table><thead><tr>' +
+          thead + '</tr></thead><tbody>' + tbody + '</tbody></table></div></section>');
+      }
+
+      // 5. Interactive sortable/filterable main table (site_results, legacy MLE, or phylogeny nodes/branches)
+      let tableTitle = '';
+      let tableCols = [];
+      let tableRows = [];
+
+      if (payload.site_results && payload.site_results.data && typeof payload.site_results.data === 'object') {
+        tableTitle = 'Site Results';
+        const data = payload.site_results.data;
+        const keys = Array.isArray(payload.site_results.columns)
+          ? payload.site_results.columns.map((c) => (c && typeof c === 'object' ? (c.name || c.id) : c)).filter((k) => k && Array.isArray(data[k]))
+          : Object.keys(data).filter((k) => Array.isArray(data[k]));
+        tableCols = keys.length > 0 ? keys : Object.keys(data).filter((k) => Array.isArray(data[k]));
+        const nRows = tableCols.length > 0 ? data[tableCols[0]].length : 0;
+        for (let r = 0; r < nRows; ++r) {
+          const obj = {};
+          tableCols.forEach((k) => { obj[k] = data[k][r]; });
+          tableRows.push(obj);
+        }
+      } else if (payload.MLE && payload.MLE.content && payload.MLE.content['0'] && Array.isArray(payload.MLE.content['0'])) {
+        tableTitle = 'Site Results (Legacy MLE)';
+        const hdrs = Array.isArray(payload.MLE.headers) ? payload.MLE.headers : [];
+        tableCols = ['site'].concat(hdrs.map((h, i) => (Array.isArray(h) ? String(h[0]) : String(h || ('col_' + i)))));
+        payload.MLE.content['0'].forEach((arr, r) => {
+          const obj = { site: r + 1 };
+          for (let i = 1; i < tableCols.length; ++i) obj[tableCols[i]] = Array.isArray(arr) ? arr[i - 1] : null;
+          tableRows.push(obj);
+        });
+      } else if (payload.phylogeny && Array.isArray(payload.phylogeny.nodes) && payload.phylogeny.nodes.length > 0) {
+        tableTitle = 'Phylogeny Nodes & Branch Attributes';
+        const nodes = payload.phylogeny.nodes;
+        const cset = new Set();
+        nodes.forEach((nd) => { if (nd && typeof nd === 'object') Object.keys(nd).forEach((k) => cset.add(k)); });
+        tableCols = Array.from(cset);
+        tableRows = nodes;
+      } else if (payload['branch attributes'] && payload['branch attributes']['0']) {
+        tableTitle = 'Branch Attributes';
+        const ba = payload['branch attributes']['0'];
+        const cset = new Set(['branch']);
+        Object.entries(ba).forEach(([br, attrs]) => {
+          if (attrs && typeof attrs === 'object') Object.keys(attrs).forEach((k) => cset.add(k));
+        });
+        tableCols = Array.from(cset);
+        Object.entries(ba).forEach(([br, attrs]) => {
+          tableRows.push(Object.assign({ branch: br }, attrs || {}));
+        });
+      }
+
+      if (tableCols.length > 0 && tableRows.length > 0) {
+        sections.push(
+          '<section class="card"><h2>' + esc(tableTitle) + ' <span class="muted" id="row-count"></span></h2>' +
+          '<div class="controls"><input id="tbl-filter" type="text" placeholder="Filter rows..." /></div>' +
+          '<div class="table-wrap"><table id="main-table"><thead><tr id="main-thead"></tr></thead><tbody id="main-tbody"></tbody></table></div></section>'
+        );
+      }
+
+      document.getElementById('report-root').innerHTML = sections.join('');
+
+      if (tableCols.length > 0 && tableRows.length > 0) {
+        let sortCol = tableCols[0];
+        let sortAsc = true;
+        const thead = document.getElementById('main-thead');
+        const tbody = document.getElementById('main-tbody');
+        const filterInput = document.getElementById('tbl-filter');
+        const countEl = document.getElementById('row-count');
+
+        const draw = () => {
+          const q = (filterInput.value || '').toLowerCase();
+          let rows = tableRows;
+          if (q) {
+            rows = tableRows.filter((r) => tableCols.some((c) => String(r[c] ?? '').toLowerCase().includes(q)));
+          }
+          rows = rows.slice().sort((a, b) => {
+            const va = a[sortCol], vb = b[sortCol];
+            if (typeof va === 'number' && typeof vb === 'number') {
+              return sortAsc ? (va - vb) : (vb - va);
+            }
+            return sortAsc
+              ? String(va ?? '').localeCompare(String(vb ?? ''))
+              : String(vb ?? '').localeCompare(String(va ?? ''));
+          });
+          countEl.textContent = '(' + rows.length + ' / ' + tableRows.length + ' rows)';
+          tbody.innerHTML = rows.map((r) =>
+            '<tr>' + tableCols.map((c) => {
+              const v = r[c];
+              return '<td' + (typeof v === 'number' ? ' class="num"' : '') + '>' + esc(fmtVal(v)) + '</td>';
+            }).join('') + '</tr>'
+          ).join('');
+        };
+
+        thead.innerHTML = tableCols.map((c) => '<th data-col="' + esc(c) + '">' + esc(c) + '</th>').join('');
+        thead.querySelectorAll('th').forEach((th) => {
+          th.addEventListener('click', () => {
+            const col = th.getAttribute('data-col');
+            if (sortCol === col) sortAsc = !sortAsc;
+            else { sortCol = col; sortAsc = true; }
+            draw();
+          });
+        });
+        filterInput.addEventListener('input', draw);
+        draw();
+      }
+    })();
+  </script>
+</body>
+</html>
+)HTML";
+    return html.str();
+}
+
+}  // namespace detail
+
 // Render a complete standalone HTML report for the given result JSON text.
-// Throws std::runtime_error for invalid JSON or analyses without an HTML viewer.
+// Throws std::runtime_error for invalid JSON or analyses without an HTML viewer or summary renderer.
 inline std::string render_html(const std::string& json_text, const std::string& source_name) {
     nlohmann::json j;
     try {
@@ -232,6 +648,9 @@ inline std::string render_html(const std::string& json_text, const std::string& 
     const std::string method = detect_analysis(j);
     const ReportViewer* viewer = find_viewer(method);
     if (!viewer) {
+        if (const SummaryReportSpec* summary = find_summary_report(method)) {
+            return detail::render_summary_report_html(json_text, method, summary->badge, source_name);
+        }
         throw std::runtime_error("Cannot create HTML report: no HTML viewer for " +
                                  (method.empty() ? std::string("this result file") : "'" + method + "' results") +
                                  " yet (available for: " + supported_analyses_text() + ")");
@@ -351,6 +770,7 @@ inline void write_html_report(const std::string& json_path, const std::string& h
     std::ofstream out(html_path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("Cannot create HTML report: unable to write " + html_path);
     out << html;
+    out.flush();
     if (!out) throw std::runtime_error("Cannot create HTML report: write failed for " + html_path);
 }
 

@@ -36,7 +36,11 @@ nlohmann::json TreeEngine::to_json(const TreeEngineResult& res, const Provenance
         auto_prov.execution.start_time = Provenance::current_iso8601();
         auto_prov.execution.end_time = auto_prov.execution.start_time;
         auto_prov.execution.wall_time_seconds = res.runtime_seconds;
+#ifdef _OPENMP
+        auto_prov.execution.cpu_threads = std::max(1, omp_get_max_threads());
+#else
         auto_prov.execution.cpu_threads = 1;
+#endif
         auto_prov.execution.hostname = Provenance::get_hostname();
         auto_prov.execution.os = Provenance::detect_os();
         auto_prov.execution.compiler = Provenance::detect_compiler();

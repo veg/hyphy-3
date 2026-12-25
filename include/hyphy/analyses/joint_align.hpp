@@ -160,6 +160,7 @@ struct JointAlignSettings {
 
     // Stage 3 settings
     bool run_marginalized_fel = true;
+    bool emit_poa_and_stockholm = true;
     Scalar p_value_threshold = 0.10;
     bool quiet = false;
 };
@@ -197,6 +198,9 @@ struct JointAlignResult {
     Scalar initial_mg94_log_l = 0.0;
     Scalar stage1_mg94_log_l = 0.0;
     Scalar stage2_mg94_log_l = 0.0;
+    bool has_fitted_baseline = false;
+    GTRParameters fitted_gtr_params;
+    MG94Parameters fitted_mg94_params;
 
     std::vector<WindowRealignmentSummary> windows;
     std::vector<std::vector<TransducerTaxonResult>> window_taxon_results;
@@ -656,14 +660,180 @@ public:
 
         static EmpiricalTwoStratumModel from_alignment(const Alignment& aln) {
             const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
-            std::vector<std::vector<int8_t>> tc(aln.num_taxa);
-            for (size_t t = 0; t < aln.num_taxa; ++t) {
-                tc[t].reserve(aln.num_codons);
-                for (int8_t c : aln.sequences[t].codons) {
-                    if (c >= 0) tc[t].push_back(c);
+            const size_t N = aln.num_taxa;
+            const size_t C = aln.num_codons;
+            if (N < 2 || C < 5) {
+                std::vector<std::vector<int8_t>> tc(N);
+                for (size_t t = 0; t < N; ++t) {
+                    tc[t].reserve(C);
+                    for (int8_t c : aln.sequences[t].codons) {
+                        if (c >= 0) tc[t].push_back(c);
+                    }
+                }
+                return calibrate(tc, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            }
+
+            EmpiricalTwoStratumModel m;
+            m.pi = aln.codon_frequencies_f3x4;
+            const int S = gcode.num_sense_codons;
+
+            Scalar sum_d0 = 0.0, sum_d0_sq = 0.0;
+            Scalar n_ns1_opp = 0.0, n_syn1_opp = 0.0;
+            Scalar n_1nt_opp = 0.0, n_2nt_opp = 0.0, n_3nt_opp = 0.0;
+            for (int i = 0; i < S; ++i) {
+                for (int j = i + 1; j < S; ++j) {
+                    const auto& diff = gcode.diff_matrix[i][j];
+                    if (diff.num_diffs == 1) {
+                        n_1nt_opp += 1.0;
+                        if (diff.synonymous) {
+                            n_syn1_opp += 1.0;
+                        } else {
+                            Scalar d = aa_phys_dist(gcode.sense_codon_aa[i], gcode.sense_codon_aa[j]);
+                            sum_d0 += d;
+                            sum_d0_sq += d * d;
+                            n_ns1_opp += 1.0;
+                        }
+                    } else if (diff.num_diffs == 2) {
+                        n_2nt_opp += 1.0;
+                    } else if (diff.num_diffs == 3) {
+                        n_3nt_opp += 1.0;
+                    }
                 }
             }
-            return calibrate(tc, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            Scalar mu0_daa = (n_ns1_opp > 0) ? (sum_d0 / n_ns1_opp) : 0.32;
+            Scalar var0_daa = (n_ns1_opp > 0) ? std::max<Scalar>(1e-4, sum_d0_sq / n_ns1_opp - mu0_daa * mu0_daa) : 0.035;
+            Scalar syn_to_ns_opp_ratio = (n_ns1_opp > 0) ? (n_syn1_opp / n_ns1_opp) : (0.25 / 0.75);
+            Scalar opp_1_to_2 = (n_2nt_opp > 0) ? (n_1nt_opp / n_2nt_opp) : 0.35;
+            Scalar opp_1_to_3 = (n_3nt_opp > 0) ? (n_1nt_opp / n_3nt_opp) : 0.32;
+
+            EmpRegimeCounts cnt_all, cnt_core, cnt_loop;
+            cnt_all.init_from_neutral(mu0_daa);
+            cnt_core.init_from_neutral(mu0_daa);
+            cnt_loop.init_from_neutral(mu0_daa);
+            Scalar sum_r_core = 0.0, sum_r_loop = 0.0;
+            size_t n_core = 0, n_loop = 0;
+
+            std::vector<size_t> seq_lens(N, 0);
+            for (size_t t = 0; t < N; ++t) {
+                for (int8_t c : aln.sequences[t].codons) {
+                    if (c >= 0) seq_lens[t]++;
+                }
+            }
+
+            // O(N * C) direct aligned-column tally (stratified up to 512 pairs when C(N,2) > 512)
+            const size_t total_pairs = N * (N - 1) / 2;
+            const size_t pair_stride = (total_pairs > 512) ? std::max<size_t>(1, total_pairs / 512) : 1;
+            size_t pair_idx = 0;
+            size_t qualifying_pairs = 0;
+
+            struct AlignedSite {
+                int8_t c1, c2;
+                Scalar d_nt;
+                Scalar d_aa;
+            };
+            std::vector<AlignedSite> sites;
+            sites.reserve(C);
+
+            for (size_t u = 0; u < N; ++u) {
+                const auto& su = aln.sequences[u].codons;
+                for (size_t v = u + 1; v < N; ++v) {
+                    if (pair_stride > 1 && (pair_idx++ % pair_stride != 0)) continue;
+                    const size_t Lmin = std::min(seq_lens[u], seq_lens[v]);
+                    const size_t Lmax = std::max(seq_lens[u], seq_lens[v]);
+                    if (Lmin < 5 || Lmax > Lmin * 2) continue;
+                    const auto& sv = aln.sequences[v].codons;
+
+                    sites.clear();
+                    size_t aa_matches = 0;
+                    Scalar sum_dnt = 0.0, sum_daa = 0.0;
+                    for (size_t c = 0; c < C; ++c) {
+                        int8_t c1 = su[c];
+                        int8_t c2 = sv[c];
+                        if (c1 < 0 || c2 < 0) continue;
+                        Scalar d_nt = 0.0, d_aa = 0.0;
+                        if (c1 == c2) {
+                            aa_matches++;
+                        } else {
+                            const auto& diff = gcode.diff_matrix[c1][c2];
+                            d_nt = static_cast<Scalar>(diff.num_diffs) / 3.0;
+                            if (diff.synonymous) {
+                                aa_matches++;
+                            } else {
+                                d_aa = aa_phys_dist(gcode.sense_codon_aa[c1], gcode.sense_codon_aa[c2]);
+                            }
+                        }
+                        sites.push_back({c1, c2, d_nt, d_aa});
+                        sum_dnt += d_nt;
+                        sum_daa += d_aa;
+                    }
+                    if (sites.size() < Lmin / 2 || sites.size() < 5 || sum_dnt <= 1e-9) continue;
+                    const Scalar pair_aa_id = static_cast<Scalar>(aa_matches) / static_cast<Scalar>(sites.size());
+                    if (pair_aa_id < 0.35) continue;
+                    qualifying_pairs++;
+
+                    for (const auto& s_rec : sites) {
+                        cnt_all.add_codon_pair(s_rec.c1, s_rec.c2, gcode);
+                    }
+                    Scalar mean_dnt = sum_dnt / static_cast<Scalar>(sites.size());
+                    Scalar mean_daa = sum_daa / static_cast<Scalar>(sites.size());
+                    int M = static_cast<int>(sites.size());
+                    for (int k = 0; k < M; ++k) {
+                        int w0 = std::max(0, k - 2);
+                        int w1 = std::min(M - 1, k + 2);
+                        Scalar win_dnt = 0.0, win_daa = 0.0;
+                        for (int w = w0; w <= w1; ++w) {
+                            win_dnt += sites[static_cast<size_t>(w)].d_nt;
+                            win_daa += sites[static_cast<size_t>(w)].d_aa;
+                        }
+                        win_dnt /= static_cast<Scalar>(w1 - w0 + 1);
+                        win_daa /= static_cast<Scalar>(w1 - w0 + 1);
+                        bool is_loop = (mean_daa > 1e-9) ? (win_daa > mean_daa) : (win_dnt > mean_dnt);
+                        Scalar r_site = (mean_daa > 1e-9)
+                            ? 0.5 * (sites[static_cast<size_t>(k)].d_nt / mean_dnt + sites[static_cast<size_t>(k)].d_aa / mean_daa)
+                            : (sites[static_cast<size_t>(k)].d_nt / mean_dnt);
+                        if (!is_loop) {
+                            n_core++;
+                            sum_r_core += r_site;
+                            cnt_core.add_codon_pair(sites[static_cast<size_t>(k)].c1, sites[static_cast<size_t>(k)].c2, gcode);
+                        } else {
+                            n_loop++;
+                            sum_r_loop += r_site;
+                            cnt_loop.add_codon_pair(sites[static_cast<size_t>(k)].c1, sites[static_cast<size_t>(k)].c2, gcode);
+                        }
+                    }
+                }
+            }
+
+            if (qualifying_pairs < 3 && total_pairs >= 3 && N <= 64) {
+                std::vector<std::vector<int8_t>> tc(N);
+                for (size_t t = 0; t < N; ++t) {
+                    tc[t].reserve(C);
+                    for (int8_t c : aln.sequences[t].codons) {
+                        if (c >= 0) tc[t].push_back(c);
+                    }
+                }
+                return calibrate(tc, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            }
+
+            EmpRegimeParams emp_all = cnt_all.finalize(mu0_daa, var0_daa, syn_to_ns_opp_ratio, opp_1_to_2, opp_1_to_3);
+            m.emp_core = cnt_core.finalize(mu0_daa, var0_daa, syn_to_ns_opp_ratio, opp_1_to_2, opp_1_to_3);
+            m.emp_loop = cnt_loop.finalize(mu0_daa, var0_daa, syn_to_ns_opp_ratio, opp_1_to_2, opp_1_to_3);
+            m.emp_core.theta_ct = emp_all.theta_ct;
+            m.emp_core.theta_tv = emp_all.theta_tv;
+            m.emp_loop.theta_ct = emp_all.theta_ct;
+            m.emp_loop.theta_tv = emp_all.theta_tv;
+
+            if (n_core > 0 && n_loop > 0) {
+                Scalar w_l = static_cast<Scalar>(n_loop) / static_cast<Scalar>(n_core + n_loop);
+                Scalar r_c = sum_r_core / static_cast<Scalar>(n_core);
+                Scalar r_l = sum_r_loop / static_cast<Scalar>(n_loop);
+                m.w_loop = std::clamp<Scalar>(w_l, 0.10, 0.60);
+                m.rho_loop_to_core = std::clamp<Scalar>(r_l / std::max<Scalar>(0.28, r_c), 1.5, 11.0);
+            }
+
+            m.q_core.build(m.emp_core, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            m.q_loop.build(m.emp_loop, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
+            return m;
         }
     };
 
@@ -857,8 +1027,8 @@ public:
             }
         }
 
-        const double SCALER_THRESH = 1e-150;
-        const double SCALER_UP = 1e150;
+        const double SCALER_THRESH = hyphy::core::kLikelihoodScalerThresh;
+        const double SCALER_UP = hyphy::core::kLikelihoodScalerUp;
 
         auto process_col = [&](size_t w,
                                std::vector<Vector>& D_node,
@@ -2644,7 +2814,11 @@ public:
     // =========================================================================
     // Full 3-Stage Execution Pipeline
     // =========================================================================
-    JointAlignResult run(const Alignment& input_aln, std::optional<Tree> starting_tree = std::nullopt) {
+    JointAlignResult run(
+        const Alignment& input_aln,
+        std::optional<Tree> starting_tree = std::nullopt,
+        bool skip_aligned_admission_audit = false
+    ) {
         auto t0 = std::chrono::steady_clock::now();
         if (input_aln.num_taxa < 3) {
             throw std::runtime_error(
@@ -2845,7 +3019,7 @@ public:
         }
 
         // Compute pairwise amino-acid identity and homology Z-scores across the aligned cohort for the audit report
-        {
+        if (!skip_aligned_admission_audit) {
             const size_t n_tax_adm = cur_aln.num_taxa;
             const size_t total_pairs = n_tax_adm * (n_tax_adm - 1) / 2;
             std::vector<Scalar> max_ids(n_tax_adm, 0.0);
@@ -3082,6 +3256,9 @@ public:
         res.initial_tree = mg_fit.tree;
         res.optimized_tree = mg_fit.tree;
         res.initial_mg94_log_l = mg_fit.log_likelihood;
+        res.has_fitted_baseline = true;
+        res.fitted_gtr_params = gtr_fit.params;
+        res.fitted_mg94_params = mg_params;
 
         if (!settings.quiet) {
             std::ostringstream ss;
@@ -3276,26 +3453,29 @@ public:
             Tree net_tree = res.ohmic_network.collapsed_tree;
             res.extended_newick = net_tree.to_extended_newick(true, true);
 
-            res.stockholm_alignment = format_stockholm_alignment(
-                res.map_alignment,
-                res.site_homology_posteriors,
-                res.windows,
-                window_taxon_results,
-                res.extended_newick
-            );
-            auto [gfa_str, dot_str] = build_poa_gfa_and_dot(
-                res.map_alignment,
-                res.site_homology_posteriors,
-                res.windows,
-                window_taxon_results,
-                res.site_results
-            );
-            res.poa_gfa = std::move(gfa_str);
-            res.poa_dot = std::move(dot_str);
+            if (settings.emit_poa_and_stockholm) {
+                res.stockholm_alignment = format_stockholm_alignment(
+                    res.map_alignment,
+                    res.site_homology_posteriors,
+                    res.windows,
+                    window_taxon_results,
+                    res.extended_newick
+                );
+                auto [gfa_str, dot_str] = build_poa_gfa_and_dot(
+                    res.map_alignment,
+                    res.site_homology_posteriors,
+                    res.windows,
+                    window_taxon_results,
+                    res.site_results
+                );
+                res.poa_gfa = std::move(gfa_str);
+                res.poa_dot = std::move(dot_str);
+                res.map_alignment.poa_gfa = res.poa_gfa;
+            }
 
+            res.fitted_mg94_params = mg_params;
             res.map_alignment.site_homology_posteriors = res.site_homology_posteriors;
             res.map_alignment.taxon_site_posteriors = res.taxon_site_posteriors;
-            res.map_alignment.poa_gfa = res.poa_gfa;
             res.window_taxon_results = std::move(window_taxon_results);
 
             if (!settings.quiet) {
@@ -5711,14 +5891,106 @@ public:
         };
 
         if (!use_subquadratic_gate3) {
-            #pragma omp parallel for schedule(dynamic)
-            for (size_t a = 0; a < M; ++a) {
-                std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
-                std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
-                std::vector<int8_t> shuf_i, shuf_j;
-                for (size_t b = a + 1; b < M; ++b) {
-                    eval_pair_with_decoys(
-                        a, b, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D, shuf_i, shuf_j);
+            if (M <= 12) {
+                #pragma omp parallel for schedule(dynamic)
+                for (size_t a = 0; a < M; ++a) {
+                    std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
+                    std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
+                    std::vector<int8_t> shuf_i, shuf_j;
+                    for (size_t b = a + 1; b < M; ++b) {
+                        eval_pair_with_decoys(
+                            a, b, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D, shuf_i, shuf_j);
+                    }
+                }
+            } else {
+                // Eliminate the M in (12, 64] 10x decoy cliff:
+                // Evaluate exact real DP on all C(M,2) pairs, but calibrate per-taxon null decoy moments
+                // with K_cal = 8 deterministic shuffled decoy pairs per taxon (8*M DPs vs 16*C(M,2) DPs).
+                constexpr int K_cal = 8;
+                constexpr Scalar nu_0 = 16.0;
+                std::vector<Scalar> tx_mu_id(M, 0.0), tx_var_id(M, 0.0);
+                std::vector<Scalar> tx_mu_dp(M, 0.0), tx_var_dp(M, 0.0);
+
+                #pragma omp parallel for schedule(dynamic)
+                for (size_t a = 0; a < M; ++a) {
+                    std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
+                    std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
+                    std::vector<int8_t> shuf_i = cand_codons[a];
+                    std::vector<int8_t> shuf_j;
+                    std::array<Scalar, K_cal> id_null{};
+                    std::array<Scalar, K_cal> dp_null{};
+                    uint64_t rng_state = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(a) * 1315423911ULL);
+                    Scalar sum_id = 0.0, sum_dp = 0.0;
+                    for (int k = 0; k < K_cal; ++k) {
+                        size_t b = (a + 1 + static_cast<size_t>(k) * std::max<size_t>(1, (M - 1) / K_cal)) % M;
+                        if (b == a) b = (a + 1) % M;
+                        shuf_j = cand_codons[b];
+                        shuffle_codons_det(shuf_i, rng_state);
+                        shuffle_codons_det(shuf_j, rng_state);
+                        auto [dp_k, id_k] = run_semiglobal_banded_dp_pair(
+                            shuf_i, shuf_j, *gcode, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                        id_null[static_cast<size_t>(k)] = id_k;
+                        dp_null[static_cast<size_t>(k)] = dp_k;
+                        sum_id += id_k;
+                        sum_dp += dp_k;
+                    }
+                    Scalar mu_id = sum_id / static_cast<Scalar>(K_cal);
+                    Scalar mu_dp = sum_dp / static_cast<Scalar>(K_cal);
+                    Scalar vid = 0.0, vdp = 0.0;
+                    for (int k = 0; k < K_cal; ++k) {
+                        Scalar di = id_null[static_cast<size_t>(k)] - mu_id;
+                        Scalar dd = dp_null[static_cast<size_t>(k)] - mu_dp;
+                        vid += di * di;
+                        vdp += dd * dd;
+                    }
+                    tx_mu_id[a] = mu_id;
+                    tx_mu_dp[a] = mu_dp;
+                    tx_var_id[a] = vid / static_cast<Scalar>(K_cal - 1);
+                    tx_var_dp[a] = vdp / static_cast<Scalar>(K_cal - 1);
+                }
+
+                #pragma omp parallel for schedule(dynamic)
+                for (size_t a = 0; a < M; ++a) {
+                    std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
+                    std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
+                    const auto& seq_i = cand_codons[a];
+                    const size_t Li = seq_i.size();
+                    if (Li == 0) continue;
+                    for (size_t b = a + 1; b < M; ++b) {
+                        const auto& seq_j = cand_codons[b];
+                        const size_t Lj = seq_j.size();
+                        if (Lj == 0) continue;
+                        auto [norm_dp, aa_id] = run_semiglobal_banded_dp_pair(
+                            seq_i, seq_j, *gcode, prev_M, curr_M, prev_D, curr_D, prev_id_M, curr_id_M, prev_id_D, curr_id_D);
+                        Scalar L_eff = std::max<Scalar>(1.0, static_cast<Scalar>(std::min(Li, Lj)));
+                        Scalar mu_id = 0.5 * (tx_mu_id[a] + tx_mu_id[b]);
+                        Scalar mu_dp = 0.5 * (tx_mu_dp[a] + tx_mu_dp[b]);
+                        Scalar var_id_samp = 0.5 * (tx_var_id[a] + tx_var_id[b]);
+                        Scalar var_dp_samp = 0.5 * (tx_var_dp[a] + tx_var_dp[b]);
+
+                        Scalar p_clamped = std::clamp<Scalar>(mu_id, 0.05, 0.95);
+                        Scalar var_id_plug = (p_clamped * (1.0 - p_clamped)) / L_eff;
+                        Scalar var_dp_plug = (0.35 * 0.35) / L_eff;
+
+                        Scalar var_id_reg = (1.0 + 1.0 / static_cast<Scalar>(K_cal)) *
+                            std::max(var_id_plug, (nu_0 * var_id_plug + static_cast<Scalar>(K_cal - 1) * var_id_samp) /
+                                                  (nu_0 + static_cast<Scalar>(K_cal - 1)));
+                        Scalar var_dp_reg = (1.0 + 1.0 / static_cast<Scalar>(K_cal)) *
+                            std::max(var_dp_plug, (nu_0 * var_dp_plug + static_cast<Scalar>(K_cal - 1) * var_dp_samp) /
+                                                  (nu_0 + static_cast<Scalar>(K_cal - 1)));
+
+                        Scalar z_id = (aa_id - mu_id) / std::max<Scalar>(1e-4, std::sqrt(var_id_reg));
+                        Scalar z_dp = (norm_dp - mu_dp) / std::max<Scalar>(1e-4, std::sqrt(var_dp_reg));
+                        Scalar z_comb = 0.65 * z_id + 0.35 * z_dp;
+
+                        Eigen::Index ea = static_cast<Eigen::Index>(a);
+                        Eigen::Index eb = static_cast<Eigen::Index>(b);
+                        Z_mat(ea, eb) = Z_mat(eb, ea) = z_comb;
+                        ID_mat(ea, eb) = ID_mat(eb, ea) = aa_id;
+                        DP_mat(ea, eb) = DP_mat(eb, ea) = norm_dp;
+                        MuID_mat(ea, eb) = MuID_mat(eb, ea) = mu_id;
+                        eval_mask(ea, eb) = eval_mask(eb, ea) = 1;
+                    }
                 }
             }
         } else {
@@ -6168,7 +6440,7 @@ public:
         auto [admitted_seqs, adm_report] = triage_and_admit_unaligned_sequences(unaligned_seqs, gcode, settings);
         auto [de_novo_aln, de_novo_tree] = build_de_novo_codon_alignment_and_tree(
             admitted_seqs, gcode, settings, &adm_report.admitted_dp_similarity);
-        auto res = run(de_novo_aln, starting_tree.has_value() ? starting_tree : std::optional<Tree>(de_novo_tree));
+        auto res = run(de_novo_aln, starting_tree.has_value() ? starting_tree : std::optional<Tree>(de_novo_tree), true);
         {
             std::vector<size_t> adm_lens;
             adm_lens.reserve(admitted_seqs.size());

@@ -35,15 +35,29 @@ TEST_CASE("Report: analysis detection agrees with the shared test vectors") {
 }
 
 TEST_CASE("Report: analyses without a viewer are refused instead of rendered as FEL") {
-    CHECK_THROWS_AS(render_html(R"J({"analysis": {"id": "busted"}})J", "x.json"), std::runtime_error);
+    CHECK_THROWS_AS(render_html(R"J({"analysis": {"id": "bgm"}})J", "x.json"), std::runtime_error);
     CHECK_THROWS_AS(render_html(R"J({"analysis": {}})J", "x.json"), std::runtime_error);
     CHECK_THROWS_AS(render_html("not json", "x.json"), std::runtime_error);
     try {
-        render_html(R"J({"analysis": {"id": "busted"}})J", "x.json");
+        render_html(R"J({"analysis": {"id": "bgm"}})J", "x.json");
     } catch (const std::runtime_error& e) {
-        CHECK(std::string(e.what()).find("busted") != std::string::npos);
+        CHECK(std::string(e.what()).find("bgm") != std::string::npos);
         CHECK(std::string(e.what()).find("FEL") != std::string::npos);
     }
+
+    // Methods without a custom hyphy-eye element render a self-contained standalone summary report
+    std::string busted = render_html(
+        R"J({"analysis": {"id": "busted"}, "dataset": {"taxa": ["</script><script>alert(1)</script>"], "codon_sites": 10}})J",
+        "<evil>&.json");
+    CHECK(busted.find("BUSTED &bull; Gene-Wide Episodic Selection") != std::string::npos);
+    CHECK(busted.find("<hyphy-fel-viewer") == std::string::npos);
+    CHECK(count(busted, "</script>") == 1);
+    CHECK(busted.find("\\u003c/script>\\u003cscript>alert(1)\\u003c/script>") != std::string::npos);
+    CHECK(busted.find("&lt;evil&gt;&amp;.json") != std::string::npos);
+    CHECK(busted.find("<script src") == std::string::npos);
+    CHECK(busted.find("<link") == std::string::npos);
+    CHECK(busted.find("http") == std::string::npos);
+    CHECK(busted.find("@import") == std::string::npos);
 }
 
 TEST_CASE("Report: FEL and MEME reports embed the viewer, stylesheet and data") {

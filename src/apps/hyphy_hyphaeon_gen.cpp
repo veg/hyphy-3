@@ -313,6 +313,11 @@ int run_hyphaeon_gen(int argc, char* argv[]) {
                 return 1;
             }
             ffs << res.asr_result->to_fasta();
+            ffs.flush();
+            if (!ffs) {
+                std::cerr << Console::danger("Error: failed while writing ASR FASTA output to ") << asr_fasta_file << "\n";
+                return 1;
+            }
         }
     }
 
@@ -324,6 +329,11 @@ int run_hyphaeon_gen(int argc, char* argv[]) {
             return 1;
         }
         hfs << html_str;
+        hfs.flush();
+        if (!hfs) {
+            std::cerr << Console::danger("Error: failed while writing HTML report to ") << html_file << "\n";
+            return 1;
+        }
     }
 
     auto t1 = std::chrono::high_resolution_clock::now();

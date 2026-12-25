@@ -263,7 +263,8 @@ static int run_relax_impl(int argc, char* argv[], bool force_esm) {
     }
 
     finalize_common_cli_options(cli, invoked_as_esm ? ".ESM_RELAX.json" : ".RELAX.json");
-    print_relax_banner(invoked_as_esm || cli.use_esm);
+    ScopedQuietCout quiet_guard(cli.quiet);
+    if (!cli.quiet) print_relax_banner(invoked_as_esm || cli.use_esm);
 
     auto start_time = std::chrono::high_resolution_clock::now();
     std::string start_iso = Provenance::current_iso8601();
