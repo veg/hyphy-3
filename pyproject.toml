@@ -5,8 +5,8 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "hyphy3"
 # Packaging version: must match the git release tag (vX.Y.Z -> "X.Y.Z").
-# "3.0.0" here previously made pip-visible metadata disagree with the v0.3.0 tag.
-version = "0.3.0"
+# "3.0.0" here previously made pip-visible metadata disagree with the v0.3.1 tag.
+version = "0.3.1"
 description = "Next-generation high-performance molecular evolution and phylogenetics (C++ core with nanobind Python bindings)"
 readme = "README.md"
 license = "MIT"

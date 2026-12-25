@@ -39,7 +39,7 @@ class TestHyPhy3Python(unittest.TestCase):
             match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
             self.assertIsNotNone(match, f"Version not found in {pyproject_path}")
             expected_version = match.group(1)
-        self.assertEqual(expected_version, "0.3.0")
+        self.assertEqual(expected_version, "0.3.1")
         self.assertEqual(hyphy3.__version__, expected_version)
         code = hyphy3.GeneticCode.universal()
         self.assertEqual(code.name, "Universal")
