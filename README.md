@@ -136,7 +136,16 @@ ctest -LE deep --output-on-failure
 ./hyphy3 busted --alignment ../benchmarks/data/adh.nex --auto --threads 8
 ```
 
-### 3. Python 3 API (`_hyphy3`)
+### 3. Community Packages (Arch Linux AUR)
+
+Community-maintained packages for Arch Linux are available in the AUR (maintained by [`@Panahifarah`](https://github.com/Panahifarah)):
+
+- **[`hyphy3`](https://aur.archlinux.org/packages/hyphy3)**: HyPhy 3 native C++20 CLI (e.g., `yay -S hyphy3` or `paru -S hyphy3`).
+- **[`hyphy`](https://aur.archlinux.org/packages/hyphy)**: Legacy HyPhy 2.5.x series; can be installed side by side with `hyphy3`.
+
+> **Note:** These are community packages, not official HyPhy releases. Please report packaging issues on the respective AUR package pages.
+
+### 4. Python 3 API (`_hyphy3`)
 
 ```bash
 pip install .
@@ -155,7 +164,7 @@ for r in fel.run():
         print(f"Site {r.site_index + 1}: dN/dS = {r.beta / r.alpha:.2f}, p = {r.p_value:.4g}")
 ```
 
-### 4. Rebuild the WebAssembly Bundle (`web/hyphy3_walrus.js`)
+### 5. Rebuild the WebAssembly Bundle (`web/hyphy3_walrus.js`)
 
 Requires the [Emscripten SDK (`em++`)](https://emscripten.org):
 
