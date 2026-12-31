@@ -5876,11 +5876,12 @@
       const isConstrainedToggle = (String(s.exchangeability_mode || '').indexOf('Constrained Toggle') === 0);
       const minP = getSiteMinP(s, cladeTriggered);
       const minQ = getSiteMinQ(s, cladeTriggered);
+      const fdrThr = (typeof stage3Data?.analysis?.fdr_threshold === 'number' && Number.isFinite(stage3Data.analysis.fdr_threshold)) ? stage3Data.analysis.fdr_threshold : 0.10;
       if (cls === 'Oligo-Allelic Balancing') return 'balancing';
-      if (cls.indexOf('Diversifying') !== -1 && minP <= 0.05 && minQ <= 0.10) return 'positive';
-      if (cladeTriggered && (s.contrast_fel_p_value <= 0.05 || cls === 'Regime-Specific Shift') && (s.contrast_fel_bh_q ?? minQ) <= 0.10) return 'contrast';
+      if (cls.indexOf('Diversifying') !== -1 && minP <= 0.05 && minQ <= fdrThr) return 'positive';
+      if (cladeTriggered && (s.contrast_fel_p_value <= 0.05 || cls === 'Regime-Specific Shift') && (s.contrast_fel_bh_q ?? minQ) <= fdrThr) return 'contrast';
       if (isBal) return 'balancing';
-      if (!isConstrainedToggle && s.key_property_driver && s.key_property_driver.length > 0 && (s.exchangeability_p_value ?? 1.0) <= 0.05 && (s.exchangeability_bh_q ?? 1.0) <= 0.10) return 'prime';
+      if (!isConstrainedToggle && s.key_property_driver && s.key_property_driver.length > 0 && (s.exchangeability_p_value ?? 1.0) <= 0.05 && (s.exchangeability_bh_q ?? 1.0) <= fdrThr) return 'prime';
       if (cls.indexOf('Purifying') !== -1) return 'purifying';
       if (cls === 'Invariant') return 'invariant';
       return 'neutral';
@@ -6875,9 +6876,10 @@
 
     function exportStage3SiteAtlasCsv() {
       if (!stage3Data || !stage3Data.site_atlas) return;
-      let csv = 'site,classification,spatial_domain,alpha,beta_pervasive,fel_p,beta_plus,meme_p,contrast_fel_p,simes_q,expected_nonsyn_subs,aa_neff,key_property_driver,exchangeability_mode,toggle_active_set,toggle_n_aa,toggle_omega_in,toggle_omega_out,toggle_p_joint,toggle_bh_q,toggle_parsimony_in,toggle_frac_depth_shared,toggle_regime\n';
+      const fin = (v, fb) => (typeof v === 'number' && Number.isFinite(v)) ? v : fb;
+      let csv = 'site,classification,spatial_domain,alpha,beta_pervasive,fel_p,beta_plus,meme_p,contrast_fel_p,simes_q,purifying_bh_q,fdr_family,expected_nonsyn_subs,aa_neff,key_property_driver,exchangeability_mode,toggle_active_set,toggle_n_aa,toggle_omega_in,toggle_omega_out,toggle_p_joint,toggle_bh_q,toggle_parsimony_in,toggle_frac_depth_shared,toggle_regime\n';
       stage3Data.site_atlas.forEach(s => {
-        csv += `${s.site},"${(s.classification || '').replace(/"/g, '""')}","${(s.spatial_domain || '').replace(/"/g, '""')}",${Number(s.alpha || 0).toFixed(4)},${Number(s.beta_pervasive || 0).toFixed(4)},${Number(s.fel_p_value || 1).toExponential(4)},${Number(s.beta_plus || 0).toFixed(4)},${Number(s.meme_p_value || 1).toExponential(4)},${Number(s.contrast_fel_p_value || 1).toExponential(4)},${Number(s.simes_omnibus_q || 1).toFixed(4)},${Number(s.expected_nonsyn_subs || 0).toFixed(2)},${Number(s.effective_aa_alphabet || 1).toFixed(2)},"${(s.key_property_driver || '').replace(/"/g, '""')}","${(s.exchangeability_mode || '').replace(/"/g, '""')}","${(s.toggle_active_set || '').replace(/"/g, '""')}",${Number(s.toggle_n_aa || 0)},${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(4) : ''},${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(4) : ''},${s.toggle_p_joint != null ? Number(s.toggle_p_joint).toExponential(4) : ''},${s.toggle_bh_q != null ? Number(s.toggle_bh_q).toFixed(4) : ''},${Number(s.toggle_parsimony_in || 0)},${s.toggle_frac_depth_shared != null ? Number(s.toggle_frac_depth_shared).toFixed(4) : ''},"${(s.toggle_regime || '').replace(/"/g, '""')}"\n`;
+        csv += `${s.site},"${(s.classification || '').replace(/"/g, '""')}","${(s.spatial_domain || '').replace(/"/g, '""')}",${fin(s.alpha, 0).toFixed(4)},${fin(s.beta_pervasive, 0).toFixed(4)},${fin(s.fel_p_value, 1).toExponential(4)},${fin(s.beta_plus, 0).toFixed(4)},${fin(s.meme_p_value, 1).toExponential(4)},${fin(s.contrast_fel_p_value, 1).toExponential(4)},${fin(s.simes_omnibus_q, 1).toFixed(4)},${typeof s.purifying_bh_q === 'number' && Number.isFinite(s.purifying_bh_q) ? s.purifying_bh_q.toFixed(4) : ''},"${(s.fdr_family || '').replace(/"/g, '""')}",${fin(s.expected_nonsyn_subs, 0).toFixed(2)},${fin(s.effective_aa_alphabet, 1).toFixed(2)},"${(s.key_property_driver || '').replace(/"/g, '""')}","${(s.exchangeability_mode || '').replace(/"/g, '""')}","${(s.toggle_active_set || '').replace(/"/g, '""')}",${fin(s.toggle_n_aa, 0)},${s.toggle_omega_in != null && Number.isFinite(s.toggle_omega_in) ? Number(s.toggle_omega_in).toFixed(4) : ''},${s.toggle_omega_out != null && Number.isFinite(s.toggle_omega_out) ? Number(s.toggle_omega_out).toFixed(4) : ''},${s.toggle_p_joint != null && Number.isFinite(s.toggle_p_joint) ? Number(s.toggle_p_joint).toExponential(4) : ''},${s.toggle_bh_q != null && Number.isFinite(s.toggle_bh_q) ? Number(s.toggle_bh_q).toFixed(4) : ''},${fin(s.toggle_parsimony_in, 0)},${s.toggle_frac_depth_shared != null && Number.isFinite(s.toggle_frac_depth_shared) ? Number(s.toggle_frac_depth_shared).toFixed(4) : ''},"${(s.toggle_regime || '').replace(/"/g, '""')}"\n`;
       });
       const base = (currentDatasetLabel || 'cohort').replace(/\.[^.]+$/, '');
       downloadBlob(`${base}.stage3_site_atlas.csv`, csv, 'text/csv');

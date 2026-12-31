@@ -278,7 +278,37 @@ int main() {
         auto res_bg = c_eng.run_from_alignment(bglobin, bglobin_tree);
         assert(res_bg.gene_wide.sink_null_log_l_gain > 0.0);
         assert(res_bg.gene_wide.sink_null_log_l_gain < 20.0);
-        std::cout << "[PASS] bglobin.nex BUSTED-E Error-Sink Null Gain (gain="
+        assert(res_bg.gene_wide.has_gene_wide_positive_selection == true);
+        assert(res_bg.gene_wide.busted_p_value < 1e-6);
+
+        auto j_bg = nlohmann::json::parse(CharacterizeEngine::to_json(res_bg));
+        size_t n_fdr_sig = 0, n_fdr_div = 0, n_fdr_pur = 0;
+        for (const auto& s : j_bg["site_atlas"]) {
+            assert(s.contains("purifying_p_value"));
+            assert(s.contains("purifying_bh_q"));
+            assert(s.contains("fdr_significant"));
+            assert(s.contains("fdr_family"));
+            bool sig = s["fdr_significant"].get<bool>();
+            std::string fam = s["fdr_family"].get<std::string>();
+            if (sig) n_fdr_sig++;
+            if (fam == "diversifying") n_fdr_div++;
+            else if (fam == "purifying") n_fdr_pur++;
+            else assert(fam == "none" && !sig);
+        }
+        assert(n_fdr_sig == j_bg["summary_counts"]["sites_simes_fdr_significant"].get<size_t>());
+        assert(n_fdr_div == j_bg["summary_counts"]["sites_simes_diversifying"].get<size_t>());
+        assert(n_fdr_pur == j_bg["summary_counts"]["sites_simes_purifying"].get<size_t>());
+
+        std::string html_bg = CharacterizeEngine::render_standalone_html(res_bg, "bglobin.nex");
+        assert(html_bg.find("function getFdrThreshold(") != std::string::npos);
+        assert(html_bg.find("function getSiteFdrFamily(") != std::string::npos);
+        assert(html_bg.find("function isSiteFdrSignificant(") != std::string::npos);
+        assert(html_bg.find("s.simes_omnibus_q || 1.0") == std::string::npos);
+        assert(html_bg.find("s.simes_omnibus_q <= 0.10") == std::string::npos);
+
+        std::cout << "[PASS] bglobin.nex BUSTED-E Verdict, Family FDR Parity ("
+                  << n_fdr_sig << "=" << n_fdr_div << "div+" << n_fdr_pur
+                  << "pur), & HTML Renderer Guards (gain="
                   << res_bg.gene_wide.sink_null_log_l_gain << ", p=" << res_bg.gene_wide.busted_p_value
                   << ", err_w=" << res_bg.gene_wide.error_sink_weight << ") (#31)\n";
     }

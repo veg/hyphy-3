@@ -325,6 +325,10 @@ struct UnifiedSiteAtlasEntry {
     Scalar simes_omnibus_div_q = 1.0;
     Scalar simes_omnibus_p = 1.0;
     Scalar simes_omnibus_q = 1.0;
+    Scalar purifying_p_value = 1.0;
+    Scalar purifying_bh_q = 1.0;
+    bool fdr_significant = false;
+    std::string fdr_family = "none"; // "diversifying" | "purifying" | "none"
     std::string classification = "Neutral";
     bool rigid_alignment_artifact_eliminated = false;
 
@@ -1215,6 +1219,10 @@ public:
                 {"simes_omnibus_div_q", finite_or_null(s.simes_omnibus_div_q)},
                 {"simes_omnibus_p", finite_or_null(s.simes_omnibus_p)},
                 {"simes_omnibus_q", finite_or_null(s.simes_omnibus_q)},
+                {"purifying_p_value", finite_or_null(s.purifying_p_value)},
+                {"purifying_bh_q", finite_or_null(s.purifying_bh_q)},
+                {"fdr_significant", s.fdr_significant},
+                {"fdr_family", s.fdr_family},
                 {"classification", s.classification},
                 {"artifact_eliminated", s.rigid_alignment_artifact_eliminated}
             };
@@ -2258,13 +2266,45 @@ const siteByNumber = {};
 const branchByName = {};
 (DATA.branch_profiles || []).forEach(b => { branchByName[b.branch_name] = b; });
 
+function isFiniteNum(x) {
+  return typeof x === 'number' && Number.isFinite(x);
+}
+function finiteOr(x, fallback) {
+  return isFiniteNum(x) ? x : fallback;
+}
+function pAtMost(x, thr) {
+  return isFiniteNum(x) && x <= thr;
+}
+function pAbove(x, thr) {
+  return isFiniteNum(x) && x > thr;
+}
+function getFdrThreshold() {
+  const t = DATA && DATA.analysis ? DATA.analysis.fdr_threshold : undefined;
+  return (isFiniteNum(t) && t >= 0 && t <= 1) ? t : 0.10;
+}
+function getSiteFdrFamily(s, thr = getFdrThreshold()) {
+  if (!s || s.artifact_eliminated) return 'none';
+  if (pAtMost(s.simes_omnibus_div_q, thr)) return 'diversifying';
+  if (Object.prototype.hasOwnProperty.call(s, 'purifying_bh_q')) {
+    return (pAtMost(s.purifying_bh_q, thr) && isFiniteNum(s.alpha) && isFiniteNum(s.beta_pervasive) && s.alpha > s.beta_pervasive)
+      ? 'purifying' : 'none';
+  }
+  if (pAtMost(s.simes_omnibus_q, thr)) {
+    return (isFiniteNum(s.alpha) && isFiniteNum(s.beta_pervasive) && s.alpha > s.beta_pervasive)
+      ? 'purifying' : 'diversifying';
+  }
+  return 'none';
+}
+function isSiteFdrSignificant(s, thr = getFdrThreshold()) {
+  return getSiteFdrFamily(s, thr) !== 'none';
+}
 function fmtP(p) {
-  if (p === null || p === undefined || isNaN(p)) return '—';
+  if (!isFiniteNum(p)) return '—';
   if (p < 1e-4) return p.toExponential(1);
   return p.toFixed(4);
 }
 function fmtNum(x, d = 2) {
-  if (x === null || x === undefined || isNaN(x)) return '—';
+  if (!isFiniteNum(x)) return '—';
   return Number(x).toFixed(d);
 }
 function escHtml(s) {
@@ -2308,8 +2348,8 @@ function getClassificationPillClass(cls) {
 }
 
 function isDfelDiscordant(s) {
-  const fSig = s.fel_p_value <= 0.05;
-  const dSig = s.dfel_p_value <= 0.05;
+  const fSig = pAtMost(s.fel_p_value, 0.05);
+  const dSig = pAtMost(s.dfel_p_value, 0.05);
   return fSig !== dSig;
 }
 
@@ -2333,7 +2373,7 @@ function renderHeaderAndRibbon() {
   const nArt = (DATA.site_atlas || []).filter(s => s.artifact_eliminated).length;
   const nBridges = bridges.length;
   const nDisc = (DATA.site_atlas || []).filter(isDfelDiscordant).length;
-  const nUnmasked = (DATA.site_atlas || []).filter(s => s.dfel_p_value <= 0.05 && s.fel_p_value > 0.05).length;
+  const nUnmasked = (DATA.site_atlas || []).filter(s => pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05)).length;
 
   const stages = [
     {
@@ -2485,8 +2525,9 @@ function renderOverviewTab() {
 
   sites.forEach(s => {
     const cx = xOf(s.site);
-    const qLog = Math.min(maxUp, -Math.log10(Math.max(s.simes_omnibus_q || 1.0, 1e-5)));
     const cls = s.classification || 'Neutral';
+    const qPlot = (cls.includes('Purifying') && isFiniteNum(s.purifying_bh_q)) ? s.purifying_bh_q : finiteOr(s.simes_omnibus_q, 1.0);
+    const qLog = Math.min(maxUp, -Math.log10(Math.max(qPlot, 1e-5)));
 
     let upVal = 0, downVal = 0, barCol = '#94a3b8';
     const isConstrainedToggle = (s.exchangeability_mode || '').startsWith('Constrained Toggle');
@@ -2496,8 +2537,8 @@ function renderOverviewTab() {
     } else if (cls.includes('Balancing')) {
       upVal = Math.max(0.9, qLog);
       barCol = '#0d9488';
-    } else if (cls.includes('Toggle') || cls.includes('Convergent') || (!isConstrainedToggle && s.max_convergent_transitions >= 3 && s.exchangeability_p_value <= 0.05)) {
-      upVal = Math.max(0.7, Math.min(3.4, -Math.log10(Math.max(s.exchangeability_p_value || 1.0, 1e-4))));
+    } else if (cls.includes('Toggle') || cls.includes('Convergent') || (!isConstrainedToggle && s.max_convergent_transitions >= 3 && pAtMost(s.exchangeability_p_value, 0.05))) {
+      upVal = Math.max(0.7, Math.min(3.4, -Math.log10(Math.max(finiteOr(s.exchangeability_p_value, 1.0), 1e-4))));
       barCol = '#0d9488';
     } else if (cls.includes('Purifying')) {
       downVal = Math.max(0.5, qLog);
@@ -2544,7 +2585,7 @@ function renderOverviewTab() {
     <p style="margin-bottom:8px;"><b>1. Homology, Indel &amp; Reticulation Integrity (Stages 0–2):</b> Across <b>${aln.num_taxa}</b> admitted sequences and <b>${aln.num_codons}</b> codons, POA column homology achieved mean posterior <b>PP = ${fmtNum(aln.option5_mean_column_posterior, 4)}</b> (min <b>${fmtNum(aln.option5_min_column_posterior, 3)}</b>), with <b>${aln.branch_indel_events || 0}</b> branch indel events. ${bridges.length > 0 ? `Ohmic Wheatstone screening localized <b>${bridges.length} recombination / gene-conversion bridge(s)</b> and routed their site likelihood cavities through local SPR topologies.` : `No non-tree-like recombination bridges exceeded the routing threshold.`}</p>
     <p style="margin-bottom:8px;"><b>2. Compositional Drift &amp; Lineage Regimes (Stage 3):</b> 3rd-codon-position nucleotide heterogeneity reported <b>CP3 &chi;&sup2; = ${fmtNum(comp.chi2_cp3, 1)}</b> (p = <b>${fmtP(comp.p_value_cp3)}</b>), activating <b>${comp.directional_drift_active ? 'Non-Reversible 3-Regime Directional Softmax Kernels (dFEL)' : 'Stationary Reversible Codon Kernels (FEL)'}</b>. Lineage-specific core-invasion screening flagged <b>${counts.branches_loss_of_constraint || 0} branch(es)</b> for potential relaxation of purifying core constraint.</p>
     <p style="margin-bottom:8px;"><b>3. Gene-Wide Selection &amp; 1D Architecture (Stage 4):</b> Error-compensated <b>BUSTED-E</b> ${gw.has_positive_selection ? '<b style="color:#dc2626;">detected statistically significant gene-wide episodic diversifying selection</b>' : '<b>did not detect gene-wide diversifying selection</b>'} (LRT = <b>${fmtNum(gw.lrt, 2)}</b>, p = <b>${fmtP(gw.p_value)}</b>). 1D spatial segmentation partitioned the protein into <b>${domains.length} selective domain(s)</b> and <b>${islands.length} synonymous constraint island(s)</b>.</p>
-    <p><b>4. Site &amp; Mechanism Resolution (Stage 5):</b> Active-set polish identified <b>${counts.sites_episodic_diversifying || 0} episodic diversifying</b> (MEME), <b>${counts.sites_pervasive_diversifying || 0} pervasive diversifying</b> (${comp.directional_drift_active ? 'dFEL' : 'FEL'}), <b>${counts.sites_pervasive_purifying || 0} pervasive purifying</b>, and <b>${counts.sites_exchangeability_or_convergent || 0} convergent / amino-acid toggle</b> sites (${counts.sites_simes_fdr_significant || 0} significant at Simes FDR q &le; 0.10).</p>
+    <p><b>4. Site &amp; Mechanism Resolution (Stage 5):</b> Active-set polish identified <b>${counts.sites_episodic_diversifying || 0} episodic diversifying</b> (MEME), <b>${counts.sites_pervasive_diversifying || 0} pervasive diversifying</b> (${comp.directional_drift_active ? 'dFEL' : 'FEL'}), <b>${counts.sites_pervasive_purifying || 0} pervasive purifying</b>, and <b>${counts.sites_exchangeability_or_convergent || 0} convergent / amino-acid toggle</b> sites (${counts.sites_simes_fdr_significant || 0} significant at BH/Simes FDR q &le; ${fmtNum(getFdrThreshold(), 2)}: ${counts.sites_simes_diversifying || 0} diversifying, ${counts.sites_simes_purifying || 0} purifying).</p>
     ${mca.triggered ? `<div style="margin-top:10px;padding:8px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;color:#991b1b;font-weight:600;font-size:12px;">&#9888; Mutational Context Alert: ${escHtml(mca.alert_summary)}</div>` : ''}
   `;
 
@@ -2576,7 +2617,8 @@ function hoverCodon(evt, siteNum) {
   const html = `
     <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Codon ${s.site} &bull; ${escHtml(s.classification)}</div>
     <div>Domain: <b>${escHtml(s.spatial_domain)}</b> ${s.in_synonymous_island ? '<span style="color:#4ade80;">[Synonymous Island]</span>' : ''}</div>
-    <div>Simes Omnibus: <b>p = ${fmtP(s.simes_omnibus_p)}</b> (BH q = ${fmtNum(s.simes_omnibus_q, 3)})</div>
+    <div>Diversifying Simes: <b>p = ${fmtP(s.simes_omnibus_div_p ?? s.simes_omnibus_p)}</b> (BH q = ${fmtNum(s.simes_omnibus_div_q ?? s.simes_omnibus_q, 3)})</div>
+    ${isFiniteNum(s.purifying_bh_q) ? `<div>Purifying BH q = <b>${fmtNum(s.purifying_bh_q, 3)}</b> &bull; FDR Call: <b>${escHtml(getSiteFdrFamily(s))}</b></div>` : `<div>FDR Call: <b>${escHtml(getSiteFdrFamily(s))}</b></div>`}
     <div>Rates: <b>&alpha; = ${fmtNum(s.alpha, 2)}</b>, <b>&beta;<sub>perv</sub> = ${fmtNum(s.beta_pervasive, 2)}</b>, <b>&beta;<sup>+</sup> = ${fmtNum(s.beta_plus, 2)}</b></div>
     <div>FEL p = <b>${fmtP(s.fel_p_value)}</b> &bull; dFEL p = <b>${fmtP(s.dfel_p_value)}</b> &bull; MEME p = <b>${fmtP(s.meme_p_value)}</b></div>
     <div>Convergence: <b>${s.max_convergent_transitions || 0} lineages (&rarr; ${escHtml(s.dominant_target_aa)})</b>, N<sub>eff</sub> = ${fmtNum(s.effective_aa_alphabet, 2)}</div>
@@ -2972,8 +3014,8 @@ function renderPhylogram() {
     if (mode === 'gc3') {
       return { col: gc3Color((bp.gc_cp3 || 0.5) * 100), w: 2.3 };
     } else if (mode === 'absrel') {
-      if (bp.absrel_holm_p <= 0.05) return { col: '#dc2626', w: 3.4 };
-      if (bp.absrel_p_value <= 0.05) return { col: '#ea580c', w: 2.8 };
+      if (pAtMost(bp.absrel_holm_p, 0.05)) return { col: '#dc2626', w: 3.4 };
+      if (pAtMost(bp.absrel_p_value, 0.05)) return { col: '#ea580c', w: 2.8 };
       return { col: '#cbd5e1', w: 1.5 };
     } else if (mode === 'relax') {
       if ((bp.relax_call || '').includes('Intensified')) return { col: '#dc2626', w: 3.0 };
@@ -3023,8 +3065,8 @@ function renderPhylogram() {
       let badge = '';
       if (bp) {
         if (mode === 'gc3') badge = ` (${fmtNum((bp.gc_cp3 || 0) * 100, 0)}% GC3)`;
-        else if (mode === 'absrel' && bp.absrel_p_value <= 0.05) badge = ` [ω+=${fmtNum(bp.omega_plus, 1)}, p=${fmtP(bp.absrel_p_value)}]`;
-        else if (mode === 'relax' && bp.relax_p_value <= 0.05) badge = ` [K=${fmtNum(bp.relax_k, 2)}]`;
+        else if (mode === 'absrel' && pAtMost(bp.absrel_p_value, 0.05)) badge = ` [ω+=${fmtNum(bp.omega_plus, 1)}, p=${fmtP(bp.absrel_p_value)}]`;
+        else if (mode === 'relax' && pAtMost(bp.relax_p_value, 0.05)) badge = ` [K=${fmtNum(bp.relax_k, 2)}]`;
         else if (mode === 'lof' && bp.lof_flagged) badge = ` [LoF / Pseudogene]`;
         else if (mode === 'lof' && bp.constraint_anomaly_tier === 'Localized_Core_Cluster_Suspect') badge = ` [Assembly Alert]`;
       }
@@ -3089,9 +3131,9 @@ function renderBranchTable() {
   const q = (document.getElementById('branchSearch')?.value || '').toLowerCase();
   const flt = document.getElementById('branchFilter')?.value || 'ALL';
   let list = (DATA.branch_profiles || []).filter(bp => {
-    if (flt === 'ABSREL_SIG' && bp.absrel_p_value > 0.05) return false;
+    if (flt === 'ABSREL_SIG' && !pAtMost(bp.absrel_p_value, 0.05)) return false;
     if (flt === 'LOF_ALERT' && !bp.lof_flagged && bp.constraint_anomaly_tier !== 'Localized_Core_Cluster_Suspect' && (bp.lof_bayes_factor || 0) < 10) return false;
-    if (flt === 'RELAX_SHIFT' && bp.relax_p_value > 0.05) return false;
+    if (flt === 'RELAX_SHIFT' && !pAtMost(bp.relax_p_value, 0.05)) return false;
     if (flt === 'LEAVES' && !bp.is_leaf) return false;
     if (flt === 'INTERNAL' && bp.is_leaf) return false;
     if (q && !`${bp.branch_name} ${bp.compositional_regime} ${bp.macro_regime} ${bp.relax_call}`.toLowerCase().includes(q)) return false;
@@ -3119,7 +3161,7 @@ function renderBranchTable() {
         <td class="num">${fmtNum(bp.branch_length_subs, 4)}</td>
         <td class="num">${fmtNum((bp.gc_cp3 || 0) * 100, 1)}% <span class="pill pill-neu">${escHtml(bp.compositional_regime)}</span></td>
         <td class="num">${fmtNum(bp.omega_plus, 2)} (${fmtNum((bp.weight_plus || 0) * 100, 0)}%)</td>
-        <td class="num">${bp.absrel_p_value <= 0.05 ? `<b style="color:#dc2626;">${fmtP(bp.absrel_p_value)}</b>` : fmtP(bp.absrel_p_value)} (${fmtNum(bp.absrel_holm_p, 3)} / ${fmtNum(bp.absrel_bh_q, 3)})</td>
+        <td class="num">${pAtMost(bp.absrel_p_value, 0.05) ? `<b style="color:#dc2626;">${fmtP(bp.absrel_p_value)}</b>` : fmtP(bp.absrel_p_value)} (${fmtNum(bp.absrel_holm_p, 3)} / ${fmtNum(bp.absrel_bh_q, 3)})</td>
         <td class="num">${fmtNum(bp.relax_k, 2)}</td>
         <td class="num">${fmtP(bp.relax_p_value)} <span class="pill ${(bp.relax_call||'').includes('Intens') ? 'pill-pos' : ((bp.relax_call||'').includes('Relax') ? 'pill-neg' : 'pill-neu')}">${escHtml(bp.relax_call)}</span></td>
         <td class="num">${fmtNum(bp.core_nonsyn_observed, 1)} (${fmtNum(bp.core_nonsyn_expected, 2)})</td>
@@ -3135,9 +3177,13 @@ function renderBranchTable() {
 // ============================================================================
 function renderSitesTab() {
   const sites = DATA.site_atlas || [];
+  const fdrThr = getFdrThreshold();
+  const fdrLbl = fmtNum(fdrThr, 2);
   const presets = [
     { id: 'ALL', label: `All Codons (${sites.length})` },
-    { id: 'SIMES_FDR', label: `Simes FDR q ≤ 0.10 (${sites.filter(s => s.simes_omnibus_q <= 0.10).length})` },
+    { id: 'SIMES_FDR', label: `FDR q ≤ ${fdrLbl} (${sites.filter(s => isSiteFdrSignificant(s, fdrThr)).length})` },
+    { id: 'SIMES_FDR_DIV', label: `Diversifying FDR q ≤ ${fdrLbl} (${sites.filter(s => getSiteFdrFamily(s, fdrThr) === 'diversifying').length})` },
+    { id: 'SIMES_FDR_PUR', label: `Purifying FDR q ≤ ${fdrLbl} (${sites.filter(s => getSiteFdrFamily(s, fdrThr) === 'purifying').length})` },
     { id: 'EPISODIC', label: `Episodic Diversifying (${sites.filter(s => (s.classification || '').includes('Episodic')).length})` },
     { id: 'PERVASIVE_POS', label: `Pervasive Diversifying (${sites.filter(s => (s.classification || '').includes('Pervasive') && (s.classification || '').includes('Diversifying')).length})` },
     { id: 'OLIGO_BAL', label: `Oligo-Allelic Balancing (${sites.filter(s => (s.classification || '').includes('Balancing') || s.toggle_regime === 'oligo_balancing').length})` },
@@ -3181,8 +3227,8 @@ function renderDfelComparisonPlot() {
   sites.forEach(s => {
     const fx = xOf(s.fel_lrt || 0);
     const dy = yOf(s.dfel_lrt || 0);
-    const unmasked = s.dfel_p_value <= 0.05 && s.fel_p_value > 0.05;
-    const suppressed = s.fel_p_value <= 0.05 && s.dfel_p_value > 0.05;
+    const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
+    const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
     const isDiv = (s.beta_pervasive || 0) > (s.alpha || 0);
     let col = '#94a3b8', r = 3.2;
     if (unmasked) { col = isDiv ? '#dc2626' : '#2563eb'; r = 5.2; }
@@ -3220,7 +3266,7 @@ function renderConvergenceLollipopPlot() {
   convSites.forEach(s => {
     const xx = xOf(s.site);
     const yy = yOf(s.max_convergent_transitions);
-    const nlp = Math.min(10, -Math.log10(Math.max(s.exchangeability_p_value || 1.0, 1e-10)));
+    const nlp = Math.min(10, -Math.log10(Math.max(finiteOr(s.exchangeability_p_value, 1.0), 1e-10)));
     const col = nlp >= 4 ? '#dc2626' : (nlp >= 2 ? '#7c3aed' : '#0d9488');
     svg += `<line x1="${xx}" y1="${padT + ph}" x2="${xx}" y2="${yy}" stroke="#94a3b8" stroke-width="1.2"/>`;
     svg += `<circle cx="${xx}" cy="${yy}" r="${topSet.has(s.site) ? 5.2 : 3.6}" fill="${col}" stroke="#0f172a" stroke-width="0.7" style="cursor:pointer;" onmousemove="hoverCodon(event, ${s.site})" onmouseout="hideTooltip()" onclick="openSiteDrawer(${s.site})"/>`;
@@ -3237,9 +3283,12 @@ function renderConvergenceLollipopPlot() {
 
 function getFilteredSortedSites() {
   const q = (document.getElementById('siteSearchInput')?.value || '').toLowerCase();
+  const fdrThr = getFdrThreshold();
   let list = (DATA.site_atlas || []).filter(s => {
     const cls = s.classification || '';
-    if (currentSiteFilter === 'SIMES_FDR' && s.simes_omnibus_q > 0.10) return false;
+    if (currentSiteFilter === 'SIMES_FDR' && !isSiteFdrSignificant(s, fdrThr)) return false;
+    if (currentSiteFilter === 'SIMES_FDR_DIV' && getSiteFdrFamily(s, fdrThr) !== 'diversifying') return false;
+    if (currentSiteFilter === 'SIMES_FDR_PUR' && getSiteFdrFamily(s, fdrThr) !== 'purifying') return false;
     if (currentSiteFilter === 'EPISODIC' && !cls.includes('Episodic')) return false;
     if (currentSiteFilter === 'PERVASIVE_POS' && !(cls.includes('Pervasive') && cls.includes('Diversifying'))) return false;
     if (currentSiteFilter === 'OLIGO_BAL' && !cls.includes('Balancing') && s.toggle_regime !== 'oligo_balancing') return false;
@@ -3257,7 +3306,14 @@ function getFilteredSortedSites() {
 
   list.sort((a, b) => {
     const va = a[siteSortKey], vb = b[siteSortKey];
-    if (typeof va === 'string') return siteSortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    if (typeof va === 'string' || typeof vb === 'string') {
+      const sa = String(va ?? ''), sb = String(vb ?? '');
+      return siteSortAsc ? sa.localeCompare(sb) : sb.localeCompare(sa);
+    }
+    const fa = isFiniteNum(va), fb = isFiniteNum(vb);
+    if (!fa && !fb) return 0;
+    if (!fa) return 1;
+    if (!fb) return -1;
     return siteSortAsc ? (va - vb) : (vb - va);
   });
   return list;
@@ -3273,10 +3329,13 @@ function renderSiteTable() {
   const list = getFilteredSortedSites();
   document.getElementById('siteAtlasTableBody').innerHTML = list.map(s => {
     const pillCls = getClassificationPillClass(s.classification);
-    const unmasked = s.dfel_p_value <= 0.05 && s.fel_p_value > 0.05;
-    const suppressed = s.fel_p_value <= 0.05 && s.dfel_p_value > 0.05;
+    const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
+    const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
     const brs = (s.top_episodic_branches || []).slice(0, 3).join(', ');
+    const fdrFam = getSiteFdrFamily(s);
     let badges = '';
+    if (fdrFam === 'diversifying') badges += `<span class="pill pill-pos" style="margin-right:4px;">FDR: Div</span>`;
+    else if (fdrFam === 'purifying') badges += `<span class="pill pill-neg" style="margin-right:4px;">FDR: Pur</span>`;
     if (s.artifact_eliminated) badges += `<span class="pill pill-prop" style="margin-right:4px;">Artifact Suppressed</span>`;
     if (unmasked) badges += `<span class="pill pill-ok" style="margin-right:4px;">dFEL Unmasked</span>`;
     if (suppressed) badges += `<span class="pill pill-warn" style="margin-right:4px;">dFEL Suppressed</span>`;
@@ -3292,9 +3351,9 @@ function renderSiteTable() {
         <td class="num">${fmtP(s.simes_omnibus_p)} (${fmtNum(s.simes_omnibus_q, 3)})</td>
         <td class="num">${fmtNum(s.alpha, 2)}</td>
         <td class="num">${fmtNum(s.beta_pervasive, 2)}</td>
-        <td class="num">${s.fel_p_value <= 0.05 ? `<b>${fmtP(s.fel_p_value)}</b>` : fmtP(s.fel_p_value)}</td>
-        <td class="num">${s.dfel_p_value <= 0.05 ? `<b style="color:#2563eb;">${fmtP(s.dfel_p_value)}</b>` : fmtP(s.dfel_p_value)}</td>
-        <td class="num">${s.meme_p_value <= 0.05 ? `<b style="color:#dc2626;">${fmtP(s.meme_p_value)}</b>` : fmtP(s.meme_p_value)} (${fmtNum(s.beta_plus, 1)})</td>
+        <td class="num">${pAtMost(s.fel_p_value, 0.05) ? `<b>${fmtP(s.fel_p_value)}</b>` : fmtP(s.fel_p_value)}</td>
+        <td class="num">${pAtMost(s.dfel_p_value, 0.05) ? `<b style="color:#2563eb;">${fmtP(s.dfel_p_value)}</b>` : fmtP(s.dfel_p_value)}</td>
+        <td class="num">${pAtMost(s.meme_p_value, 0.05) ? `<b style="color:#dc2626;">${fmtP(s.meme_p_value)}</b>` : fmtP(s.meme_p_value)} (${fmtNum(s.beta_plus, 1)})</td>
         <td class="num">${fmtNum(s.effective_aa_alphabet, 2)} / ${fmtNum(s.expected_neutral_n_eff, 2)}</td>
         <td class="num">${s.max_convergent_transitions || 0} (${escHtml(s.dominant_target_aa)})</td>
         <td>${badges}${escHtml(brs || s.key_property_driver || '—')}</td>
@@ -3312,14 +3371,15 @@ function openSiteDrawer(siteNum) {
   selectedCodon = siteNum;
   document.getElementById('drawerTitle').innerHTML = `Codon ${s.site} &bull; <span class="pill ${getClassificationPillClass(s.classification)}">${escHtml(s.classification)}</span>`;
 
-  const unmasked = s.dfel_p_value <= 0.05 && s.fel_p_value > 0.05;
-  const suppressed = s.fel_p_value <= 0.05 && s.dfel_p_value > 0.05;
+  const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
+  const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
 
   document.getElementById('drawerContent').innerHTML = `
     <div style="margin-bottom:14px;">
       <div style="font-size:11.5px;font-weight:800;text-transform:uppercase;color:var(--muted);">1. Omnibus Verdict &amp; Spatial Context</div>
       <div class="kv-grid">
-        <div class="kv-box"><div class="k">Simes Omnibus p (BH q)</div><div class="v">${fmtP(s.simes_omnibus_p)} (q = ${fmtNum(s.simes_omnibus_q, 3)})</div></div>
+        <div class="kv-box"><div class="k">Diversifying Simes p (BH q)</div><div class="v">${fmtP(s.simes_omnibus_div_p ?? s.simes_omnibus_p)} (q = ${fmtNum(s.simes_omnibus_div_q ?? s.simes_omnibus_q, 3)})</div></div>
+        <div class="kv-box"><div class="k">Purifying p (BH q) &bull; FDR Call</div><div class="v">${fmtP(s.purifying_p_value)} (q = ${fmtNum(s.purifying_bh_q, 3)}) &bull; ${escHtml(getSiteFdrFamily(s))}</div></div>
         <div class="kv-box"><div class="k">1D Selective Domain</div><div class="v">${escHtml(s.spatial_domain)}</div></div>
         <div class="kv-box"><div class="k">Active Topology</div><div class="v">${escHtml(s.active_topology_label || 'Primary Tree')}</div></div>
         <div class="kv-box"><div class="k">POA Homology PP (Gaps)</div><div class="v">${fmtNum(s.column_homology_posterior, 3)} (${fmtNum((s.gap_fraction || 0) * 100, 1)}%)</div></div>
@@ -3406,7 +3466,7 @@ function stepSiteDrawer(delta) {
 
 function exportSiteCSV() {
   const list = getFilteredSortedSites();
-  const cols = ['site','classification','spatial_domain','column_homology_posterior','gap_fraction','simes_omnibus_div_p','simes_omnibus_div_q','rate_simes_bh_q','simes_omnibus_p','simes_omnibus_q','alpha','beta_pervasive','fel_lrt','fel_p_value','dfel_lrt','dfel_p_value','beta_plus','weight_plus','meme_lrt','meme_p_value','effective_aa_alphabet','expected_neutral_n_eff','max_convergent_transitions','dominant_target_aa','exchangeability_raw_p_value','exchangeability_p_value','artifact_eliminated'];
+  const cols = ['site','classification','spatial_domain','column_homology_posterior','gap_fraction','simes_omnibus_div_p','simes_omnibus_div_q','rate_simes_bh_q','simes_omnibus_p','simes_omnibus_q','purifying_p_value','purifying_bh_q','fdr_significant','fdr_family','alpha','beta_pervasive','fel_lrt','fel_p_value','dfel_lrt','dfel_p_value','beta_plus','weight_plus','meme_lrt','meme_p_value','effective_aa_alphabet','expected_neutral_n_eff','max_convergent_transitions','dominant_target_aa','exchangeability_raw_p_value','exchangeability_p_value','artifact_eliminated'];
   const rows = [cols.join(',')];
   list.forEach(s => {
     rows.push(cols.map(k => JSON.stringify(s[k] ?? '')).join(','));
@@ -4318,9 +4378,7 @@ private:
         if (res.directional_drift_active && dfel_analyzer) {
             res.chosen_root_branch = dfel_analyzer->root_result.chosen_branch_name;
             res.chosen_root_weight = dfel_analyzer->root_result.chosen_weight;
-#ifndef __EMSCRIPTEN__
             dfel_analyzer->run();
-#endif
 
             // Map dfel_analyzer's BFS-indexed branch_regime_weights and branch_regime_ids back onto work_tree's
             // node IDs via O(B) Zobrist clade-bipartition hashing (with 64-bit SplitMix64 Zobrist hash + exact clade-size verification)
@@ -5652,7 +5710,6 @@ private:
         // Notice: Q(α, β) = α (Q_syn + (β/α) Q_non). For any ratio ω = β/α, we can either diagonalize
         // symmetric(Q(1, ω)) once per Nelder-Mead step (only ONE 61x61 eigendecomposition for all B branches!)
         // instead of computing B separate matrix exponentials per evaluation!
-#ifndef __EMSCRIPTEN__
         Vector sqrt_pi_base = pi_codon.array().max(1e-15).sqrt();
         Vector inv_sqrt_pi_base = 1.0 / sqrt_pi_base.array();
         (void)inv_sqrt_pi_base;
@@ -5672,7 +5729,6 @@ private:
             sd.L = es.eigenvectors().transpose() * sqrt_pi_reg[k_reg].asDiagonal();
             return sd;
         };
-#endif
 
         // ---------------------------------------------------------------------
         // 3A. MEME Episodic Site Scan + Decision 1 Active-Set Continuous Polish
@@ -5855,48 +5911,6 @@ private:
             // matrices via Softmax-weighted R^{(k)} * exp(alpha * t_b * evals^{(k)}) * L^{(k)}!
             if (screen_p < settings.active_set_screen_p || entry.beta_pervasive > entry.alpha) {
                 entry.meme_polished = true;
-#ifdef __EMSCRIPTEN__
-                // In single-threaded WebAssembly, polish (w_minus, w_plus, wp) directly on the continuous
-                // Inside-Outside sufficiency surface eval_branch_site_omega(c, bi, w)
-                auto eval_io_meme_ll = [&](Scalar wm, Scalar wp_val, Scalar wpl) -> Scalar {
-                    Scalar ll = 0.0;
-                    for (size_t bi = 0; bi < B; ++bi) {
-                        Scalar m1 = eval_branch_site_omega(c, bi, wm);
-                        Scalar mp = eval_branch_site_omega(c, bi, wpl);
-                        ll += std::log(std::max<Scalar>(1e-30, (1.0 - wp_val) * m1 + wp_val * mp));
-                    }
-                    return ll;
-                };
-                std::array<Scalar, 3> init_io = {w_minus_opt, wp_opt, std::max<Scalar>(1.05, w_plus_opt)};
-                std::array<Scalar, 3> lb_io = {0.0, 0.0, 1.0};
-                std::array<Scalar, 3> ub_io = {1.0, 0.99, 25.0};
-                auto opt_io = opt::NelderMeadND<3>::minimize(
-                    [&](const std::array<Scalar, 3>& x) { return -eval_io_meme_ll(x[0], x[1], x[2]); },
-                    init_io, lb_io, ub_io, 1e-4, 60
-                );
-                Scalar polished_alt_ll = std::max(best_alt_ll, -opt_io.f);
-                if (-opt_io.f >= best_alt_ll) {
-                    w_minus_opt = opt_io.x[0];
-                    wp_opt = opt_io.x[1];
-                    w_plus_opt = opt_io.x[2];
-                }
-                Scalar lo_n = 0.0, hi_n = 1.0;
-                Scalar polished_null_ll = best_null_ll;
-                for (int it = 0; it < 12; ++it) {
-                    Scalar m1 = lo_n + 0.381966 * (hi_n - lo_n);
-                    Scalar m2 = lo_n + 0.618034 * (hi_n - lo_n);
-                    Scalar l1 = eval_io_meme_ll(m1, 0.0, m1);
-                    Scalar l2 = eval_io_meme_ll(m2, 0.0, m2);
-                    if (l1 > l2) { hi_n = m2; polished_null_ll = std::max(polished_null_ll, l1); }
-                    else { lo_n = m1; polished_null_ll = std::max(polished_null_ll, l2); }
-                }
-                raw_meme_lrt = (w_plus_opt > 1.0 && wp_opt > 1e-5)
-                    ? std::max<Scalar>(0.0, 2.0 * (polished_alt_ll - polished_null_ll))
-                    : 0.0;
-                entry.beta_minus = w_minus_opt * eff_alpha;
-                entry.beta_plus = w_plus_opt * eff_alpha;
-                entry.weight_plus = wp_opt;
-#else
                 int r_idx = site_routed_tree_idx[c];
                 const Tree& active_tree = (r_idx >= 0) ? routed_spr_trees[r_idx].spr_tree : work_tree;
                 const auto& active_l2t = (r_idx >= 0) ? routed_spr_trees[r_idx].leaf_to_taxon : leaf_to_taxon;
@@ -6151,7 +6165,6 @@ private:
                     entry.beta_plus = bp_abs;
                     entry.weight_plus = wp_opt;
                 }
-#endif
             } else {
                 entry.beta_minus = w_minus_opt * eff_alpha;
                 entry.beta_plus = w_plus_opt * eff_alpha;
@@ -6514,7 +6527,7 @@ private:
                     const auto& s_c = res.site_atlas[c];
                     bool is_div_site = (s_c.beta_pervasive > s_c.alpha)
                                     || (s_c.meme_p_value <= settings.p_value_threshold && s_c.beta_plus > 1.5 * s_c.alpha);
-                    if (s_c.simes_omnibus_q <= 0.10 && is_div_site) {
+                    if (s_c.simes_omnibus_q <= settings.fdr_threshold && is_div_site) {
                         n_simes_10++;
                     }
                     if (s_c.alpha < 0.15 && s_c.beta_pervasive > 2.4) {
@@ -8600,6 +8613,10 @@ private:
                 auto& entry = res.site_atlas[c];
                 entry.rate_simes_bh_q = q_rate_simes[c];
                 entry.simes_omnibus_div_q = q_div_simes[c];
+                entry.purifying_p_value = p_purifying[c];
+                entry.purifying_bh_q = q_purifying[c];
+                entry.fdr_significant = false;
+                entry.fdr_family = "none";
 
                 const Scalar perv_p = res.directional_drift_active ? entry.dfel_p_value : entry.fel_p_value;
                 const bool not_artifact = !entry.rigid_alignment_artifact_eliminated;
@@ -8680,9 +8697,13 @@ private:
 
                 if (not_artifact) {
                     if (entry.simes_omnibus_div_q <= settings.fdr_threshold) {
+                        entry.fdr_significant = true;
+                        entry.fdr_family = "diversifying";
                         res.sites_simes_diversifying++;
                         res.sites_simes_fdr_significant++;
                     } else if (q_purifying[c] <= settings.fdr_threshold && entry.alpha > entry.beta_pervasive) {
+                        entry.fdr_significant = true;
+                        entry.fdr_family = "purifying";
                         res.sites_simes_purifying++;
                         res.sites_simes_fdr_significant++;
                     }

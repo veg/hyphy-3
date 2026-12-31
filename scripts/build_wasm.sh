@@ -15,6 +15,8 @@ if [[ -z "${EM_LLVM_ROOT:-}" ]]; then
     BREW_EM_LLVM="$(find /opt/homebrew/Cellar/emscripten -maxdepth 4 -type d -name bin -path "*/libexec/llvm/bin" 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -n "${BREW_EM_LLVM}" ]]; then
         export EM_LLVM_ROOT="${BREW_EM_LLVM}"
+        export LLVM_ROOT="${BREW_EM_LLVM}"
+        export PATH="${BREW_EM_LLVM}:${PATH}"
     fi
 fi
 
@@ -22,6 +24,8 @@ if [[ -z "${EM_BINARYEN_ROOT:-}" ]]; then
     BREW_EM_BIN="$(find /opt/homebrew/Cellar/emscripten -maxdepth 3 -type d -name binaryen -path "*/libexec/binaryen" 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -n "${BREW_EM_BIN}" ]]; then
         export EM_BINARYEN_ROOT="${BREW_EM_BIN}"
+        export BINARYEN_ROOT="${BREW_EM_BIN}"
+        export PATH="${BREW_EM_BIN}/bin:${PATH}"
     fi
 fi
 
