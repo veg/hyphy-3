@@ -2372,6 +2372,7 @@ function renderHeaderAndRibbon() {
   const nResc = adm.rescued_frame_or_strand || 0;
   const nArt = (DATA.site_atlas || []).filter(s => s.artifact_eliminated).length;
   const nBridges = bridges.length;
+  const nRouted = bridges.filter(b => b.routed_to_spr_tree === true).length;
   const nDisc = (DATA.site_atlas || []).filter(isDfelDiscordant).length;
   const nUnmasked = (DATA.site_atlas || []).filter(s => pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05)).length;
 
@@ -2396,11 +2397,11 @@ function renderHeaderAndRibbon() {
     },
     {
       num: 'Stage 2',
-      badge: nBridges > 0 ? `${nBridges} Bridge(s)` : 'Tree-Like',
-      cls: nBridges > 0 ? 'st-warn' : 'st-ok',
+      badge: nRouted > 0 ? `${nRouted} Routed` : 'No SPR Routing',
+      cls: nRouted > 0 ? 'st-warn' : 'st-ok',
       title: 'Reticulation & SPR Routing',
-      val: nBridges > 0 ? `${nBridges} Active Tract(s)` : 'Single Tree',
-      sub: nBridges > 0 ? `Peak ΔlnL = +${fmtNum(bridges[0].segment_delta_log_l, 1)} (p=${fmtP(bridges[0].p_value)})` : 'No recombination bridges (p > 0.01)',
+      val: `${nBridges} Candidate(s) / ${nRouted} Routed`,
+      sub: nRouted > 0 ? 'Accepted candidates use local SPR topologies' : 'No candidate routed to a local SPR tree',
       tab: 'tab-integrity'
     },
     {
@@ -2448,7 +2449,7 @@ function renderHeaderAndRibbon() {
     <div class="delta-chips">
       <span class="delta-chip">Quarantined Sequences: <b>${nQuar}</b></span>
       <span class="delta-chip">Indel-Artifact Sites Suppressed: <b>${nArt}</b></span>
-      <span class="delta-chip">Recombination / Conversion Bridges: <b>${nBridges}</b></span>
+      <span class="delta-chip">Recombination / Conversion Candidates: <b>${nBridges}</b> (${nRouted} SPR-routed)</span>
       <span class="delta-chip">dFEL vs Stationary FEL Discordant Sites: <b>${nDisc}</b> (<b>${nUnmasked}</b> unmasked)</span>
       <span class="delta-chip">Episodic Selected Branches (aBSREL): <b>${counts.branches_episodic_diversifying || 0}</b></span>
       <span class="delta-chip">Loss-of-Constraint (LoF) Lineages: <b>${counts.branches_loss_of_constraint || 0}</b></span>
@@ -2464,6 +2465,7 @@ function renderOverviewTab() {
   const domains = DATA.spatial_domains || [];
   const islands = DATA.synonymous_constraint_islands || [];
   const bridges = DATA.recombination_bridges || [];
+  const routedBridges = bridges.filter(b => b.routed_to_spr_tree === true);
   const C = sites.length || 1;
 
   const W = 1380, H = 370;
@@ -2582,7 +2584,7 @@ function renderOverviewTab() {
   const mca = DATA.mutational_context_alert || {};
 
   document.getElementById('narrativeContainer').innerHTML = `
-    <p style="margin-bottom:8px;"><b>1. Homology, Indel &amp; Reticulation Integrity (Stages 0–2):</b> Across <b>${aln.num_taxa}</b> admitted sequences and <b>${aln.num_codons}</b> codons, POA column homology achieved mean posterior <b>PP = ${fmtNum(aln.option5_mean_column_posterior, 4)}</b> (min <b>${fmtNum(aln.option5_min_column_posterior, 3)}</b>), with <b>${aln.branch_indel_events || 0}</b> branch indel events. ${bridges.length > 0 ? `Ohmic Wheatstone screening localized <b>${bridges.length} recombination / gene-conversion bridge(s)</b> and routed their site likelihood cavities through local SPR topologies.` : `No non-tree-like recombination bridges exceeded the routing threshold.`}</p>
+    <p style="margin-bottom:8px;"><b>1. Homology, Indel &amp; Reticulation Integrity (Stages 0–2):</b> Across <b>${aln.num_taxa}</b> admitted sequences and <b>${aln.num_codons}</b> codons, POA column homology achieved mean posterior <b>PP = ${fmtNum(aln.option5_mean_column_posterior, 4)}</b> (min <b>${fmtNum(aln.option5_min_column_posterior, 3)}</b>), with <b>${aln.branch_indel_events || 0}</b> branch indel events. ${bridges.length > 0 ? `Ohmic Wheatstone screening reported <b>${bridges.length} candidate recombination / gene-conversion bridge(s)</b>; <b>${routedBridges.length} SPR-routed</b> and <b>${bridges.length - routedBridges.length} audit-only</b>. ${routedBridges.length > 0 ? 'Only accepted candidates use local SPR topologies.' : 'No candidate was routed to a local SPR tree.'}` : `No non-tree-like recombination bridges exceeded the routing threshold.`}</p>
     <p style="margin-bottom:8px;"><b>2. Compositional Drift &amp; Lineage Regimes (Stage 3):</b> 3rd-codon-position nucleotide heterogeneity reported <b>CP3 &chi;&sup2; = ${fmtNum(comp.chi2_cp3, 1)}</b> (p = <b>${fmtP(comp.p_value_cp3)}</b>), activating <b>${comp.directional_drift_active ? 'Non-Reversible 3-Regime Directional Softmax Kernels (dFEL)' : 'Stationary Reversible Codon Kernels (FEL)'}</b>. Lineage-specific core-invasion screening flagged <b>${counts.branches_loss_of_constraint || 0} branch(es)</b> for potential relaxation of purifying core constraint.</p>
     <p style="margin-bottom:8px;"><b>3. Gene-Wide Selection &amp; 1D Architecture (Stage 4):</b> Error-compensated <b>BUSTED-E</b> ${gw.has_positive_selection ? '<b style="color:#dc2626;">detected statistically significant gene-wide episodic diversifying selection</b>' : '<b>did not detect gene-wide diversifying selection</b>'} (LRT = <b>${fmtNum(gw.lrt, 2)}</b>, p = <b>${fmtP(gw.p_value)}</b>). 1D spatial segmentation partitioned the protein into <b>${domains.length} selective domain(s)</b> and <b>${islands.length} synonymous constraint island(s)</b>.</p>
     <p><b>4. Site &amp; Mechanism Resolution (Stage 5):</b> Active-set polish identified <b>${counts.sites_episodic_diversifying || 0} episodic diversifying</b> (MEME), <b>${counts.sites_pervasive_diversifying || 0} pervasive diversifying</b> (${comp.directional_drift_active ? 'dFEL' : 'FEL'}), <b>${counts.sites_pervasive_purifying || 0} pervasive purifying</b>, and <b>${counts.sites_exchangeability_or_convergent || 0} convergent / amino-acid toggle</b> sites (${counts.sites_simes_fdr_significant || 0} significant at BH/Simes FDR q &le; ${fmtNum(getFdrThreshold(), 2)}: ${counts.sites_simes_diversifying || 0} diversifying, ${counts.sites_simes_purifying || 0} purifying).</p>
@@ -2633,7 +2635,8 @@ function hoverCodon(evt, siteNum) {
 // ============================================================================
 function renderIntegrityTab() {
   const bridges = DATA.recombination_bridges || [];
-  document.getElementById('bridgeCountPill').textContent = `${bridges.length} Bridge(s)`;
+  const nRouted = bridges.filter(b => b.routed_to_spr_tree === true).length;
+  document.getElementById('bridgeCountPill').textContent = `${bridges.length} Candidate(s) / ${nRouted} Routed`;
   document.getElementById('bridgeCountPill').className = 'pill ' + (bridges.length > 0 ? 'pill-warn' : 'pill-ok');
 
   if (bridges.length === 0) {
