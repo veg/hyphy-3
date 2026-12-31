@@ -498,6 +498,9 @@ if(HYPHY3_BUILD_TESTS)
             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_remote_fetch.mjs)
         add_test(NAME CorsRelaySecurityTests
             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cors_relay.mjs)
+        add_test(NAME WalrusTrack2WasmRegression
+            COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_walrus_track2.mjs)
+        set_tests_properties(WalrusTrack2WasmRegression PROPERTIES LABELS deep TIMEOUT 1800)
     endif()
 endif()
 
