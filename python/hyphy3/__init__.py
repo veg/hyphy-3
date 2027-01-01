@@ -167,7 +167,7 @@ try:
 except PackageNotFoundError:
     # Fallback for imports without installed dist metadata (e.g. PYTHONPATH).
     # Keep in sync with [project] version in pyproject.toml.
-    __version__ = "0.3.1"
+    __version__ = "0.3.2"
 __all__ = [
     "GeneticCode",
     "Tree",
