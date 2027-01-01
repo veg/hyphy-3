@@ -58,3 +58,15 @@ WALRUS_TRACK2_JSON=/path/to/bglobin.json node --test tests/test_walrus_track2.mj
 The checked-in WASM renderer is still used; the analysis fit is not repeated. Do not pass synthetic data or compare outputs from different revisions.
 
 Verification: all seven tests in `tests/test_walrus_track2.mjs` pass against the rebuilt `web/hyphy3_walrus.{js,wasm}` bundle, direct `walrus_ping_run` HTML output emits `3 Candidate(s) / 0 Routed` without source patching, `ctest -LE deep` passes (`26/26`), and `hyphy_characterize_test` passes (`13/13`).
+
+## Addendum (v0.3.2 — 5-Prong QA Sweep)
+
+Following the 5-prong bug-rooting and QA sweep (eradicating the `+29.57` nat BLAS vs. pure-Eigen `null_log_l` offset via 21 connected components of $Q_{\text{syn}}$ in `build_syn_blocks` at $\omega = 0$):
+
+- Rebuilt WASM SHA-256: `339b9eb6153b3e3b8fe200db6d4ec83eb51b5ddd4744078160e250ebd58bb88f`
+- 3-way `benchmarks/data/bglobin.nex` equivalence across **Native Accelerate BLAS**, **Native pure-Eigen (`-DHYPHY3_USE_BLAS=OFF`)**, and **Emscripten WASM SIMD128**:
+  - `null_log_l`: `-3642.18172521` (BLAS) / `-3642.18172523` (pure-Eigen) / `-3642.18172520` (WASM)
+  - `unconstrained_log_l`: `-3613.56244165` (BLAS) / `-3613.56244165` (pure-Eigen) / `-3613.56244163` (WASM)
+  - `LRT`: `57.23856712` (BLAS) / `57.23856716` (pure-Eigen) / `57.23856714` (WASM), `p = 1.027064 × 10⁻¹³`, `error_sink_weight = 0.000000`, `omega_weights = [0.844507, 0.126070, 0.029424]` (max spread `3 × 10⁻⁸` nats across all three targets).
+- Site & bridge counts: same `55` family-specific Simes FDR calls at `q ≤ 0.10` (`4` diversifying-family, `51` purifying-family); `2` localized candidate bridges (`0` SPR-routed) after removing `- num_collapsed_polytomies` from `k_ohmic`; and `11` nominal (`p ≤ 0.05`), `4` Holm-adjusted (`p ≤ 0.05`), and `8` BH (`q ≤ 0.05`) branch calls after applying `stats::mixture_chi2_p_value(lrt, 0.20, 0.30)` to `characterize` `aBSREL`.
+- Verification: `ctest -LE deep` (`29/29`), deep C++ suites (`19/19`), `tests/test_walrus_track2.mjs` (`7/7`), `tests/test_json_schema.py` (`16/16`), and `tests/test_semantic_invariants.py` (`3/3`).

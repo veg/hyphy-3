@@ -100,6 +100,12 @@ int run_ohmic(int argc, char* argv[]) {
             html_file.clear();
         } else if ((arg == "--datatype" || arg == "-d" || arg == "--model" || arg == "-m") && i + 1 < argc) {
             datatype = argv[++i];
+            if (datatype != "nucleotide" && datatype != "nuc" &&
+                datatype != "codon" && datatype != "mg94" && datatype != "MG94") {
+                std::cerr << Console::danger("Error: invalid --datatype '") << datatype
+                          << "'. Expected 'nucleotide' or 'codon'.\n";
+                return 1;
+            }
         } else if (arg == "--codon") {
             datatype = "codon";
         } else if (arg == "--nucleotide" || arg == "--nuc") {
@@ -120,16 +126,33 @@ int run_ohmic(int argc, char* argv[]) {
             embeddings_file = argv[++i];
         } else if ((arg == "--scale-mode" || arg == "-s") && i + 1 < argc) {
             scale_mode_str = argv[++i];
+            if (scale_mode_str != "auto" && scale_mode_str != "Auto" &&
+                scale_mode_str != "dense" && scale_mode_str != "ExactDense" &&
+                scale_mode_str != "woodbury" && scale_mode_str != "ScalableWoodbury") {
+                std::cerr << Console::danger("Error: invalid --scale-mode '") << scale_mode_str
+                          << "'. Expected 'auto', 'dense', or 'woodbury'.\n";
+                return 1;
+            }
         } else if ((arg == "--scalable-method" || arg == "--backbone") && i + 1 < argc) {
             scalable_method_str = argv[++i];
+            if (scalable_method_str != "spectral" && scalable_method_str != "SpectralFosterHybrid" &&
+                scalable_method_str != "ward" && scalable_method_str != "WoodburyWard") {
+                std::cerr << Console::danger("Error: invalid --scalable-method '") << scalable_method_str
+                          << "'. Expected 'spectral' or 'ward'.\n";
+                return 1;
+            }
         } else if (arg == "--foster-threshold" && i + 1 < argc) {
-            foster_threshold = parse_nonneg_ull("--foster-threshold", argv[++i]);
+            foster_threshold = parse_nonneg_ull("--foster-threshold", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--min-stress" && i + 1 < argc) {
             min_stress = parse_double_full("--min-stress", argv[++i]);
+            if (min_stress < 0.0) {
+                std::cerr << Console::danger("Error: --min-stress must be >= 0.\n");
+                return 1;
+            }
         } else if (arg == "--max-bridges" && i + 1 < argc) {
             max_bridges = parse_nonneg_ull("--max-bridges", argv[++i]);
         } else if (arg == "--woodbury-rank" && i + 1 < argc) {
-            woodbury_rank = parse_nonneg_ull("--woodbury-rank", argv[++i]);
+            woodbury_rank = parse_nonneg_ull("--woodbury-rank", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if ((arg == "--threads" || arg == "-T") && i + 1 < argc) {
             // 0 means "auto"; negatives and partial parses are rejected.
             num_threads = static_cast<int>(

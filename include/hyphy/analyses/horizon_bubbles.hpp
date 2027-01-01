@@ -28,18 +28,18 @@ struct BubbleTaxonFeatures {
     size_t length_tokens = 0;
     // Protein / translated Codon features
     Scalar net_charge_raw = 0.0;
-    Scalar net_charge_per_res = 0.0;
-    Scalar mean_hydropathy = 0.0;
-    Scalar aromatic_fraction = 0.0;
-    Scalar gpc_disorder_fraction = 0.0;
-    Scalar polar_fraction = 0.0;
+    Scalar net_charge_per_res = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar mean_hydropathy = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar aromatic_fraction = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar gpc_disorder_fraction = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar polar_fraction = std::numeric_limits<Scalar>::quiet_NaN();
     size_t n_glycan_sequons = 0;
 
     // DNA / Hybrid nucleotide features
     size_t length_nt = 0;
-    Scalar gc_fraction = 0.0;
-    Scalar purine_ag_fraction = 0.0;
-    Scalar at_fraction = 0.0;
+    Scalar gc_fraction = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar purine_ag_fraction = std::numeric_limits<Scalar>::quiet_NaN();
+    Scalar at_fraction = std::numeric_limits<Scalar>::quiet_NaN();
     size_t cpg_count = 0;
 };
 
@@ -122,6 +122,8 @@ public:
             const int8_t sc = gcode.triplet_to_sense(c0, c1, c2);
             if (sc >= 0 && static_cast<size_t>(sc) < gcode.sense_codon_aa.size()) {
                 aa.push_back(gcode.sense_codon_aa[static_cast<size_t>(sc)]);
+            } else if (gcode.is_stop_triplet(c0, c1, c2)) {
+                aa.push_back('*');
             } else {
                 aa.push_back('X');
             }
@@ -172,6 +174,13 @@ public:
             out.aromatic_fraction = static_cast<Scalar>(arom_cnt) / denom;
             out.gpc_disorder_fraction = static_cast<Scalar>(gpc_cnt) / denom;
             out.polar_fraction = static_cast<Scalar>(polar_cnt) / denom;
+        } else {
+            const Scalar nan_v = std::numeric_limits<Scalar>::quiet_NaN();
+            out.net_charge_per_res = nan_v;
+            out.mean_hydropathy = nan_v;
+            out.aromatic_fraction = nan_v;
+            out.gpc_disorder_fraction = nan_v;
+            out.polar_fraction = nan_v;
         }
 
         size_t seq_cnt = 0;
@@ -218,6 +227,11 @@ public:
             out.gc_fraction = static_cast<Scalar>(gc) / denom;
             out.purine_ag_fraction = static_cast<Scalar>(ag) / denom;
             out.at_fraction = static_cast<Scalar>(at) / denom;
+        } else {
+            const Scalar nan_v = std::numeric_limits<Scalar>::quiet_NaN();
+            out.gc_fraction = nan_v;
+            out.purine_ag_fraction = nan_v;
+            out.at_fraction = nan_v;
         }
         out.cpg_count = cpg;
     }
@@ -301,7 +315,7 @@ public:
         };
 
         auto mean_of = [](const std::vector<Scalar>& v) -> Scalar {
-            if (v.empty()) return 0.0;
+            if (v.empty()) return std::numeric_limits<Scalar>::quiet_NaN();
             Scalar s = 0.0;
             for (Scalar x : v) s += x;
             return s / static_cast<Scalar>(v.size());
@@ -351,8 +365,14 @@ public:
                 std::vector<Scalar> lv, rv;
                 lv.reserve(r.left_taxa.size());
                 rv.reserve(r.right_taxa.size());
-                for (const auto& t : r.left_taxa) lv.push_back(fn(t));
-                for (const auto& t : r.right_taxa) rv.push_back(fn(t));
+                for (const auto& t : r.left_taxa) {
+                    const Scalar v = fn(t);
+                    if (std::isfinite(v)) lv.push_back(v);
+                }
+                for (const auto& t : r.right_taxa) {
+                    const Scalar v = fn(t);
+                    if (std::isfinite(v)) rv.push_back(v);
+                }
                 return std::make_pair(std::move(lv), std::move(rv));
             };
 

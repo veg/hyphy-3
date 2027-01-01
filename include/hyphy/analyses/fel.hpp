@@ -117,8 +117,10 @@ public:
     Scalar baseline_tested_tree_length = 0.0;
     Scalar baseline_bg_tree_length = 0.0;
     Scalar conversion_factor = 1.0;
+    Scalar bg_conversion_factor = 1.0;
     Scalar global_log_l = 0.0;
     Scalar global_aicc = 0.0;
+    size_t global_mg_params = 0;
     std::vector<SiteResult> site_results;
 
     bool has_gtr_fit = false;
@@ -191,6 +193,7 @@ public:
         analyzer.global_log_l = mg_res.log_likelihood;
         size_t K_mg = 5 + ((sel.num_selected > 0 && sel.num_unselected > 0) ? 2 : 1) + (mg_res.tree.num_nodes() - 1);
         size_t N_codons = analyzer.aln.num_codons;
+        analyzer.global_mg_params = K_mg;
         analyzer.global_aicc = hyphy::core::stats::compute_aicc(mg_res.log_likelihood, K_mg, N_codons);
 
         analyzer.has_gtr_fit = true;
@@ -252,6 +255,7 @@ public:
                 bg_conv = 3.0 / mgbg.scale_factor;
             }
         }
+        bg_conversion_factor = bg_conv;
 
         baseline_tree_length = 0.0;
         baseline_tested_tree_length = 0.0;
@@ -357,25 +361,46 @@ public:
         SiteResult res;
         res.site_index = p_idx;
 
-        // Check if invariant (all non-gap states identical)
+        // Check if invariant via tree-mapped 64-bit sense-codon bitmask intersection
+        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+        uint64_t common_mask = all_sense;
+        bool any_valid = false;
         int8_t first_state = -1;
-        bool is_invariant = true;
-        for (int8_t s : pattern.states) {
-            if (s >= 0) {
-                if (first_state == -1) {
-                    first_state = s;
-                } else if (s != first_state) {
-                    is_invariant = false;
-                    break;
-                }
+        bool all_single_same = true;
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf) continue;
+            size_t t_idx = leaf_to_taxon[node.id];
+            if (t_idx == static_cast<size_t>(-1) || t_idx >= pattern.states.size()) continue;
+            uint64_t tip_mask = 0;
+            int8_t s = pattern.states[t_idx];
+            if (s >= 0 && s < S) {
+                tip_mask = (uint64_t(1) << s);
+            } else if (t_idx < pattern.ambiguous_masks.size()) {
+                tip_mask = pattern.ambiguous_masks[t_idx] & all_sense;
+            }
+            if (tip_mask == 0 || tip_mask == all_sense) continue;
+            any_valid = true;
+            common_mask &= tip_mask;
+            if (s >= 0 && s < S) {
+                if (first_state == -1) first_state = s;
+                else if (first_state != s) all_single_same = false;
+            } else {
+                all_single_same = false;
             }
         }
+        const bool is_invariant = !any_valid || (common_mask != 0 && all_single_same && first_state >= 0);
 
         if (is_invariant) {
+            Scalar const_ll = 0.0;
+            if (any_valid && first_state >= 0 && first_state < aln.codon_frequencies_f3x4.size()) {
+                const_ll = std::log(std::max<Scalar>(aln.codon_frequencies_f3x4(first_state), 1e-300));
+            }
             res.alpha = 0.0;
             res.beta = 0.0;
             res.beta_nuisance = 0.0;
             res.alpha_null = 0.0;
+            res.log_l_alt = const_ll;
+            res.log_l_null = const_ll;
             res.lrt = 0.0;
             res.p_value = 1.0;
             res.total_branch_length = 0.0;
@@ -808,7 +833,8 @@ public:
                 ev.node_id = static_cast<int32_t>(node_id);
                 ev.branch_name = node.name;
                 ev.is_tested = is_test_branch[node_id];
-                ev.branch_length = (conversion_factor > 0.0) ? (node.branch_length / conversion_factor) : node.branch_length;
+                const Scalar node_conv = is_test_branch[node_id] ? conversion_factor : bg_conversion_factor;
+                ev.branch_length = (node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length;
                 ev.parent_codon_idx = parent_st;
                 ev.child_codon_idx = child_st;
                 ev.parent_codon = code.sense_codons[parent_st];
@@ -856,12 +882,7 @@ public:
     }
 
     std::vector<SiteResult> run(bool show_progress = false, bool force_progress = false) {
-        std::vector<size_t> leaf_to_taxon(tree.num_nodes(), static_cast<size_t>(-1));
-        for (const auto& node : tree.nodes) {
-            if (node.is_leaf) {
-                leaf_to_taxon[node.id] = LikelihoodEngine::find_taxon_index(aln, node.name);
-            }
-        }
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
         size_t num_patterns = aln.patterns.size();
         std::vector<SiteResult> pattern_results(num_patterns);

@@ -61,8 +61,8 @@
       "type": "object",
       "required": ["log_likelihood", "aicc", "tree"],
       "properties": {
-        "log_likelihood": { "type": "number" },
-        "aicc": { "type": "number" },
+        "log_likelihood": { "type": ["number", "null"] },
+        "aicc": { "type": ["number", "null"] },
         "tree": { "type": "string" },
         "rates": { "type": "object" },
         "frequencies": { "type": "object" }
@@ -76,8 +76,8 @@
           "type": "array",
           "items": { "type": "integer" }
         },
-        "best_model_aicc": { "type": "number" },
-        "best_model_log_likelihood": { "type": "number" },
+        "best_model_aicc": { "type": ["number", "null"] },
+        "best_model_log_likelihood": { "type": ["number", "null"] },
         "improvements": {
           "type": "array",
           "items": {
@@ -85,7 +85,7 @@
             "required": ["breakpoints_count", "delta_aicc"],
             "properties": {
               "breakpoints_count": { "type": "integer" },
-              "delta_aicc": { "type": "number" }
+              "delta_aicc": { "type": ["number", "null"] }
             }
           }
         }
@@ -100,7 +100,7 @@
           "partition_index": { "type": "integer" },
           "start_site": { "type": "integer" },
           "end_site": { "type": "integer" },
-          "log_likelihood": { "type": "number" },
+          "log_likelihood": { "type": ["number", "null"] },
           "tree": { "type": "string" }
         }
       }
@@ -109,16 +109,16 @@
       "type": "object",
       "required": ["single_tree_aicc", "topological_incongruence_supported", "delta_aicc_topology"],
       "properties": {
-        "single_tree_aicc": { "type": "number" },
+        "single_tree_aicc": { "type": ["number", "null"] },
         "topological_incongruence_supported": { "type": "boolean" },
-        "delta_aicc_topology": { "type": "number" }
+        "delta_aicc_topology": { "type": ["number", "null"] }
       }
     },
     "site_breakpoint_support": {
       "type": "object",
-      "additionalProperties": { "type": "number" }
+      "additionalProperties": { "type": ["number", "null"] }
     },
     "total_models_evaluated": { "type": "integer", "minimum": 1 },
-    "time_elapsed": { "type": "number", "minimum": 0.0 }
+    "time_elapsed": { "type": ["number", "null"], "minimum": 0.0 }
   }
 }

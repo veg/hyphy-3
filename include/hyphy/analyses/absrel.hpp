@@ -69,7 +69,7 @@ struct ABSRELFitSummary {
 };
 
 struct ABSRELSettings {
-    int max_rate_classes = 3;
+    int max_rate_classes = 2;
     Scalar p_threshold = 0.05;
     std::string test_branches = "All"; // "All", "Internal", "Leaves"
     bool verbose = false;
@@ -2103,8 +2103,13 @@ public:
             LocalBranchFit res;
             res.log_l = -opt.f;
             res.alpha = opt_a;
-            res.omegas = {opt_w1, opt_w2};
-            res.weights = {opt_p1, 1.0 - opt_p1};
+            if (opt_w1 <= opt_w2) {
+                res.omegas = {opt_w1, opt_w2};
+                res.weights = {opt_p1, 1.0 - opt_p1};
+            } else {
+                res.omegas = {opt_w2, opt_w1};
+                res.weights = {1.0 - opt_p1, opt_p1};
+            }
             return res;
         }
     }
@@ -2268,13 +2273,17 @@ public:
         };
 
         const int max_supported_M = std::min(settings.max_rate_classes, 2);
+        if (settings.max_rate_classes > 2) {
+            std::cerr << "[aBSREL] Warning: requested max_rate_classes=" << settings.max_rate_classes
+                      << " exceeds currently supported maximum of 2; capping at 2.\n";
+        }
 
         for (size_t b_idx = 0; b_idx < sorted_branches.size(); ++b_idx) {
             int32_t bid = sorted_branches[b_idx];
             const std::string& bname = tree.nodes[bid].name;
 
             if (pbar_p3) {
-                pbar_p3->set_status(bname + ": testing complexity (M=1.." + std::to_string(settings.max_rate_classes) + ")");
+                pbar_p3->set_status(bname + ": testing complexity (M=1.." + std::to_string(max_supported_M) + ")");
             }
 
             // Lazily refresh whole-tree (V, D) context cache only when a previous branch accepted M > 1
@@ -3141,12 +3150,17 @@ public:
             std::vector<std::array<Matrix, 3>> P_bridges = compute_all_bridge_transition_matrices();
             const auto* P_bridges_ptr = tree.bridges.empty() ? nullptr : &P_bridges;
             std::vector<Scalar> scale_offsets(num_patterns, 0.0);
-            int io_threads = LikelihoodEngine::optimal_omp_threads(num_patterns, 16);
+#ifdef _OPENMP
+            const bool in_par_full = omp_in_parallel();
+#else
+            const bool in_par_full = false;
+#endif
+            int io_threads = in_par_full ? 1 : LikelihoodEngine::optimal_omp_threads(num_patterns, 16);
             (void)io_threads;
             constexpr size_t B_TILE = 256;
             size_t num_tiles = (num_patterns + B_TILE - 1) / B_TILE;
 
-            #pragma omp parallel num_threads(io_threads)
+            #pragma omp parallel num_threads(io_threads) if(!in_par_full && io_threads > 1)
             {
                 thread_local LikelihoodEngine::BatchedInsideOutsideWorkspace ws;
                 ws.init(num_nodes_total, S, std::min(num_patterns, B_TILE));

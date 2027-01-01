@@ -11,7 +11,7 @@ import { evidenceTipRow } from '../components/evidence-plot.js';
 import { ResultsTable, closestCalls } from '../components/results-table.js';
 import { Drawer } from '../components/drawer.js';
 import { RateGridHeatmap } from '../components/rate-grid-heatmap.js';
-import { formatThreshold, formatPosterior, formatBayesFactor, formatSigned } from '../core/format.js';
+import { formatThreshold, formatPosterior, formatBayesFactor, formatSigned, escapeHtml } from '../core/format.js';
 
 export const FUBAR_POSTERIOR_CUTOFF = {
   title: 'Call Cutoff',
@@ -439,27 +439,27 @@ export function fubarDiagnostics(data) {
     : data.citation.text);
   return [
     fubarDiagItem('Analysis Method', 'FUBAR (Fast, Unconstrained Bayesian AppRoximation)'),
-    fubarDiagItem('Version', versions),
-    fubarDiagItem('Output format', data.formatLabel),
+    fubarDiagItem('Version', escapeHtml(versions)),
+    fubarDiagItem('Output format', escapeHtml(data.formatLabel)),
     fubarDiagItem('Codon Sites', data.numSites),
     fubarDiagItem('Taxa / Sequences', data.numTaxa),
-    fubarDiagItem('Posterior estimation', s.method),
+    fubarDiagItem('Posterior estimation', escapeHtml(s.method)),
     fubarChainItem(s),
     fubarDiagItem('Rate grid', s.gridPoints && `${s.gridPoints} × ${s.gridPoints} (${s.totalGridPoints} points)`),
     fubarDiagItem('Dirichlet concentration', s.concentration),
     fubarDiagItem(`Non-zero ${fubarLiteral('α')} constraint`, s.nonZero == null ? null : (s.nonZero ? 'yes' : 'no')),
     fubarDiagItem('Grid scalers', s.bestScalerAlpha == null ? null : `α ${s.bestScalerAlpha.toFixed(3)} · β ${s.bestScalerBeta.toFixed(3)}`),
-    fubarDiagItem('Tree scaling', s.treeScaling),
+    fubarDiagItem('Tree scaling', escapeHtml(s.treeScaling)),
     fubarRunItem(data),
     fubarDiagItem(`Prior ${fubarLiteral('P[β>α]')}`, data.priorPositive == null ? null : fubarPercent(data.priorPositive)),
     fubarDiagItem('GTR log L', gtr.logL == null ? null : gtr.logL.toFixed(3)),
-    fubarDiagItem(`GTR ${fubarLiteral('AICc')} (${fubarLiteral(data.formatLabel)})`, gtr.aicc == null ? null : gtr.aicc.toFixed(2)),
+    fubarDiagItem(`GTR ${fubarLiteral('AICc')} (${fubarLiteral(escapeHtml(data.formatLabel))})`, gtr.aicc == null ? null : gtr.aicc.toFixed(2)),
     fubarDiagItem('GTR parameters', gtr.params),
-    fubarDiagItem('GTR relative rates', gtr.rates && gtr.rates.map(([k, v]) => `${k} ${Number(v.toFixed(3))}`).join(' · ')),
+    fubarDiagItem('GTR relative rates', gtr.rates && escapeHtml(gtr.rates.map(([k, v]) => `${k} ${Number(v.toFixed(3))}`).join(' · '))),
     fubarDiagItem('GTR tree length', gtr.treeLength == null ? null : `${gtr.treeLength.toFixed(3)} subs/site`),
     fubarDiagItem('Run time', fubarSeconds(data.timers.overall)),
-    fubarDiagItem('Command', data.timers.command, 'diag-val-wrap'),
-    fubarDiagItem('Citation', citation)
+    fubarDiagItem('Command', escapeHtml(data.timers.command), 'diag-val-wrap'),
+    fubarDiagItem('Citation', escapeHtml(citation))
   ].filter(Boolean).join('');
 }
 

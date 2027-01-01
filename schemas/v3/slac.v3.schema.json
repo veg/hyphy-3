@@ -123,7 +123,7 @@
       "properties": {
         "newick": { "type": "string" },
         "nodes": { "type": "object" },
-        "tree_length": { "type": "number" }
+        "tree_length": { "type": ["number", "null"] }
       }
     },
     "model_fits": {
@@ -133,8 +133,8 @@
         "required": ["log_likelihood", "aicc", "parameters_count"],
         "properties": {
           "description": { "type": "string" },
-          "log_likelihood": { "type": "number" },
-          "aicc": { "type": "number" },
+          "log_likelihood": { "type": ["number", "null"] },
+          "aicc": { "type": ["number", "null"] },
           "parameters_count": { "type": "integer", "minimum": 0 },
           "equilibrium_frequencies": { "type": "object" },
           "substitution_rates": { "type": "object" },
@@ -160,14 +160,14 @@
           "properties": {
             "method": { "type": "string" },
             "test_statistic": { "type": "string" },
-            "threshold": { "type": "number" },
+            "threshold": { "type": ["number", "null"] },
             "total_sites": { "type": "integer" },
             "diversifying_count": { "type": "integer" },
             "purifying_count": { "type": "integer" },
             "neutral_count": { "type": "integer" },
             "tested_branches_count": { "type": "integer" },
             "background_branches_count": { "type": "integer" },
-            "total_tested_tree_length": { "type": "number" }
+            "total_tested_tree_length": { "type": ["number", "null"] }
           }
         }
       }

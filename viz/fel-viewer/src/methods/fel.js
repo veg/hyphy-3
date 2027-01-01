@@ -8,7 +8,7 @@ import { ResultsTable, closestCalls } from '../components/results-table.js';
 import { Drawer } from '../components/drawer.js';
 import { SiteTree } from '../components/site-tree.js';
 import { translateCodon } from '../data/genetic-code.js';
-import { formatOmegaInf, formatThreshold, formatPValue, formatEBF } from '../core/format.js';
+import { formatOmegaInf, formatThreshold, formatPValue, formatEBF, escapeHtml } from '../core/format.js';
 import { csvQuote } from '../core/export.js';
 
 // Diagnostics rows for the global MG94 fit, from v3 model_fits or legacy fits
@@ -42,7 +42,7 @@ function felDiagnostics(data) {
   return `
       <div class="diag-item">
         <span class="diag-lbl">Analysis Method</span>
-        <span class="diag-val">${m} (Fixed Effects Likelihood)</span>
+        <span class="diag-val">${escapeHtml(m)} (Fixed Effects Likelihood)</span>
       </div>
       <div class="diag-item">
         <span class="diag-lbl">Codon Sites</span>
@@ -156,8 +156,8 @@ function siteHistory(r) {
 export const SUBSTITUTIONS_COLUMN = {
   id: 'substitutions',
   header: 'Substitutions Reconstructed',
-  cell: (r) => `<td class="sub-cell" title="${siteHistory(r)}">
-              <div class="sub-text-wrapper">${siteHistory(r)}</div>
+  cell: (r) => `<td class="sub-cell" title="${escapeHtml(siteHistory(r))}">
+              <div class="sub-text-wrapper">${escapeHtml(siteHistory(r))}</div>
             </td>`,
   csv: [{ header: 'Substitutions', value: (r) => csvQuote(r.history) }]
 };
@@ -416,10 +416,10 @@ function siteOverviewMarkup(r, data, ratesGridHtml, ebfSectionHtml, { events, ro
       <div class="drawer-section">
         <div class="drawer-section-title">
           <span>Reconstructed Substitutions</span>
-          <span class="root-badge">Root: <strong>${rootCodon}</strong> (${rootAA})</span>
+          <span class="root-badge">Root: <strong>${escapeHtml(rootCodon)}</strong> (${escapeHtml(rootAA)})</span>
         </div>
         <div class="sub-history-callout">
-          <strong>Summary:</strong> ${r.history || 'No substitutions detected (fully conserved site)'}
+          <strong>Summary:</strong> ${escapeHtml(r.history) || 'No substitutions detected (fully conserved site)'}
         </div>
     `;
 
@@ -452,10 +452,10 @@ function siteOverviewMarkup(r, data, ratesGridHtml, ebfSectionHtml, { events, ro
 
       html += `
           <tr>
-            <td class="font-mono">${ev.branch}${ebfTag}</td>
+            <td class="font-mono">${escapeHtml(ev.branch)}${ebfTag}</td>
             <td class="font-mono">
-              <strong>${ev.parent_codon || rootCodon}</strong> (${ev.parent_aa || rootAA}) → 
-              <strong>${ev.child_codon}</strong> (${ev.child_aa})
+              <strong>${escapeHtml(ev.parent_codon || rootCodon)}</strong> (${escapeHtml(ev.parent_aa || rootAA)}) → 
+              <strong>${escapeHtml(ev.child_codon)}</strong> (${escapeHtml(ev.child_aa)})
             </td>
             <td><span class="ev-tag ${typeClass}">${typeLabel}</span></td>
             <td class="font-mono ${isMultiHit ? 'text-orange font-bold' : ''}">${distLabel}</td>
@@ -489,7 +489,7 @@ function siteOverviewMarkup(r, data, ratesGridHtml, ebfSectionHtml, { events, ro
     for (const [codon, count] of Object.entries(extantCodons)) {
       html += `
           <div class="extant-chip">
-            <span class="extant-codon font-mono">${codon}</span>
+            <span class="extant-codon font-mono">${escapeHtml(codon)}</span>
             <span class="extant-count font-mono">×${count}</span>
           </div>
         `;

@@ -17,7 +17,7 @@ export function effectiveThreshold(explicit, data, config) {
 // positive number, so the report falls back to the run's own cutoff
 export function thresholdAttribute(value) {
   const t = parseFloat(value);
-  return t > 0 ? t : null;
+  return Number.isFinite(t) && t >= 0 ? t : null;
 }
 
 export class ViewerShell {

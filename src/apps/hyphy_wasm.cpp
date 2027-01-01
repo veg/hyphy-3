@@ -2942,6 +2942,35 @@ const char* walrus_render_html_from_json(const char* raw_json, const char* datas
     }
 }
 
+static std::string resolve_wasm_auto_foreground_tag(const hyphy::core::Tree& tree) {
+    std::unordered_set<std::string> seen_upper;
+    std::string single_tag;
+    for (const auto& nd : tree.nodes) {
+        if (nd.id == tree.root_id || nd.model_tag.empty()) continue;
+        std::string trimmed = nd.model_tag;
+        size_t a = trimmed.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) continue;
+        size_t b = trimmed.find_last_not_of(" \t\r\n");
+        trimmed = trimmed.substr(a, b - a + 1);
+        if (trimmed.size() >= 2 && trimmed.front() == '{' && trimmed.back() == '}') {
+            trimmed = trimmed.substr(1, trimmed.size() - 2);
+        }
+        if (trimmed.empty()) continue;
+        std::string up = trimmed;
+        for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        if (seen_upper.insert(up).second) {
+            single_tag = trimmed;
+            if (seen_upper.size() >= 2) return "";
+        }
+    }
+    if (seen_upper.size() != 1) return "";
+    const std::string& only_up = *seen_upper.begin();
+    if (only_up == "REFERENCE" || only_up == "BG" || only_up == "BACKGROUND") {
+        return "";
+    }
+    return single_tag;
+}
+
 HYPHY3_WASM_KEEPALIVE
 const char* walrus_stage3_run(
     const char* seq_content,
@@ -2985,7 +3014,7 @@ const char* walrus_stage3_run(
         hyphy::analyses::CharacterizeSettings settings;
         settings.quiet = true;
         settings.genetic_code_name = cname;
-        settings.enable_coevolution = true;
+        settings.enable_coevolution = false;
         settings.keep_pseudogenes = (keep_pseudogenes != 0);
 
         std::optional<hyphy::core::Tree> opt_tree = std::nullopt;
@@ -3001,12 +3030,7 @@ const char* walrus_stage3_run(
             try {
                 hyphy::core::Tree ut = hyphy::core::Tree::from_newick(effective_nwk);
                 if (!using_hnex) apply_nexus_translate_to_tree(ut, raw_seq);
-                for (const auto& nd : ut.nodes) {
-                    if (!nd.model_tag.empty()) {
-                        settings.foreground_tag = nd.model_tag;
-                        break;
-                    }
-                }
+                settings.foreground_tag = resolve_wasm_auto_foreground_tag(ut);
                 opt_tree = std::move(ut);
                 settings.enable_coupled_spr = false; // Stage 2 or embedded tree already finalized topology & foreground tags
             } catch (...) {
@@ -3199,6 +3223,7 @@ const char* walrus_stage3_run(
         out_j["tree_nodes"] = std::move(tree_nodes_json);
 
         g_last_stage3_json = out_j.dump();
+        g_last_json_report = g_last_stage3_json;
         return g_last_stage3_json.c_str();
     } catch (const std::exception& e) {
         g_last_error = e.what();
@@ -3235,6 +3260,12 @@ const char* walrus_ping_run(const char* seq_content, const char* dataset_label, 
             settings.quiet = false;
             settings.genetic_code_name = hcache.effective_code_name;
             settings.keep_pseudogenes = (keep_pseudogenes != 0);
+            if (!hcache.alignment.embedded_tree_newick.empty()) {
+                try {
+                    hyphy::core::Tree ut = hyphy::core::Tree::from_newick(hcache.alignment.embedded_tree_newick);
+                    settings.foreground_tag = resolve_wasm_auto_foreground_tag(ut);
+                } catch (...) {}
+            }
             hyphy::analyses::CharacterizeEngine engine(settings);
             auto res = engine.run_from_alignment(hcache.alignment);
             g_last_json_report = hyphy::analyses::CharacterizeEngine::to_json(res);
@@ -3274,6 +3305,13 @@ const char* walrus_ping_run(const char* seq_content, const char* dataset_label, 
                 loaded_aln = std::nullopt;
             }
             if (loaded_aln.has_value()) {
+                if (!loaded_aln->embedded_tree_newick.empty()) {
+                    try {
+                        hyphy::core::Tree ut = hyphy::core::Tree::from_newick(loaded_aln->embedded_tree_newick);
+                        apply_nexus_translate_to_tree(ut, raw_seq);
+                        engine.settings.foreground_tag = resolve_wasm_auto_foreground_tag(ut);
+                    } catch (...) {}
+                }
                 res = engine.run_from_alignment(*loaded_aln);
             } else {
                 res = engine.run_from_unaligned_file(vpath, gcode);

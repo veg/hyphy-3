@@ -1,4 +1,4 @@
-import { bridgePassesTau } from '../data/ohmic-data.js';
+import { bridgePassesTau, ohmicEscapeHtml } from '../data/ohmic-data.js';
 
 /**
  * Interactive Phylogenetic Electrical Network & Wheatstone Shunt Canvas.
@@ -425,8 +425,8 @@ export class NetworkTreeCanvas {
       this.tooltip.style.left = `${Math.min(mx + 14, this.canvas.clientWidth - 250)}px`;
       this.tooltip.style.top = `${Math.max(10, my - 18)}px`;
       this.tooltip.innerHTML = `
-        <div class="ohmic-tt-title">WHEATSTONE BRIDGE #${b.index + 1} (${b.hubNode})</div>
-        <div class="ohmic-tt-row"><span>Triplet (A, B, C):</span><strong>${b.children.join(' • ')}</strong></div>
+        <div class="ohmic-tt-title">WHEATSTONE BRIDGE #${b.index + 1} (${ohmicEscapeHtml(b.hubNode)})</div>
+        <div class="ohmic-tt-row"><span>Triplet (A, B, C):</span><strong>${ohmicEscapeHtml(b.children.join(' • '))}</strong></div>
         <div class="ohmic-tt-row"><span>Shunt Stress (τ_Ohm):</span><strong>${b.shuntStress.toFixed(4)}</strong></div>
         <div class="ohmic-tt-row"><span>Ohmic Support (π_Ohm):</span><strong>${b.ohmicSupport.toFixed(4)}</strong></div>
         <div class="ohmic-tt-row"><span>Initial Weights (w₁, w₂):</span><strong>(${b.initialWeights[0].toFixed(3)}, ${b.initialWeights[1].toFixed(3)})</strong></div>
@@ -502,7 +502,7 @@ export class NetworkTreeCanvas {
     // Leaves
     for (const leaf of layout.leaves) {
       lines.push(`<circle cx="${leaf.x.toFixed(1)}" cy="${leaf.y.toFixed(1)}" r="3" fill="#1A1A18"/>`);
-      lines.push(`<text x="${(leaf.x + 8).toFixed(1)}" y="${(leaf.y + 3.5).toFixed(1)}" font-family="SF Mono, monospace" font-size="11" fill="#1A1A18">${leaf.name}</text>`);
+      lines.push(`<text x="${(leaf.x + 8).toFixed(1)}" y="${(leaf.y + 3.5).toFixed(1)}" font-family="SF Mono, monospace" font-size="11" fill="#1A1A18">${ohmicEscapeHtml(leaf.name)}</text>`);
     }
 
     lines.push(`</svg>`);

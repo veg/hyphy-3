@@ -3,7 +3,7 @@
 
 import { translateCodon, SELECTION_COLORS } from '../data/genetic-code.js';
 import { PALETTE, withAlpha } from '../data/palette.js';
-import { formatEBF } from '../core/format.js';
+import { formatEBF, escapeHtml } from '../core/format.js';
 import { downloadSVG } from '../core/export.js';
 import { parseNewick } from '../core/newick.js';
 
@@ -239,7 +239,7 @@ export class SiteTree {
     const rootCodon = r.rootCodon || '---';
     const rootAA = r.rootAA || translateCodon(rootCodon);
 
-    this.subLabel.innerHTML = `Codon #${this.site} • Ancestral Root: <strong>${rootCodon}</strong> (${rootAA})`;
+    this.subLabel.innerHTML = `Codon #${this.site} • Ancestral Root: <strong>${escapeHtml(rootCodon)}</strong> (${escapeHtml(rootAA)})`;
 
     const events = r.events || [];
     const eventMap = new Map();
@@ -269,7 +269,7 @@ export class SiteTree {
 
     // 1. Draw Root Node
     svg += `  <circle cx="${tree.x}" cy="${tree.y}" r="4" fill="${PALETTE.ink}"/>\n`;
-    svg += `  <text x="${tree.x - 8}" y="${tree.y}" text-anchor="end" class="tree-leaf-mono" fill="${PALETTE.stone}" dominant-baseline="middle">Root: ${rootCodon} (${rootAA})</text>\n`;
+    svg += `  <text x="${tree.x - 8}" y="${tree.y}" text-anchor="end" class="tree-leaf-mono" fill="${PALETTE.stone}" dominant-baseline="middle">Root: ${escapeHtml(rootCodon)} (${escapeHtml(rootAA)})</text>\n`;
 
     // 2. Draw Branches & Nodes (Recursive)
     const drawBranches = (n) => {
@@ -300,12 +300,12 @@ export class SiteTree {
         svg += `  <circle cx="${n.x}" cy="${n.y}" r="3" fill="${isDiff ? PALETTE.accent : PALETTE.stone}"/>\n`;
 
         // Taxon name
-        svg += `  <text x="${n.x + 8}" y="${n.y}" class="tree-leaf-text">${(n.name || 'Leaf').replace(/\{[^}]*\}$/, '')}</text>\n`;
+        svg += `  <text x="${n.x + 8}" y="${n.y}" class="tree-leaf-text">${escapeHtml((n.name || 'Leaf').replace(/\{[^}]*\}$/, ''))}</text>\n`;
 
         // Codon / AA Pill Badge
         const tagX = n.x + 130;
         svg += `  <rect x="${tagX}" y="${n.y - 8}" width="${tagW}" height="16" fill="${badgeFill}" class="tree-badge-bg"/>\n`;
-        svg += `  <text x="${tagX + tagW / 2}" y="${n.y}" class="tree-leaf-mono" fill="${badgeText}" text-anchor="middle" dominant-baseline="middle">${displayTag}</text>\n`;
+        svg += `  <text x="${tagX + tagW / 2}" y="${n.y}" class="tree-leaf-mono" fill="${badgeText}" text-anchor="middle" dominant-baseline="middle">${escapeHtml(displayTag)}</text>\n`;
         return;
       }
 
@@ -339,7 +339,7 @@ export class SiteTree {
           badgeHtml = `
             <g class="branch-mutation-badge">
               <rect x="${midX - bW / 2}" y="${c.y - 15}" width="${bW}" height="13" rx="2" fill="${isSyn ? PALETTE.synonymous : PALETTE.accent}"/>
-              <text x="${midX}" y="${c.y - 8}" fill="${PALETTE.knockout}" font-family="'SF Mono', Monaco, monospace" font-size="8.5px" font-weight="700" text-anchor="middle" dominant-baseline="middle">${label}</text>
+              <text x="${midX}" y="${c.y - 8}" fill="${PALETTE.knockout}" font-family="'SF Mono', Monaco, monospace" font-size="8.5px" font-weight="700" text-anchor="middle" dominant-baseline="middle">${escapeHtml(label)}</text>
             </g>
           `;
         } else if (isEBF) {
@@ -351,7 +351,7 @@ export class SiteTree {
           badgeHtml = `
             <g class="branch-ebf-badge">
               <rect x="${midX - bW / 2}" y="${c.y - 15}" width="${bW}" height="13" rx="2" fill="${PALETTE.accent}"/>
-              <text x="${midX}" y="${c.y - 8}" fill="${PALETTE.knockout}" font-family="'SF Mono', Monaco, monospace" font-size="8.5px" font-weight="700" text-anchor="middle" dominant-baseline="middle">${label}</text>
+              <text x="${midX}" y="${c.y - 8}" fill="${PALETTE.knockout}" font-family="'SF Mono', Monaco, monospace" font-size="8.5px" font-weight="700" text-anchor="middle" dominant-baseline="middle">${escapeHtml(label)}</text>
             </g>
           `;
         }

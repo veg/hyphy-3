@@ -108,12 +108,14 @@ public:
     ToggleSettings settings;
 
     Scalar conversion_factor = 1.0;
+    Scalar bg_conversion_factor = 1.0;
     Scalar baseline_tree_length = 0.0;
     Scalar baseline_tested_tree_length = 0.0;
     Scalar baseline_bg_tree_length = 0.0;
     Scalar tree_height_subs = 0.0;
     Scalar global_log_l = 0.0;
     Scalar global_aicc = 0.0;
+    size_t global_mg_params = 0;
 
     bool has_gtr_fit = false;
     Scalar gtr_log_l = 0.0;
@@ -189,6 +191,7 @@ public:
         analyzer.global_log_l = mg_res.log_likelihood;
         size_t K_mg = 5 + ((sel.num_selected > 0 && sel.num_unselected > 0) ? 2 : 1) +
                       (mg_res.tree.num_nodes() > 0 ? mg_res.tree.num_nodes() - 1 : 0);
+        analyzer.global_mg_params = K_mg;
         analyzer.global_aicc = stats::compute_aicc(mg_res.log_likelihood, K_mg, analyzer.aln.num_codons);
 
         analyzer.has_gtr_fit = true;
@@ -1351,13 +1354,12 @@ public:
         res.alpha = tg_a;
         res.beta_in = tg_bin;
         res.beta_out = tg_bout;
-        Scalar a_denom = std::max<Scalar>(tg_a, 1e-4);
-        Scalar a_out_floor = settings.srv
-                                 ? std::min<Scalar>(0.02, 0.05 / (1.0 + baseline_tested_tree_length))
-                                 : 1.0;
-        Scalar a_out_denom = std::max<Scalar>(a_denom, a_out_floor);
+        Scalar a_floor = settings.srv
+                             ? std::min<Scalar>(0.02, 0.05 / (1.0 + baseline_tested_tree_length))
+                             : 1.0;
+        Scalar a_denom = std::max<Scalar>(std::max<Scalar>(tg_a, 1e-4), a_floor);
         res.omega_in = tg_bin / a_denom;
-        res.omega_out = tg_bout / a_out_denom;
+        res.omega_out = tg_bout / a_denom;
         res.log_l_null_neut = best_nn_ll;
         res.log_l_toggle = best_tg_ll;
         res.posterior_active_set = best_post_active;
@@ -1524,6 +1526,7 @@ private:
             mgbg.update(pbg, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, gcode);
             if (mgbg.scale_factor > 1e-12) bg_conv = 3.0 / mgbg.scale_factor;
         }
+        bg_conversion_factor = bg_conv;
 
         baseline_tree_length = 0.0;
         baseline_tested_tree_length = 0.0;
@@ -1580,14 +1583,17 @@ private:
         if (N_nodes == 0 || tree.root_id < 0) return;
 
         // Convert scaled codon branch lengths back to baseline expected subs/codon site for height reporting
-        const Scalar inv_conv = (conversion_factor > 1e-12) ? (1.0 / conversion_factor) : 1.0;
+        const Scalar inv_test_conv = (conversion_factor > 1e-12) ? (1.0 / conversion_factor) : 1.0;
+        const Scalar inv_bg_conv = (bg_conversion_factor > 1e-12) ? (1.0 / bg_conversion_factor) : inv_test_conv;
 
         // Top-down depth from root (using reverse post_order)
         for (int i = static_cast<int>(tree.post_order.size()) - 1; i >= 0; --i) {
             int32_t nid = tree.post_order[i];
             const auto& nd = tree.nodes[nid];
             for (int32_t cid : nd.children) {
-                node_depth[cid] = node_depth[nid] + tree.nodes[cid].branch_length * inv_conv;
+                const Scalar inv_c = (static_cast<size_t>(cid) < is_test_branch.size() && !is_test_branch[cid])
+                    ? inv_bg_conv : inv_test_conv;
+                node_depth[cid] = node_depth[nid] + tree.nodes[cid].branch_length * inv_c;
             }
         }
 
@@ -1599,7 +1605,9 @@ private:
             } else {
                 Scalar h_max = 0.0;
                 for (int32_t cid : nd.children) {
-                    Scalar bl = tree.nodes[cid].branch_length * inv_conv;
+                    const Scalar inv_c = (static_cast<size_t>(cid) < is_test_branch.size() && !is_test_branch[cid])
+                        ? inv_bg_conv : inv_test_conv;
+                    Scalar bl = tree.nodes[cid].branch_length * inv_c;
                     h_max = std::max(h_max, node_height[cid] + bl);
                 }
                 node_height[nid] = h_max;

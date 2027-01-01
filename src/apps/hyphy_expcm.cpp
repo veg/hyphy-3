@@ -83,12 +83,15 @@ int run_expcm(int argc, char* argv[]) {
     std::string preferences_file;
     std::string code_name = "Universal";
     std::string output_file = "expcm.json";
+    std::string html_file;
     std::string omegabysite_file;
 
     double beta_val = 0.0;
     bool beta_provided = false;
     double omega_val = 0.0;
+    bool omega_provided = false;
     double kappa_val = 0.0;
+    bool kappa_provided = false;
     bool fix_beta = false;
     bool fix_omega = false;
     bool fix_kappa = false;
@@ -151,17 +154,37 @@ int run_expcm(int argc, char* argv[]) {
                 esm_opts.allow_download = false;
             } else if ((arg == "--code" || arg == "-c") && i + 1 < argc) {
                 code_name = argv[++i];
-            } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
+            } else if (arg == "--output" || arg == "-o") {
+                if (i + 1 >= argc) {
+                    throw std::runtime_error(arg + " requires a value.");
+                }
                 output_file = argv[++i];
+            } else if (arg == "--html") {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    html_file = argv[++i];
+                } else {
+                    html_file = "__auto__";
+                }
             } else if (arg == "--omegabysite" && i + 1 < argc) {
                 omegabysite_file = argv[++i];
             } else if (arg == "--beta" && i + 1 < argc) {
                 beta_val = parse_double_full("--beta", argv[++i]);
+                if (beta_val < 0.0) {
+                    throw std::runtime_error("--beta must be >= 0.");
+                }
                 beta_provided = true;
             } else if (arg == "--omega" && i + 1 < argc) {
                 omega_val = parse_double_full("--omega", argv[++i]);
+                if (omega_val < 0.0) {
+                    throw std::runtime_error("--omega must be >= 0.");
+                }
+                omega_provided = true;
             } else if (arg == "--kappa" && i + 1 < argc) {
                 kappa_val = parse_double_full("--kappa", argv[++i]);
+                if (kappa_val <= 0.0) {
+                    throw std::runtime_error("--kappa must be > 0.");
+                }
+                kappa_provided = true;
             } else if (arg == "--fix-beta") {
                 fix_beta = true;
             } else if (arg == "--fix-omega") {
@@ -174,8 +197,14 @@ int run_expcm(int argc, char* argv[]) {
                 fdr_level = parse_probability("--fdr-level", argv[++i]);
             } else if (arg == "--gradient-tol" && i + 1 < argc) {
                 gradient_tol = parse_double_full("--gradient-tol", argv[++i]);
+                if (gradient_tol <= 0.0) {
+                    throw std::runtime_error("--gradient-tol must be > 0.");
+                }
             } else if (arg == "--relative-tol" && i + 1 < argc) {
                 relative_tol = parse_double_full("--relative-tol", argv[++i]);
+                if (relative_tol <= 0.0) {
+                    throw std::runtime_error("--relative-tol must be > 0.");
+                }
             } else if (arg == "--max-iterations" && i + 1 < argc) {
                 max_iterations = static_cast<int>(parse_nonneg_ull(
                     "--max-iterations", argv[++i], std::numeric_limits<int>::max(), 1));
@@ -189,10 +218,21 @@ int run_expcm(int argc, char* argv[]) {
             } else if (arg == "--no-progress") {
                 // Accepted for CLI parity.
             } else if (arg == "--no-html") {
-                // HTML is not emitted by expcm; accepted for CLI parity.
+                html_file.clear();
             } else if (arg == "--help" || arg == "-h") {
                 print_usage(argv[0]);
                 return 0;
+            } else if (arg == "--alignment" || arg == "-a" || arg == "--tree" || arg == "-t" ||
+                       arg == "--preferences" || arg == "--prefs" || arg == "--site-priors" ||
+                       arg == "--esm-model" || arg == "--esm-ref" || arg == "--ref-mode" ||
+                       arg == "--esm-device" || arg == "--landscape" || arg == "--landscape-field" ||
+                       arg == "--hyphaeon-checkpoint" || arg == "--code" || arg == "-c" ||
+                       arg == "--omegabysite" || arg == "--beta" || arg == "--omega" ||
+                       arg == "--kappa" || arg == "--fdr-level" || arg == "--gradient-tol" ||
+                       arg == "--relative-tol" || arg == "--max-iterations" ||
+                       arg == "--threads" || arg == "-T") {
+                std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+                return 1;
             } else {
                 std::cerr << Console::danger("Error: unknown or incomplete argument '") << arg
                           << "'. Use --help for usage.\n";
@@ -326,9 +366,9 @@ int run_expcm(int argc, char* argv[]) {
         {"Genetic Code", gcode->name}
     });
 
-    double beta = beta_val;
-    double omega = omega_val;
-    double kappa = kappa_val;
+    double beta = beta_provided ? beta_val : 1.0;
+    double omega = omega_provided ? omega_val : 1.0;
+    double kappa = kappa_provided ? kappa_val : 2.0;
     double global_lnl = 0.0;
 
     if (!fix_beta || !fix_omega || !fix_kappa) {
@@ -339,10 +379,11 @@ int run_expcm(int argc, char* argv[]) {
             ExpCMOptimizer optimizer(tree, aln, *gcode, prefs);
 
             ExpCMParameters initial_params;
-            initial_params.beta = (beta_provided && fix_beta) ? beta_val : (beta_val > 0 ? beta_val : 3.0);
-            initial_params.omega = omega_val > 0 ? omega_val : 1.0;
-            initial_params.kappa = kappa_val > 0 ? kappa_val : 2.0;
+            initial_params.beta = (beta_provided && fix_beta) ? beta_val : (beta_provided ? beta_val : 3.0);
+            initial_params.omega = omega_provided ? omega_val : 1.0;
+            initial_params.kappa = kappa_provided ? kappa_val : 2.0;
             initial_params.phi = empirical_phi;
+            initial_params.validate();
 
             ExpCMOptimizer::ConvergenceCriteria criteria;
             criteria.gradient_tolerance = gradient_tol;
@@ -353,11 +394,12 @@ int run_expcm(int argc, char* argv[]) {
 
             Eigen::Vector3d real_params = result.get_real_params();
             beta = (fix_beta && beta_provided) ? beta_val : real_params(0);
-            omega = (fix_omega && omega_val > 0) ? omega_val : real_params(1);
-            kappa = (fix_kappa && kappa_val > 0) ? kappa_val : real_params(2);
+            omega = (fix_omega && omega_provided) ? omega_val : real_params(1);
+            kappa = (fix_kappa && kappa_provided) ? kappa_val : real_params(2);
             global_lnl = result.optimal_likelihood;
             if (fix_beta || fix_omega || fix_kappa) {
                 ExpCMParameters fixed_p(beta, omega, kappa, empirical_phi);
+                fixed_p.validate();
                 global_lnl = LikelihoodEngine::compute_expcm_log_likelihood(
                     tree, aln, *gcode, prefs, fixed_p
                 );
@@ -386,6 +428,7 @@ int run_expcm(int argc, char* argv[]) {
             params.omega = omega;
             params.kappa = kappa;
             params.phi = empirical_phi;
+            params.validate();
 
             global_lnl = LikelihoodEngine::compute_expcm_log_likelihood(
                 tree, aln, *gcode, prefs, params
@@ -567,6 +610,29 @@ int run_expcm(int argc, char* argv[]) {
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error writing output: ") << e.what() << "\n";
         return 1;
+    }
+
+    if (!html_file.empty()) {
+        if (html_file == "__auto__") {
+            html_file = output_file + ".html";
+        }
+        if (!ends_with_json(output_file)) {
+            std::cerr << Console::danger("Error: --html requires a JSON --output file.\n");
+            return 1;
+        }
+#ifdef HYPHY3_HAS_HTML_REPORT
+        try {
+            hyphy::report::write_html_report(output_file, html_file);
+            std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
+                      << Console::brand(html_file) << "\n";
+        } catch (const std::exception& e) {
+            std::cerr << Console::danger("Error writing HTML report: ") << e.what() << "\n";
+            return 1;
+        }
+#else
+        std::cerr << Console::danger("Error: HTML report generation is not available in this build.\n");
+        return 1;
+#endif
     }
 
     if (!omegabysite_file.empty()) {

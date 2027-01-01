@@ -46,7 +46,7 @@ test('the β − α axis is widened to round steps', () => {
   assert.equal(niceStep(1), 0.2);
   assert.deepEqual(roundedDomain([-28.8, 10.1, 3]), [-30, 20]);
   assert.deepEqual(roundedTicks(-30, 20), [-30, -20, -10, 0, 10, 20]);
-  assert.deepEqual(roundedDomain([]), [0, 0]);
+  assert.deepEqual(roundedDomain([]), [-1, 1]);
 });
 
 test('posterior modes: fixed probability axes with the cutoff rule, only diversifying in hue on P[β>α]', () => {

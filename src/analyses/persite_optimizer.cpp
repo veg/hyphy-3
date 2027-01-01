@@ -5,9 +5,14 @@
 #include <cmath>
 #include <numeric>
 #include <iostream>
+#include <stdexcept>
 #include <fstream>
 #include <iomanip>
 #include <utility>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace hyphy::analyses {
 
@@ -469,15 +474,27 @@ std::vector<PersiteOptimizer::SiteResult> PersiteOptimizer::optimize_all_sites(
     base_p.validate();
 
     size_t num_sites = prefs.num_sites();
+    if (num_sites != aln.num_codons) {
+        throw std::invalid_argument(
+            "PersiteOptimizer::optimize_all_sites: preferences site count (" +
+            std::to_string(num_sites) + ") does not match alignment codon count (" +
+            std::to_string(aln.num_codons) + ")"
+        );
+    }
     std::vector<SiteResult> results(num_sites);
     auto leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
     ExpCMQMatrix Q_matrix;
     Q_matrix.build(gcode, base_p);
 
-    int n_threads = LikelihoodEngine::optimal_omp_threads(num_sites, 8);
+#ifdef _OPENMP
+    const bool in_par = omp_in_parallel();
+#else
+    const bool in_par = false;
+#endif
+    int n_threads = in_par ? 1 : LikelihoodEngine::optimal_omp_threads(num_sites, 8);
     (void)n_threads;
 
-    #pragma omp parallel for schedule(dynamic, 4) num_threads(n_threads)
+    #pragma omp parallel for schedule(dynamic, 4) num_threads(n_threads) if(!in_par && n_threads > 1)
     for (size_t site = 0; site < num_sites; ++site) {
         const auto& topo = ExpCMCodeStructure::get(gcode);
         results[site] = optimize_site_with_precomp(

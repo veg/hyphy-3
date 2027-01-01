@@ -3377,30 +3377,79 @@ public:
         out_site_max_bf.assign(num_sites, 0.0);
         out_flagged_events.clear();
 
-        Scalar eps = fit.error_sink_weight;
-        if (eps <= 1e-9 || eps >= 1.0 - 1e-9) return;
-        Scalar eff_prior = std::max(eps, 0.0005);
+        Scalar eps_t = (fit.test_distribution.error_sink_weight > 0.0)
+            ? fit.test_distribution.error_sink_weight
+            : fit.error_sink_weight;
+        Scalar eps_b = (fit.has_background_distribution && fit.background_distribution.error_sink_weight > 0.0)
+            ? fit.background_distribution.error_sink_weight
+            : 0.0;
+        if (eps_t <= 1e-9 || eps_t >= 1.0 - 1e-9) return;
+        const bool has_bg_sink = (eps_b > 1e-9 && eps_b < 1.0 - 1e-9);
+        Scalar eff_prior = std::max(eps_t, 0.0005);
         Scalar prior_odds = eff_prior / (1.0 - eff_prior);
-        Scalar bio_scale = 1.0 - eps;
+        Scalar bio_scale_t = 1.0 - eps_t;
+        Scalar bio_scale_b = has_bg_sink ? (1.0 - eps_b) : 1.0;
 
         size_t num_nodes = tree.num_nodes();
         size_t num_patterns = aln.patterns.size();
         int S = code->num_sense_codons;
-        size_t K = fit.test_distribution.omegas.size();
+        size_t K_t = fit.test_distribution.omegas.size();
+        const bool use_bg_dist = fit.has_background_distribution &&
+                                 !fit.background_distribution.omegas.empty() &&
+                                 fit.background_distribution.omegas.size() == fit.background_distribution.weights.size();
+        const bool use_uncl_dist = fit.has_unclassified_distribution &&
+                                   !fit.unclassified_distribution.omegas.empty() &&
+                                   fit.unclassified_distribution.omegas.size() == fit.unclassified_distribution.weights.size();
+        size_t K_b = use_bg_dist ? fit.background_distribution.omegas.size() : 0;
+        size_t K_u = use_uncl_dist ? fit.unclassified_distribution.omegas.size() : 0;
         std::vector<Scalar> syn_rates = fit.test_distribution.syn_rates.empty() ? std::vector<Scalar>{1.0} : fit.test_distribution.syn_rates;
         std::vector<Scalar> syn_weights = fit.test_distribution.syn_weights.empty() ? std::vector<Scalar>{1.0} : fit.test_distribution.syn_weights;
         size_t M = syn_rates.size();
 
         const MG94Parameters& active_base = fit.has_gtr_params ? fit.gtr_params : base_params;
-        std::vector<MG94Matrix> mg(K);
-        for (size_t k = 0; k < K; ++k) {
-            MG94Parameters p = active_base;
-            p.alpha = 1.0;
-            p.beta = fit.test_distribution.omegas[k];
-            p.delta = fit.delta;
-            p.psi = fit.psi;
-            mg[k].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
-        }
+        auto build_mg_vec = [&](const std::vector<Scalar>& omegas) {
+            std::vector<MG94Matrix> vec(omegas.size());
+            for (size_t k = 0; k < omegas.size(); ++k) {
+                MG94Parameters p = active_base;
+                p.alpha = 1.0;
+                p.beta = omegas[k];
+                p.delta = fit.delta;
+                p.psi = fit.psi;
+                vec[k].update(p, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, *code);
+            }
+            return vec;
+        };
+        std::vector<MG94Matrix> mg_t = build_mg_vec(fit.test_distribution.omegas);
+        std::vector<MG94Matrix> mg_b = use_bg_dist ? build_mg_vec(fit.background_distribution.omegas) : std::vector<MG94Matrix>{};
+        std::vector<MG94Matrix> mg_u = use_uncl_dist ? build_mg_vec(fit.unclassified_distribution.omegas) : std::vector<MG94Matrix>{};
+
+        auto fill_branch_mix = [&](int nid, Scalar alpha_m, Scalar bl, Matrix& out, Matrix& scratch) {
+            int part = (nid >= 0 && static_cast<size_t>(nid) < branch_partition.size())
+                ? branch_partition[nid]
+                : ((nid >= 0 && static_cast<size_t>(nid) < is_test_branch.size() && is_test_branch[nid]) ? 0 : 1);
+            out.setZero(S, S);
+            if (part == 0) {
+                for (size_t k = 0; k < K_t; ++k) {
+                    mg_t[k].add_weighted_transition(bio_scale_t * fit.test_distribution.weights[k], alpha_m * bl, out, scratch);
+                }
+                out.noalias() += eps_t * P_sink;
+            } else if (part == 2 && use_uncl_dist) {
+                for (size_t k = 0; k < K_u; ++k) {
+                    mg_u[k].add_weighted_transition(fit.unclassified_distribution.weights[k], alpha_m * bl, out, scratch);
+                }
+            } else if (use_bg_dist) {
+                for (size_t k = 0; k < K_b; ++k) {
+                    mg_b[k].add_weighted_transition(bio_scale_b * fit.background_distribution.weights[k], alpha_m * bl, out, scratch);
+                }
+                if (has_bg_sink) {
+                    out.noalias() += eps_b * P_sink;
+                }
+            } else {
+                for (size_t k = 0; k < K_t; ++k) {
+                    mg_t[k].add_weighted_transition(fit.test_distribution.weights[k], alpha_m * bl, out, scratch);
+                }
+            }
+        };
 
         std::vector<std::vector<Matrix>> P_mix(M, std::vector<Matrix>(num_nodes));
         std::vector<std::vector<std::array<Matrix, 3>>> P_bridges_mix(M, std::vector<std::array<Matrix, 3>>(tree.bridges.size()));
@@ -3410,31 +3459,15 @@ public:
                 Scalar alpha_m = syn_rates[m];
                 for (const auto& node : tree.nodes) {
                     if (node.id != tree.root_id) {
-                        Scalar bl = fit.branch_lengths[node.id];
-                        P_mix[m][node.id].setZero(S, S);
-                        Scalar use_bio = is_test_branch[node.id] ? bio_scale : 1.0;
-                        for (size_t k = 0; k < K; ++k) {
-                            mg[k].add_weighted_transition(use_bio * fit.test_distribution.weights[k], alpha_m * bl, P_mix[m][node.id], scratch_P);
-                        }
-                        if (is_test_branch[node.id]) {
-                            P_mix[m][node.id].noalias() += eps * P_sink;
-                        }
+                        fill_branch_mix(node.id, alpha_m, fit.branch_lengths[node.id], P_mix[m][node.id], scratch_P);
                     }
                 }
                 if (!tree.bridges.empty()) {
                     for (size_t b = 0; b < tree.bridges.size(); ++b) {
                         int bid = tree.bridges[b].bridge_node_id;
-                        bool is_test = (bid >= 0 && static_cast<size_t>(bid) < is_test_branch.size()) ? is_test_branch[bid] : true;
-                        Scalar use_bio = is_test ? bio_scale : 1.0;
                         for (int r = 0; r < 3; ++r) {
                             Scalar bl = bridge_resolution_tau(b, r, 1.0, &fit.branch_lengths);
-                            P_bridges_mix[m][b][r].setZero(S, S);
-                            for (size_t k = 0; k < K; ++k) {
-                                mg[k].add_weighted_transition(use_bio * fit.test_distribution.weights[k], alpha_m * bl, P_bridges_mix[m][b][r], scratch_P);
-                            }
-                            if (is_test) {
-                                P_bridges_mix[m][b][r].noalias() += eps * P_sink;
-                            }
+                            fill_branch_mix(bid, alpha_m, bl, P_bridges_mix[m][b][r], scratch_P);
                         }
                     }
                 }
@@ -3510,7 +3543,7 @@ public:
                                     sink_ratio += pm * (eval_sink_bilinear(io_m[m].V[nid].col(b), io_m[m].D[nid].col(b)) / L_b);
                                 }
                             }
-                            pat_node_post(nid, p_start + b) = std::clamp(eps * sink_ratio, 0.0, 1.0 - 1e-9);
+                            pat_node_post(nid, p_start + b) = std::clamp(eps_t * sink_ratio, 0.0, 1.0 - 1e-9);
                         }
                     }
                 }
@@ -7716,11 +7749,15 @@ public:
             } else {
                 // Test 1: Foreground / Test selection (LRT_T)
                 res.lrt = std::max(0.0, 2.0 * (res.unconstrained.log_likelihood - res.constrained.log_likelihood));
-                res.p_value = (res.lrt > 0.0) ? (0.5 * std::exp(-res.lrt / 2.0)) : 0.5;
+                res.p_value = (res.lrt > 0.0)
+                    ? ((res.optimal_k == 1) ? (0.5 * busted_chi2_p_value(res.lrt, 1.0)) : (0.5 * std::exp(-res.lrt / 2.0)))
+                    : 0.5;
 
                 // Test 2: Background / Comparison selection (LRT_B)
                 res.background_lrt = std::max(0.0, 2.0 * (res.unconstrained.log_likelihood - res.constrained_background.log_likelihood));
-                res.background_p_value = (res.background_lrt > 0.0) ? (0.5 * std::exp(-res.background_lrt / 2.0)) : 0.5;
+                res.background_p_value = (res.background_lrt > 0.0)
+                    ? ((res.optimal_k == 1) ? (0.5 * busted_chi2_p_value(res.background_lrt, 1.0)) : (0.5 * std::exp(-res.background_lrt / 2.0)))
+                    : 0.5;
 
                 // Test 3: Shared vs Separate Distributions (LRT_shared ~ chi^2_{2K-1})
                 res.shared_lrt = std::max(0.0, 2.0 * (res.unconstrained.log_likelihood - res.shared_distributions.log_likelihood));
@@ -7954,8 +7991,13 @@ public:
                 res.p_value = 1.0;
             } else if (res.optimal_k == 1) {
                 // K=1 boundary hypothesis test: H0: omega_0 <= 1 vs H1: omega_0 > 1 (F-081)
-                if (res.unconstrained.test_distribution.omegas[0] <= 1.0 ||
-                    res.unconstrained.log_likelihood <= res.constrained.log_likelihood) {
+                if (res.unconstrained.log_likelihood <= res.constrained.log_likelihood) {
+                    Scalar saved_aicc_penalty = res.unconstrained.aicc + 2.0 * res.unconstrained.log_likelihood;
+                    res.unconstrained = res.constrained;
+                    res.unconstrained.aicc = -2.0 * res.unconstrained.log_likelihood + saved_aicc_penalty;
+                    res.lrt = 0.0;
+                    res.p_value = 0.5;
+                } else if (res.unconstrained.test_distribution.omegas[0] <= 1.0) {
                     res.constrained = res.unconstrained;
                     res.lrt = 0.0;
                     res.p_value = 0.5;

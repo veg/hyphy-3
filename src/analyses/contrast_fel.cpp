@@ -48,9 +48,10 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
                 std::string grp_name = (gid >= 0 && gid < static_cast<int>(testable_groups.size()))
                     ? testable_groups[gid].name
                     : (has_background ? "Background" : "Reference");
+                const Scalar node_conv = branch_conv_factor(node.id);
                 nodes_json[node.name] = {
                     {"type", node.is_leaf ? "leaf" : "internal"},
-                    {"branch_length", finite_or_null((conversion_factor > 0.0) ? (node.branch_length / conversion_factor) : node.branch_length)},
+                    {"branch_length", finite_or_null((node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length)},
                     {"group", grp_name},
                     {"is_testable", (gid >= 0)}
                 };
@@ -88,12 +89,23 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
             {"shrinkage_lambda", finite_or_null(shrinkage_lambda)}
         };
 
+        // Build pairwise contrast metadata directly from testable_groups (0 <= g1 < g2 < K)
+        // so an invariant site at position 0 never drops pairwise columns or summaries.
+        std::vector<std::pair<std::string, std::string>> pair_meta;
+        if (testable_groups.size() >= 2) {
+            for (size_t g1 = 0; g1 < testable_groups.size(); ++g1) {
+                for (size_t g2 = g1 + 1; g2 < testable_groups.size(); ++g2) {
+                    pair_meta.emplace_back(testable_groups[g1].name, testable_groups[g2].name);
+                }
+            }
+        }
+        const size_t num_pairs = pair_meta.size();
+
         // Pairwise summary if K >= 2
-        if (!site_results.empty() && !site_results[0].pairwise.empty()) {
+        if (!pair_meta.empty()) {
             nlohmann::json pw_summary = nlohmann::json::array();
-            size_t num_pairs = site_results[0].pairwise.size();
             for (size_t pw_idx = 0; pw_idx < num_pairs; ++pw_idx) {
-                const auto& pw0 = site_results[0].pairwise[pw_idx];
+                const auto& [name_a, name_b] = pair_meta[pw_idx];
                 int sig_p_cnt = 0;
                 int sig_adj_cnt = 0;
                 for (const auto& r : site_results) {
@@ -103,8 +115,8 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
                     }
                 }
                 pw_summary.push_back({
-                    {"group_a", pw0.name_a},
-                    {"group_b", pw0.name_b},
+                    {"group_a", name_a},
+                    {"group_b", name_b},
                     {"significant_p_sites", sig_p_cnt},
                     {"significant_adjusted_p_sites", sig_adj_cnt}
                 });
@@ -114,7 +126,6 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
 
         // Site results (columnar; ColumnarResults enforces equal-length)
         ColumnarResults table;
-        const size_t num_pairs = (!site_results.empty()) ? site_results[0].pairwise.size() : 0;
         std::vector<int> col_site;
         std::vector<double> col_a, col_a_null, col_b_null, col_raw_lrt, col_plrt, col_pval, col_qval;
         std::vector<std::string> col_tag, col_subs;
@@ -175,16 +186,16 @@ nlohmann::json ContrastFELAnalyzer::to_modern_json(
         }
         if (testable_groups.size() > 2 && num_pairs > 0) {
             for (size_t pw_idx = 0; pw_idx < num_pairs; ++pw_idx) {
-                const auto& pw0 = site_results[0].pairwise[pw_idx];
-                std::string suffix = pw0.name_a + "_vs_" + pw0.name_b;
+                const auto& [name_a, name_b] = pair_meta[pw_idx];
+                std::string suffix = name_a + "_vs_" + name_b;
                 table.add_column("lrt_" + suffix,
-                                 {"number", "Pairwise penalized LRT for " + pw0.name_a + " vs " + pw0.name_b},
+                                 {"number", "Pairwise penalized LRT for " + name_a + " vs " + name_b},
                                  col_pw_lrt[pw_idx]);
                 table.add_column("p_value_" + suffix,
-                                 {"number", "Uncorrected pairwise p-value for " + pw0.name_a + " vs " + pw0.name_b},
+                                 {"number", "Uncorrected pairwise p-value for " + name_a + " vs " + name_b},
                                  col_pw_pval[pw_idx]);
                 table.add_column("p_adjusted_" + suffix,
-                                 {"number", "Holm-Bonferroni adjusted pairwise p-value for " + pw0.name_a + " vs " + pw0.name_b},
+                                 {"number", "Holm-Bonferroni adjusted pairwise p-value for " + name_a + " vs " + name_b},
                                  col_pw_padj[pw_idx]);
             }
         }
@@ -233,7 +244,8 @@ nlohmann::json ContrastFELAnalyzer::to_legacy_json(
                     : "background";
                 tested_map[node.name] = grp_name;
 
-                Scalar orig_bl = (conversion_factor > 0.0) ? (node.branch_length / conversion_factor) : node.branch_length;
+                const Scalar node_conv = branch_conv_factor(node.id);
+                Scalar orig_bl = (node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length;
                 branch_attr[node.name]["Global MG94xREV"] = finite_or_null(orig_bl);
                 if (has_gtr_fit) {
                     branch_attr[node.name]["Nucleotide GTR"] = finite_or_null(gtr_branch_lengths.count(node.name) ? gtr_branch_lengths.at(node.name) : orig_bl);
@@ -299,12 +311,20 @@ nlohmann::json ContrastFELAnalyzer::to_legacy_json(
         headers.push_back(nlohmann::json::array({"P-value (overall)", "P-value for the overall test of difference in selective pressure among tested branch groups"}));
         headers.push_back(nlohmann::json::array({"Q-value (overall)", "False discovery rate q-value for the overall test"}));
 
-        size_t num_pairs = (!site_results.empty()) ? site_results[0].pairwise.size() : 0;
+        std::vector<std::pair<std::string, std::string>> pair_meta;
+        if (testable_groups.size() >= 2) {
+            for (size_t g1 = 0; g1 < testable_groups.size(); ++g1) {
+                for (size_t g2 = g1 + 1; g2 < testable_groups.size(); ++g2) {
+                    pair_meta.emplace_back(testable_groups[g1].name, testable_groups[g2].name);
+                }
+            }
+        }
+        size_t num_pairs = pair_meta.size();
         for (size_t pw_idx = 0; pw_idx < num_pairs; ++pw_idx) {
-            const auto& pw0 = site_results[0].pairwise[pw_idx];
+            const auto& [name_a, name_b] = pair_meta[pw_idx];
             headers.push_back(nlohmann::json::array({
-                "P-value for " + pw0.name_a + " vs " + pw0.name_b,
-                "P-value for difference between " + pw0.name_a + " and " + pw0.name_b + " branches"
+                "P-value for " + name_a + " vs " + name_b,
+                "P-value for difference between " + name_a + " and " + name_b + " branches"
             }));
         }
         headers.push_back(nlohmann::json::array({"Permutation P-value", "Permutation p-value for difference in selective pressure"}));

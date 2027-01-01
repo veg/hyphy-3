@@ -24,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -497,6 +498,15 @@ public:
         if (precomputed_mg94_.has_value()) {
             init_mg_params = precomputed_mg94_->params;
             mg_raw_tree = precomputed_mg94_->tree;
+            MG94Matrix mg_tmp;
+            mg_tmp.update(init_mg_params, aln_.pos_nuc_frequencies, aln_.codon_frequencies_f3x4, *gcode_);
+            Scalar conv = (mg_tmp.scale_factor > 1e-12) ? (3.0 / mg_tmp.scale_factor) : 1.0;
+            for (auto& node : mg_raw_tree.nodes) {
+                if (node.id != mg_raw_tree.root_id) {
+                    node.branch_length = std::max<Scalar>(1e-5, node.branch_length * conv);
+                }
+            }
+            mg_raw_tree.scale_bridge_lengths(conv);
         } else {
             GTRFitter gtr_f(tree_, aln_weighted);
             GTRFitResult gtr_res = gtr_f.fit();
@@ -538,6 +548,258 @@ public:
             mg_raw_tree, aln_, *gcode_, prefs_, mg_eq_p, 1.0, settings_.weight_homology
         );
 
+        // Helper: optimize (beta_0 if free, omega_0, GTR) + optional O(9N) branch-length polish
+        auto fit_nuisance_space = [&](
+            bool hold_beta_fixed,
+            Scalar fixed_beta_val,
+            Scalar start_beta,
+            Scalar start_omega,
+            GTRParameters start_gtr,
+            const Tree& start_tree
+        ) -> std::tuple<Scalar, Scalar, Scalar, GTRParameters, Tree> {
+            Scalar b_cur = hold_beta_fixed
+                ? std::clamp<Scalar>(fixed_beta_val, 0.0, 20.0)
+                : std::clamp<Scalar>(start_beta, 0.0, 20.0);
+            Scalar w_cur = std::clamp<Scalar>(start_omega, 5e-3, 20.0);
+            GTRParameters g_cur = start_gtr;
+            Tree work_t = start_tree;
+            for (auto& node : work_t.nodes) {
+                if (node.id != work_t.root_id && node.branch_length < 1e-5) {
+                    node.branch_length = 1e-4;
+                }
+            }
+
+            std::vector<int32_t> active_branches;
+            for (const auto& node : work_t.nodes) {
+                if (node.id != work_t.root_id && node.parent_id != INVALID_INDEX) {
+                    active_branches.push_back(node.id);
+                }
+            }
+
+            const int n_cycles = settings_.refine_branch_lengths ? 2 : 1;
+            Scalar best_ll = -std::numeric_limits<Scalar>::infinity();
+
+            for (int cyc = 0; cyc < n_cycles; ++cyc) {
+                const int dim = hold_beta_fixed ? 6 : 7;
+                Eigen::VectorXd x(dim), lb(dim), ub(dim);
+                if (!hold_beta_fixed) {
+                    x(0) = std::log(std::clamp<Scalar>(b_cur, 1e-3, 15.0));
+                    x(1) = std::log(std::clamp<Scalar>(w_cur, 5e-3, 20.0));
+                    x(2) = std::log(g_cur.theta_AC);
+                    x(3) = std::log(g_cur.theta_AT);
+                    x(4) = std::log(g_cur.theta_CG);
+                    x(5) = std::log(g_cur.theta_CT);
+                    x(6) = std::log(g_cur.theta_GT);
+                    lb << std::log(1e-4), std::log(1e-3), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02);
+                    ub << std::log(15.0), std::log(25.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0);
+                } else {
+                    x(0) = std::log(std::clamp<Scalar>(w_cur, 5e-3, 20.0));
+                    x(1) = std::log(g_cur.theta_AC);
+                    x(2) = std::log(g_cur.theta_AT);
+                    x(3) = std::log(g_cur.theta_CG);
+                    x(4) = std::log(g_cur.theta_CT);
+                    x(5) = std::log(g_cur.theta_GT);
+                    lb << std::log(1e-3), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02);
+                    ub << std::log(25.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0);
+                }
+
+                auto unpack_params = [&](const Eigen::VectorXd& xv) -> ExpCMParameters {
+                    GTRParameters g;
+                    int off = hold_beta_fixed ? 1 : 2;
+                    Scalar bv = hold_beta_fixed ? std::clamp<Scalar>(fixed_beta_val, 0.0, 20.0) : std::exp(xv(0));
+                    Scalar wv = std::exp(xv(off - 1));
+                    g.theta_AC = std::exp(xv(off));
+                    g.theta_AT = std::exp(xv(off + 1));
+                    g.theta_CG = std::exp(xv(off + 2));
+                    g.theta_CT = std::exp(xv(off + 3));
+                    g.theta_GT = std::exp(xv(off + 4));
+                    return ExpCMParameters::from_mg94(
+                        g, aln_.pos_nuc_frequencies, bv, wv, settings_.delta_2h, 1.0
+                    );
+                };
+
+                auto obj_global = [&](const Eigen::VectorXd& xv, Eigen::VectorXd& grad) -> double {
+                    ExpCMParameters p = unpack_params(xv);
+                    auto gr = LikelihoodEngine::compute_expcm_joint_frechet_gradients(
+                        work_t, aln_, *gcode_, prefs_, p, 1.0, settings_.weight_homology, false
+                    );
+                    grad.resize(dim);
+                    int off = hold_beta_fixed ? 1 : 2;
+                    if (!hold_beta_fixed) {
+                        grad(0) = -gr.grad_beta * p.beta;
+                    }
+                    grad(off - 1) = -gr.grad_omega * p.omega;
+                    grad(off)     = -gr.grad_theta_AC * p.gtr.theta_AC;
+                    grad(off + 1) = -gr.grad_theta_AT * p.gtr.theta_AT;
+                    grad(off + 2) = -gr.grad_theta_CG * p.gtr.theta_CG;
+                    grad(off + 3) = -gr.grad_theta_CT * p.gtr.theta_CT;
+                    grad(off + 4) = -gr.grad_theta_GT * p.gtr.theta_GT;
+                    return -gr.log_likelihood;
+                };
+
+                LBFGSpp::LBFGSBParam<Scalar> lparam;
+                lparam.m = 6;
+                lparam.epsilon = 1e-5;
+                lparam.max_iterations = 25;
+                LBFGSpp::LBFGSBSolver<Scalar> lsolver(lparam);
+                Scalar fx = 0.0;
+                Eigen::VectorXd x_init = x;
+                try {
+                    lsolver.minimize(obj_global, x, fx, lb, ub);
+                    ExpCMParameters p_opt = unpack_params(x);
+                    Scalar ll_opt = LikelihoodEngine::compute_expcm_log_likelihood(
+                        work_t, aln_, *gcode_, prefs_, p_opt, 1.0, settings_.weight_homology
+                    );
+                    ExpCMParameters p_ini = unpack_params(x_init);
+                    Scalar ll_ini = LikelihoodEngine::compute_expcm_log_likelihood(
+                        work_t, aln_, *gcode_, prefs_, p_ini, 1.0, settings_.weight_homology
+                    );
+                    if (ll_ini > ll_opt) {
+                        p_opt = p_ini;
+                        ll_opt = ll_ini;
+                    }
+                    b_cur = p_opt.beta;
+                    w_cur = p_opt.omega;
+                    g_cur = p_opt.gtr;
+                    best_ll = ll_opt;
+                } catch (...) {
+                    ExpCMParameters p_opt = unpack_params(x_init);
+                    b_cur = p_opt.beta;
+                    w_cur = p_opt.omega;
+                    g_cur = p_opt.gtr;
+                    best_ll = LikelihoodEngine::compute_expcm_log_likelihood(
+                        work_t, aln_, *gcode_, prefs_, p_opt, 1.0, settings_.weight_homology
+                    );
+                }
+
+                // Boundary check at beta_0 = 0 (only when beta_0 is free)
+                if (!hold_beta_fixed) {
+                    ExpCMParameters p_b0 = ExpCMParameters::from_mg94(
+                        g_cur, aln_.pos_nuc_frequencies, 0.0, w_cur, settings_.delta_2h, 1.0
+                    );
+                    Scalar ll_b0 = LikelihoodEngine::compute_expcm_log_likelihood(
+                        work_t, aln_, *gcode_, prefs_, p_b0, 1.0, settings_.weight_homology
+                    );
+                    if (ll_b0 >= best_ll - 1e-9) {
+                        b_cur = 0.0;
+                        best_ll = ll_b0;
+                    }
+                }
+
+                // Branch-length & bridge polish using precomputed site eigensystems (0 eigendecompositions!)
+                if (settings_.refine_branch_lengths && !active_branches.empty()) {
+                    ExpCMParameters cur_p = ExpCMParameters::from_mg94(
+                        g_cur, aln_.pos_nuc_frequencies, b_cur, w_cur, settings_.delta_2h, 1.0
+                    );
+                    ExpCMQMatrix q0_cur;
+                    q0_cur.build(*gcode_, cur_p);
+                    std::vector<ExpCMSiteEigen> site_eigens(L);
+                    #ifdef _OPENMP
+                    #pragma omp parallel for schedule(dynamic, 4) if(!omp_in_parallel() && L >= 16)
+                    #endif
+                    for (size_t s = 0; s < L; ++s) {
+                        LikelihoodEngine::build_expcm_site_eigen_from_Q(
+                            topo, q0_cur.Q, prefs_, s, b_cur, w_cur, cur_p.phi, q0_cur.pi_0.data(),
+                            site_eigens[s], 1.0, settings_.delta_2h
+                        );
+                    }
+
+                    const size_t n_br = active_branches.size();
+                    const size_t n_wb = work_t.bridges.size();
+                    std::vector<std::pair<size_t, int>> active_wb_segs;
+                    for (size_t b = 0; b < n_wb; ++b) {
+                        for (int r = 0; r < 3; ++r) {
+                            if (work_t.bridges[b].weights[r] > 0.0) {
+                                active_wb_segs.emplace_back(b, r);
+                            }
+                        }
+                    }
+                    const size_t n_wb_segs = active_wb_segs.size();
+
+                    const int bdim = static_cast<int>(n_br + n_wb_segs);
+                    Eigen::VectorXd bx(bdim), blb(bdim), bub(bdim);
+                    for (size_t i = 0; i < n_br; ++i) {
+                        bx(static_cast<Eigen::Index>(i)) = std::log(std::clamp<Scalar>(work_t.nodes[active_branches[i]].branch_length, 1e-6, 20.0));
+                    }
+                    for (size_t i = 0; i < n_wb_segs; ++i) {
+                        auto [bi, ri] = active_wb_segs[i];
+                        bx(static_cast<Eigen::Index>(n_br + i)) = std::log(std::clamp<Scalar>(work_t.bridges[bi].branch_lengths[ri], 1e-6, 20.0));
+                    }
+                    blb.setConstant(std::log(1e-6));
+                    bub.setConstant(std::log(25.0));
+
+                    Tree trial_tree = work_t;
+                    std::vector<Scalar> br_g;
+                    std::vector<std::array<Scalar, 3>> wb_g;
+
+                    auto obj_branches = [&](const Eigen::VectorXd& bvec, Eigen::VectorXd& grad) -> double {
+                        for (size_t i = 0; i < n_br; ++i) {
+                            trial_tree.nodes[active_branches[i]].branch_length = std::exp(bvec(static_cast<Eigen::Index>(i)));
+                        }
+                        for (size_t i = 0; i < n_wb_segs; ++i) {
+                            auto [bi, ri] = active_wb_segs[i];
+                            trial_tree.bridges[bi].branch_lengths[ri] = std::exp(bvec(static_cast<Eigen::Index>(n_br + i)));
+                        }
+                        Scalar ll = LikelihoodEngine::compute_expcm_value_and_branch_gradients(
+                            trial_tree, aln_, topo, q0_cur.Q, prefs_, cur_p, site_eigens, leaf_to_taxon_,
+                            1.0, settings_.weight_homology, br_g, n_wb > 0 ? &wb_g : nullptr
+                        );
+                        grad.resize(bdim);
+                        for (size_t i = 0; i < n_br; ++i) {
+                            int32_t bid = active_branches[i];
+                            grad(static_cast<Eigen::Index>(i)) = -br_g[static_cast<size_t>(bid)] * trial_tree.nodes[bid].branch_length;
+                        }
+                        for (size_t i = 0; i < n_wb_segs; ++i) {
+                            auto [bi, ri] = active_wb_segs[i];
+                            grad(static_cast<Eigen::Index>(n_br + i)) = -wb_g[bi][ri] * trial_tree.bridges[bi].branch_lengths[ri];
+                        }
+                        return -ll;
+                    };
+
+                    LBFGSpp::LBFGSBParam<Scalar> bp;
+                    bp.m = 6;
+                    bp.epsilon = 1e-5;
+                    bp.max_iterations = 20;
+                    LBFGSpp::LBFGSBSolver<Scalar> bsolver(bp);
+                    Scalar bfx = 0.0;
+                    try {
+                        bsolver.minimize(obj_branches, bx, bfx, blb, bub);
+                        for (size_t i = 0; i < n_br; ++i) {
+                            trial_tree.nodes[active_branches[i]].branch_length = std::exp(bx(static_cast<Eigen::Index>(i)));
+                        }
+                        for (size_t i = 0; i < n_wb_segs; ++i) {
+                            auto [bi, ri] = active_wb_segs[i];
+                            trial_tree.bridges[bi].branch_lengths[ri] = std::exp(bx(static_cast<Eigen::Index>(n_br + i)));
+                        }
+                        Scalar ll_after = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(
+                            trial_tree, aln_, site_eigens, leaf_to_taxon_, 1.0, settings_.weight_homology
+                        );
+                        if (ll_after >= best_ll) {
+                            work_t = std::move(trial_tree);
+                            best_ll = ll_after;
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+
+            return {best_ll, b_cur, w_cur, g_cur, std::move(work_t)};
+        };
+
+        // Fit MG94 (beta_0 = 0) over the exact same nuisance parameter space as ESM
+        auto [mg_ll_opt, mg_b_opt, mg_w_opt, mg_g_opt, mg_t_opt] =
+            fit_nuisance_space(true, 0.0, 0.0, mg_omega, gtr_cur, mg_raw_tree);
+        (void)mg_b_opt;
+        if (mg_ll_opt >= mg_ll) {
+            mg_ll = mg_ll_opt;
+            mg_omega = mg_w_opt;
+            gtr_cur = mg_g_opt;
+            mg_eq_p = ExpCMParameters::from_mg94(
+                gtr_cur, aln_.pos_nuc_frequencies, 0.0, mg_omega, settings_.delta_2h, 1.0
+            );
+            mg_raw_tree = std::move(mg_t_opt);
+        }
+
         // 2. Initialize beta_0 and omega_0
         const bool fix_beta = (settings_.beta_fixed >= 0.0);
         Scalar beta_cur = fix_beta ? std::clamp<Scalar>(settings_.beta_fixed, 0.0, 20.0) : Scalar(0.75);
@@ -549,247 +811,39 @@ public:
             }
         }
 
-        if (!fix_beta) {
-            // Coarse probe to locate optimal starting beta_0 cleanly
-            Scalar best_b = 0.0;
-            Scalar best_ll = mg_ll;
-            for (Scalar cand_b : {0.25, 0.60, 1.00, 1.50}) {
-                ExpCMParameters tp = ExpCMParameters::from_mg94(
-                    gtr_cur, aln_.pos_nuc_frequencies, cand_b, std::max<Scalar>(0.3, mg_omega), settings_.delta_2h, 1.0
-                );
-                Scalar cll = LikelihoodEngine::compute_expcm_log_likelihood(
-                    cur_tree, aln_, *gcode_, prefs_, tp, 1.0, settings_.weight_homology
-                );
-                if (cll > best_ll) {
-                    best_ll = cll;
-                    best_b = cand_b;
-                }
-            }
-            beta_cur = (best_b > 0.0) ? best_b : 0.1;
-            if (best_b > 0.0 && omega_cur < 0.25) omega_cur = 0.5;
-        }
-
-        // Collect active branches for analytical L-BFGS-B branch polish
-        std::vector<int32_t> active_branches;
-        for (const auto& node : cur_tree.nodes) {
-            if (node.id != cur_tree.root_id && node.parent_id != INVALID_INDEX) {
-                active_branches.push_back(node.id);
-            }
-        }
-
-        // 3. Alternating Global Fréchet L-BFGS-B <-> O(9N) Branch Polish (2 cycles)
-        const int n_cycles = settings_.refine_branch_lengths ? 2 : 1;
-        Scalar best_esm_ll = -std::numeric_limits<Scalar>::infinity();
-
-        for (int cyc = 0; cyc < n_cycles; ++cyc) {
-            // 3a. Optimize (beta_0, omega_0, GTR) via exact analytical Fréchet gradients
-            const int dim = fix_beta ? 6 : 7;
-            Eigen::VectorXd x(dim), lb(dim), ub(dim);
+        Scalar best_esm_ll = mg_ll;
+        if (fix_beta && std::abs(settings_.beta_fixed) <= 1e-12) {
+            beta_cur = 0.0;
+            omega_cur = mg_omega;
+            best_esm_ll = mg_ll;
+        } else {
             if (!fix_beta) {
-                x(0) = std::log(std::clamp<Scalar>(beta_cur, 1e-3, 15.0));
-                x(1) = std::log(std::clamp<Scalar>(omega_cur, 5e-3, 20.0));
-                x(2) = std::log(gtr_cur.theta_AC);
-                x(3) = std::log(gtr_cur.theta_AT);
-                x(4) = std::log(gtr_cur.theta_CG);
-                x(5) = std::log(gtr_cur.theta_CT);
-                x(6) = std::log(gtr_cur.theta_GT);
-                lb << std::log(1e-4), std::log(1e-3), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02);
-                ub << std::log(15.0), std::log(25.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0);
-            } else {
-                x(0) = std::log(std::clamp<Scalar>(omega_cur, 5e-3, 20.0));
-                x(1) = std::log(gtr_cur.theta_AC);
-                x(2) = std::log(gtr_cur.theta_AT);
-                x(3) = std::log(gtr_cur.theta_CG);
-                x(4) = std::log(gtr_cur.theta_CT);
-                x(5) = std::log(gtr_cur.theta_GT);
-                lb << std::log(1e-3), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02), std::log(0.02);
-                ub << std::log(25.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0), std::log(50.0);
-            }
-
-            auto unpack_params = [&](const Eigen::VectorXd& xv) -> ExpCMParameters {
-                GTRParameters g;
-                int off = fix_beta ? 1 : 2;
-                Scalar b_val = fix_beta ? std::clamp<Scalar>(settings_.beta_fixed, 0.0, 20.0) : std::exp(xv(0));
-                Scalar w_val = std::exp(xv(off - 1));
-                g.theta_AC = std::exp(xv(off));
-                g.theta_AT = std::exp(xv(off + 1));
-                g.theta_CG = std::exp(xv(off + 2));
-                g.theta_CT = std::exp(xv(off + 3));
-                g.theta_GT = std::exp(xv(off + 4));
-                return ExpCMParameters::from_mg94(
-                    g, aln_.pos_nuc_frequencies, b_val, w_val, settings_.delta_2h, 1.0
-                );
-            };
-
-            auto obj_global = [&](const Eigen::VectorXd& xv, Eigen::VectorXd& grad) -> double {
-                ExpCMParameters p = unpack_params(xv);
-                auto gr = LikelihoodEngine::compute_expcm_joint_frechet_gradients(
-                    cur_tree, aln_, *gcode_, prefs_, p, 1.0, settings_.weight_homology, false
-                );
-                grad.resize(dim);
-                int off = fix_beta ? 1 : 2;
-                if (!fix_beta) {
-                    grad(0) = -gr.grad_beta * p.beta;
-                }
-                grad(off - 1) = -gr.grad_omega * p.omega;
-                grad(off)     = -gr.grad_theta_AC * p.gtr.theta_AC;
-                grad(off + 1) = -gr.grad_theta_AT * p.gtr.theta_AT;
-                grad(off + 2) = -gr.grad_theta_CG * p.gtr.theta_CG;
-                grad(off + 3) = -gr.grad_theta_CT * p.gtr.theta_CT;
-                grad(off + 4) = -gr.grad_theta_GT * p.gtr.theta_GT;
-                return -gr.log_likelihood;
-            };
-
-            LBFGSpp::LBFGSBParam<Scalar> lparam;
-            lparam.m = 6;
-            lparam.epsilon = 1e-5;
-            lparam.max_iterations = 25;
-            LBFGSpp::LBFGSBSolver<Scalar> lsolver(lparam);
-            Scalar fx = 0.0;
-            Eigen::VectorXd x_init = x;
-            try {
-                lsolver.minimize(obj_global, x, fx, lb, ub);
-                // Fallback direct-compare vs init in case of line-search stall
-                ExpCMParameters p_opt = unpack_params(x);
-                Scalar ll_opt = LikelihoodEngine::compute_expcm_log_likelihood(
-                    cur_tree, aln_, *gcode_, prefs_, p_opt, 1.0, settings_.weight_homology
-                );
-                ExpCMParameters p_ini = unpack_params(x_init);
-                Scalar ll_ini = LikelihoodEngine::compute_expcm_log_likelihood(
-                    cur_tree, aln_, *gcode_, prefs_, p_ini, 1.0, settings_.weight_homology
-                );
-                if (ll_ini > ll_opt) {
-                    p_opt = p_ini;
-                    ll_opt = ll_ini;
-                }
-                beta_cur = p_opt.beta;
-                omega_cur = p_opt.omega;
-                gtr_cur = p_opt.gtr;
-                best_esm_ll = ll_opt;
-            } catch (...) {
-                ExpCMParameters p_opt = unpack_params(x_init);
-                beta_cur = p_opt.beta;
-                omega_cur = p_opt.omega;
-                gtr_cur = p_opt.gtr;
-                best_esm_ll = LikelihoodEngine::compute_expcm_log_likelihood(
-                    cur_tree, aln_, *gcode_, prefs_, p_opt, 1.0, settings_.weight_homology
-                );
-            }
-
-            // Boundary check at beta_0 = 0 (only when beta_0 is free)
-            if (!fix_beta) {
-                ExpCMParameters p_b0 = ExpCMParameters::from_mg94(
-                    gtr_cur, aln_.pos_nuc_frequencies, 0.0, omega_cur, settings_.delta_2h, 1.0
-                );
-                Scalar ll_b0 = LikelihoodEngine::compute_expcm_log_likelihood(
-                    cur_tree, aln_, *gcode_, prefs_, p_b0, 1.0, settings_.weight_homology
-                );
-                if (ll_b0 > best_esm_ll) {
-                    beta_cur = 0.0;
-                    best_esm_ll = ll_b0;
-                }
-            }
-
-            // 3b. Branch-length & bridge polish using precomputed site eigensystems (0 eigendecompositions!)
-            if (settings_.refine_branch_lengths && !active_branches.empty()) {
-                ExpCMParameters cur_p = ExpCMParameters::from_mg94(
-                    gtr_cur, aln_.pos_nuc_frequencies, beta_cur, omega_cur, settings_.delta_2h, 1.0
-                );
-                ExpCMQMatrix q0_cur;
-                q0_cur.build(*gcode_, cur_p);
-                std::vector<ExpCMSiteEigen> site_eigens(L);
-                #ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic, 4) if(!omp_in_parallel() && L >= 16)
-                #endif
-                for (size_t s = 0; s < L; ++s) {
-                    LikelihoodEngine::build_expcm_site_eigen_from_Q(
-                        topo, q0_cur.Q, prefs_, s, beta_cur, omega_cur, cur_p.phi, q0_cur.pi_0.data(),
-                        site_eigens[s], 1.0, settings_.delta_2h
+                // Coarse probe to locate optimal starting beta_0 cleanly
+                Scalar best_b = 0.0;
+                Scalar best_ll = mg_ll;
+                for (Scalar cand_b : {0.25, 0.60, 1.00, 1.50}) {
+                    ExpCMParameters tp = ExpCMParameters::from_mg94(
+                        gtr_cur, aln_.pos_nuc_frequencies, cand_b, std::max<Scalar>(0.3, mg_omega), settings_.delta_2h, 1.0
                     );
-                }
-
-                const size_t n_br = active_branches.size();
-                const size_t n_wb = cur_tree.bridges.size();
-                size_t n_wb_segs = 0;
-                std::vector<std::pair<size_t, int>> active_wb_segs;
-                for (size_t b = 0; b < n_wb; ++b) {
-                    for (int r = 0; r < 3; ++r) {
-                        if (cur_tree.bridges[b].weights[r] > 0.0) {
-                            active_wb_segs.emplace_back(b, r);
-                        }
-                    }
-                }
-                n_wb_segs = active_wb_segs.size();
-
-                const int bdim = static_cast<int>(n_br + n_wb_segs);
-                Eigen::VectorXd bx(bdim), blb(bdim), bub(bdim);
-                for (size_t i = 0; i < n_br; ++i) {
-                    bx(static_cast<Eigen::Index>(i)) = std::log(std::clamp<Scalar>(cur_tree.nodes[active_branches[i]].branch_length, 1e-6, 20.0));
-                }
-                for (size_t i = 0; i < n_wb_segs; ++i) {
-                    auto [bi, ri] = active_wb_segs[i];
-                    bx(static_cast<Eigen::Index>(n_br + i)) = std::log(std::clamp<Scalar>(cur_tree.bridges[bi].branch_lengths[ri], 1e-6, 20.0));
-                }
-                blb.setConstant(std::log(1e-6));
-                bub.setConstant(std::log(25.0));
-
-                Tree work_tree = cur_tree;
-                std::vector<Scalar> br_g;
-                std::vector<std::array<Scalar, 3>> wb_g;
-
-                auto obj_branches = [&](const Eigen::VectorXd& bvec, Eigen::VectorXd& grad) -> double {
-                    for (size_t i = 0; i < n_br; ++i) {
-                        work_tree.nodes[active_branches[i]].branch_length = std::exp(bvec(static_cast<Eigen::Index>(i)));
-                    }
-                    for (size_t i = 0; i < n_wb_segs; ++i) {
-                        auto [bi, ri] = active_wb_segs[i];
-                        work_tree.bridges[bi].branch_lengths[ri] = std::exp(bvec(static_cast<Eigen::Index>(n_br + i)));
-                    }
-                    Scalar ll = LikelihoodEngine::compute_expcm_value_and_branch_gradients(
-                        work_tree, aln_, topo, q0_cur.Q, prefs_, cur_p, site_eigens, leaf_to_taxon_,
-                        1.0, settings_.weight_homology, br_g, n_wb > 0 ? &wb_g : nullptr
+                    Scalar cll = LikelihoodEngine::compute_expcm_log_likelihood(
+                        cur_tree, aln_, *gcode_, prefs_, tp, 1.0, settings_.weight_homology
                     );
-                    grad.resize(bdim);
-                    for (size_t i = 0; i < n_br; ++i) {
-                        int32_t bid = active_branches[i];
-                        grad(static_cast<Eigen::Index>(i)) = -br_g[static_cast<size_t>(bid)] * work_tree.nodes[bid].branch_length;
+                    if (cll > best_ll) {
+                        best_ll = cll;
+                        best_b = cand_b;
                     }
-                    for (size_t i = 0; i < n_wb_segs; ++i) {
-                        auto [bi, ri] = active_wb_segs[i];
-                        grad(static_cast<Eigen::Index>(n_br + i)) = -wb_g[bi][ri] * work_tree.bridges[bi].branch_lengths[ri];
-                    }
-                    return -ll;
-                };
-
-                LBFGSpp::LBFGSBParam<Scalar> bp;
-                bp.m = 6;
-                bp.epsilon = 1e-5;
-                bp.max_iterations = 20;
-                LBFGSpp::LBFGSBSolver<Scalar> bsolver(bp);
-                Scalar bfx = 0.0;
-                try {
-                    bsolver.minimize(obj_branches, bx, bfx, blb, bub);
-                    for (size_t i = 0; i < n_br; ++i) {
-                        work_tree.nodes[active_branches[i]].branch_length = std::exp(bx(static_cast<Eigen::Index>(i)));
-                    }
-                    for (size_t i = 0; i < n_wb_segs; ++i) {
-                        auto [bi, ri] = active_wb_segs[i];
-                        work_tree.bridges[bi].branch_lengths[ri] = std::exp(bx(static_cast<Eigen::Index>(n_br + i)));
-                    }
-                    Scalar ll_after = LikelihoodEngine::compute_expcm_log_likelihood_from_site_eigens(
-                        work_tree, aln_, site_eigens, leaf_to_taxon_, 1.0, settings_.weight_homology
-                    );
-                    if (ll_after >= best_esm_ll) {
-                        cur_tree = std::move(work_tree);
-                        best_esm_ll = ll_after;
-                    }
-                } catch (...) {
                 }
+                beta_cur = (best_b > 0.0) ? best_b : 0.1;
+                if (best_b > 0.0 && omega_cur < 0.25) omega_cur = 0.5;
             }
+
+            // 3. Alternating Global Fréchet L-BFGS-B <-> O(9N) Branch Polish (2 cycles)
+            std::tie(best_esm_ll, beta_cur, omega_cur, gtr_cur, cur_tree) =
+                fit_nuisance_space(fix_beta, settings_.beta_fixed, beta_cur, omega_cur, gtr_cur, cur_tree);
         }
 
-        // Guarantee ESM log-likelihood >= MG94 reference when beta_0 is free
-        if (!fix_beta && mg_ll > best_esm_ll) {
+        // Guarantee ESM log-likelihood >= MG94 reference when beta_0 is free (collapse ties to beta_0 = 0)
+        if (!fix_beta && mg_ll >= best_esm_ll - 1e-9) {
             beta_cur = 0.0;
             omega_cur = mg_omega;
             gtr_cur = mg_eq_p.gtr;
@@ -883,10 +937,15 @@ public:
         const auto& topo = ExpCMCodeStructure::get(*gcode_);
         const int N = topo.N;
 
+        std::string tb_low = settings_.test_branches;
+        std::transform(tb_low.begin(), tb_low.end(), tb_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool explicit_branch_filter = !settings_.test_branch_regex.empty() ||
+            (!tb_low.empty() && tb_low != "all");
         auto br_sel = tree.select_branches(
-            settings_.test_branches, settings_.test_branch_regex, {}, true, false
+            settings_.test_branches, settings_.test_branch_regex, {}, true, explicit_branch_filter
         );
-        bool all_branches_tested = (br_sel.num_selected == 0 || br_sel.num_unselected == 0);
+        bool all_branches_tested = (br_sel.num_unselected == 0);
         if (all_branches_tested) {
             br_sel.is_selected.assign(tree.num_nodes(), true);
         }
@@ -949,22 +1008,14 @@ public:
                 neutral_split_.decompose_for_omega(w3, eig_b0_w3, 1.0);
             }
 
-            // Precompute neutral (beta=0) branch transition matrices once if branch-subset branch-site mode
-            std::vector<Matrix> P_bg_neut, P_fg_neut;
+            // Precompute neutral (beta=0) foreground branch transition matrices once if branch-subset branch-site mode
+            std::vector<Matrix> P_fg_neut;
             std::vector<std::array<Matrix, 3>> P_bridges_fg_neut;
             if (!all_branches_tested && is_escape) {
-                ExpCMSiteEigen eig_b0_w1;
-                neutral_split_.decompose_for_omega(1.0, eig_b0_w1, 1.0);
-                P_bg_neut.resize(tree.num_nodes(), Matrix::Identity(N, N));
                 P_fg_neut.resize(tree.num_nodes(), Matrix::Identity(N, N));
                 for (const auto& node : tree.nodes) {
-                    if (node.id != tree.root_id) {
-                        P_bg_neut[node.id] = eig_b0_w1.transition_matrix(node.branch_length);
-                        if (br_sel.is_selected[node.id]) {
-                            eig_b0_w3.transition_matrix_into(node.branch_length, P_fg_neut[node.id]);
-                        } else {
-                            P_fg_neut[node.id] = P_bg_neut[node.id];
-                        }
+                    if (node.id != tree.root_id && br_sel.is_selected[node.id]) {
+                        eig_b0_w3.transition_matrix_into(node.branch_length, P_fg_neut[node.id]);
                     }
                 }
                 if (!tree.bridges.empty()) {
@@ -972,9 +1023,10 @@ public:
                     for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
                         int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
                         bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
-                        const ExpCMSiteEigen& br_eig = is_sel ? eig_b0_w3 : eig_b0_w1;
-                        for (int ri = 0; ri < 3; ++ri) {
-                            P_bridges_fg_neut[bi][ri] = br_eig.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
+                        if (is_sel) {
+                            for (int ri = 0; ri < 3; ++ri) {
+                                P_bridges_fg_neut[bi][ri] = eig_b0_w3.transition_matrix(tree.bridges[bi].branch_lengths[ri]);
+                            }
                         }
                     }
                 }
@@ -1018,10 +1070,33 @@ public:
                                 tree, pat, leaf_to_taxon_, eig_b0_w3, N, 1.0, ws
                             );
                         } else {
-                            pi_dyn = eig_b0_w3.pi;
+                            // Keep background branches on the site's ESM background transition matrix (beta_0, w1)
+                            for (const auto& node : tree.nodes) {
+                                if (node.id != tree.root_id) {
+                                    if (br_sel.is_selected[node.id]) {
+                                        P_custom[node.id] = P_fg_neut[node.id];
+                                    } else {
+                                        site_eig.transition_matrix_into(node.branch_length, P_custom[node.id]);
+                                    }
+                                }
+                            }
+                            if (!tree.bridges.empty()) {
+                                for (size_t bi = 0; bi < tree.bridges.size(); ++bi) {
+                                    int32_t bid = esm_internal::bridge_branch_node_id(tree.bridges[bi]);
+                                    bool is_sel = (bid >= 0 && static_cast<size_t>(bid) < br_sel.is_selected.size() && br_sel.is_selected[bid]);
+                                    for (int ri = 0; ri < 3; ++ri) {
+                                        if (is_sel) {
+                                            P_bridges_custom[bi][ri] = P_bridges_fg_neut[bi][ri];
+                                        } else {
+                                            site_eig.transition_matrix_into(tree.bridges[bi].branch_lengths[ri], P_bridges_custom[bi][ri]);
+                                        }
+                                    }
+                                }
+                            }
+                            pi_dyn = site_eig.pi;
                             out_class_lls[s][3] = esm_internal::eval_pattern_custom_matrices(
-                                tree, pat, leaf_to_taxon_, P_fg_neut, pi_dyn, N, ws,
-                                tree.bridges.empty() ? nullptr : &P_bridges_fg_neut
+                                tree, pat, leaf_to_taxon_, P_custom, pi_dyn, N, ws,
+                                tree.bridges.empty() ? nullptr : &P_bridges_custom
                             );
                         }
                     } else {
@@ -1333,10 +1408,15 @@ public:
         const auto& tree = baseline_.fitted_tree;
         const int N = ExpCMCodeStructure::get(*gcode_).N;
 
+        std::string tb_low = settings_.test_branches;
+        std::transform(tb_low.begin(), tb_low.end(), tb_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool explicit_branch_filter = !settings_.test_branch_regex.empty() ||
+            (!tb_low.empty() && tb_low != "all");
         auto br_sel = tree.select_branches(
-            settings_.test_branches, settings_.test_branch_regex, {}, true, false
+            settings_.test_branches, settings_.test_branch_regex, {}, true, explicit_branch_filter
         );
-        const bool all_branches_tested = (br_sel.num_selected == 0 || br_sel.num_unselected == 0);
+        const bool all_branches_tested = (br_sel.num_unselected == 0);
         const Scalar bg_omega = std::clamp<Scalar>(baseline_.omega_0, 1e-3, 20.0);
 
         ESMFelResult res;
@@ -1362,7 +1442,7 @@ public:
                 esm_internal::count_site_diversity(aln_, *gcode_, s, sr.n_unique_codons, sr.n_unique_aa);
                 const Scalar sw = LikelihoodEngine::effective_site_weight(aln_, s, settings_.weight_homology);
 
-                if (sw <= 0.0 || sr.n_unique_codons <= 1) {
+                if (sw <= 0.0) {
                     sr.alpha = 0.0;
                     sr.alpha_null = 0.0;
                     sr.omega_e = 1.0;
@@ -1373,6 +1453,21 @@ public:
 
                 const auto& pat = aln_.patterns[aln_.site_to_pattern[s]];
                 const auto& split = baseline_splits_[s];
+
+                if (sr.n_unique_codons <= 1 && settings_.srv) {
+                    split.decompose_for_omega(1.0, eig_test, 1.0);
+                    Scalar ll_inv = LikelihoodEngine::eval_expcm_pattern_from_eigen(
+                        tree, pat, leaf_to_taxon_, eig_test, N, 0.0, ws
+                    );
+                    sr.alpha = 0.0;
+                    sr.alpha_null = 0.0;
+                    sr.omega_e = 1.0;
+                    sr.null_log_l = sw * ll_inv;
+                    sr.alt_log_l = sw * ll_inv;
+                    sr.classification = "Invariant";
+                    res.sites[s] = std::move(sr);
+                    continue;
+                }
                 if (!all_branches_tested) {
                     split.decompose_for_omega(bg_omega, eig_bg, 1.0);
                 }
@@ -1535,14 +1630,19 @@ public:
     ESMMemeResult run_meme(const ESMFelResult* fel_opt = nullptr) {
         ensure_baseline();
         const size_t L = aln_.num_codons;
-        const size_t num_nodes = tree_.num_nodes();
         const auto& tree = baseline_.fitted_tree;
+        const size_t num_nodes = tree.num_nodes();
         const int N = ExpCMCodeStructure::get(*gcode_).N;
 
+        std::string tb_low = settings_.test_branches;
+        std::transform(tb_low.begin(), tb_low.end(), tb_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool explicit_branch_filter = !settings_.test_branch_regex.empty() ||
+            (!tb_low.empty() && tb_low != "all");
         auto br_sel = tree.select_branches(
-            settings_.test_branches, settings_.test_branch_regex, {}, true, false
+            settings_.test_branches, settings_.test_branch_regex, {}, true, explicit_branch_filter
         );
-        const bool all_branches_tested = (br_sel.num_selected == 0 || br_sel.num_unselected == 0);
+        const bool all_branches_tested = (br_sel.num_unselected == 0);
         if (all_branches_tested) br_sel.is_selected.assign(num_nodes, true);
 
         ESMMemeResult res;
@@ -1579,7 +1679,7 @@ public:
                 esm_internal::count_site_diversity(aln_, *gcode_, s, uniq_cod, mr.n_unique_aa);
                 const Scalar sw = LikelihoodEngine::effective_site_weight(aln_, s, settings_.weight_homology);
 
-                if (sw <= 0.0 || mr.n_unique_aa <= 1) {
+                if (sw <= 0.0) {
                     if (fel_opt && s < fel_opt->sites.size()) {
                         mr.alpha = fel_opt->sites[s].alpha;
                     }
@@ -1589,6 +1689,20 @@ public:
 
                 const auto& pat = aln_.patterns[aln_.site_to_pattern[s]];
                 const auto& split = baseline_splits_[s];
+
+                if (uniq_cod <= 1 && settings_.srv) {
+                    split.decompose_for_omega(1.0, eig_m, 1.0);
+                    Scalar ll_inv = LikelihoodEngine::eval_expcm_pattern_from_eigen(
+                        tree, pat, leaf_to_taxon_, eig_m, N, 0.0, ws
+                    );
+                    mr.alpha = 0.0;
+                    mr.null_log_l = sw * ll_inv;
+                    mr.alt_log_l = sw * ll_inv;
+                    mr.lrt = 0.0;
+                    mr.p_value = 1.0;
+                    res.sites[s] = std::move(mr);
+                    continue;
+                }
 
                 // Helper: evaluate Matched-Landscape 2-class branch-site mixture
                 Scalar cached_wm = -1.0, cached_wp = -1.0;
@@ -1654,30 +1768,57 @@ public:
                     );
                 };
 
-                // Fit H0: p_plus = 0 (single constrained class omega_e <= 1 + alpha_r)
-                Scalar a_init = (fel_opt && s < fel_opt->sites.size() && fel_opt->sites[s].alpha > 1e-3)
-                    ? fel_opt->sites[s].alpha : 1.0;
+                // Fit H0: p_plus = 0 (single constrained class omega_e <= 1 + optional alpha_r)
+                Scalar a_init = settings_.srv
+                    ? ((fel_opt && s < fel_opt->sites.size() && fel_opt->sites[s].alpha > 1e-3)
+                        ? fel_opt->sites[s].alpha : 1.0)
+                    : 1.0;
                 Scalar w0_init = (fel_opt && s < fel_opt->sites.size())
                     ? std::clamp<Scalar>(fel_opt->sites[s].omega_e, 0.01, 1.0) : 0.5;
                 Scalar best_a0 = a_init, best_w0 = w0_init;
                 Scalar best_ll0 = eval_meme(best_a0, best_w0, 0.0, 1.0, false);
 
-                std::array<Scalar, 2> x0_h0 = {
-                    std::log(std::clamp<Scalar>(a_init, 0.005, 30.0)),
-                    std::log(std::clamp<Scalar>(w0_init, 0.005, 1.0))
-                };
-                std::array<Scalar, 2> lb_h0 = {std::log(0.005), std::log(0.005)};
-                std::array<Scalar, 2> ub_h0 = {std::log(30.0), Scalar(0.0)};
-                auto opt_h0_res = NelderMeadND<2>::minimize(
-                    [&](const std::array<Scalar, 2>& v) -> Scalar {
-                        return -eval_meme(std::exp(v[0]), std::exp(v[1]), 0.0, 1.0, false);
-                    },
-                    x0_h0, lb_h0, ub_h0, 1e-4, 40
-                );
-                if (-opt_h0_res.f > best_ll0) {
-                    best_ll0 = -opt_h0_res.f;
-                    best_a0 = std::exp(opt_h0_res.x[0]);
-                    best_w0 = std::exp(opt_h0_res.x[1]);
+                if (settings_.srv) {
+                    std::array<Scalar, 2> x0_h0 = {
+                        std::log(std::clamp<Scalar>(a_init, 0.005, 30.0)),
+                        std::log(std::clamp<Scalar>(w0_init, 0.005, 1.0))
+                    };
+                    std::array<Scalar, 2> lb_h0 = {std::log(0.005), std::log(0.005)};
+                    std::array<Scalar, 2> ub_h0 = {std::log(30.0), Scalar(0.0)};
+                    auto opt_h0_res = NelderMeadND<2>::minimize(
+                        [&](const std::array<Scalar, 2>& v) -> Scalar {
+                            return -eval_meme(std::exp(v[0]), std::exp(v[1]), 0.0, 1.0, false);
+                        },
+                        x0_h0, lb_h0, ub_h0, 1e-4, 40
+                    );
+                    if (-opt_h0_res.f > best_ll0) {
+                        best_ll0 = -opt_h0_res.f;
+                        best_a0 = std::exp(opt_h0_res.x[0]);
+                        best_w0 = std::exp(opt_h0_res.x[1]);
+                    }
+                } else {
+                    Scalar lw_c = std::log(std::clamp<Scalar>(w0_init, 0.005, 1.0));
+                    for (Scalar cw : {Scalar(0.01), Scalar(0.1), Scalar(0.5), Scalar(1.0)}) {
+                        Scalar ll_c = eval_meme(1.0, cw, 0.0, 1.0, false);
+                        if (ll_c > best_ll0) {
+                            best_ll0 = ll_c;
+                            best_w0 = cw;
+                            lw_c = std::log(cw);
+                        }
+                    }
+                    auto [opt_lw, opt_nll] = Brent1D::minimize(
+                        [&](Scalar lw) -> Scalar {
+                            return -eval_meme(1.0, std::exp(lw), 0.0, 1.0, false);
+                        },
+                        std::log(0.005),
+                        std::clamp<Scalar>(lw_c, std::log(0.006), std::log(0.99)),
+                        Scalar(0.0), 1e-4, 24
+                    );
+                    if (-opt_nll > best_ll0) {
+                        best_ll0 = -opt_nll;
+                        best_w0 = std::exp(opt_lw);
+                    }
+                    best_a0 = 1.0;
                 }
 
                 // H1 candidate screen (w_-, w_+, p_+) at alpha = best_a0
@@ -1694,28 +1835,51 @@ public:
                     }
                 }
 
-                // Refine 4D optimum if screen found an adaptive candidate
+                // Refine optimum if screen found an adaptive candidate
                 if (b_ll1 > best_ll0 + 1e-4) {
-                    std::array<Scalar, 4> x_start = {
-                        std::log(std::clamp<Scalar>(b_a, 0.005, 30.0)),
-                        std::log(std::clamp<Scalar>(b_wm, 1e-3, 1.0)),
-                        std::clamp<Scalar>(b_pp, 1e-3, 0.99),
-                        std::log(std::clamp<Scalar>(b_wp, 1.0, 80.0))
-                    };
-                    std::array<Scalar, 4> lb = {std::log(0.005), std::log(1e-3), 0.0, std::log(1.0)};
-                    std::array<Scalar, 4> ub = {std::log(30.0),  std::log(1.0),  1.0, std::log(80.0)};
-                    auto nm4 = NelderMeadND<4>::minimize(
-                        [&](const std::array<Scalar, 4>& v) -> Scalar {
-                            return -eval_meme(std::exp(v[0]), std::exp(v[1]), v[2], std::exp(v[3]), false);
-                        },
-                        x_start, lb, ub, 1e-4, 55
-                    );
-                    if (-nm4.f > b_ll1) {
-                        b_ll1 = -nm4.f;
-                        b_a = std::exp(nm4.x[0]);
-                        b_wm = std::exp(nm4.x[1]);
-                        b_pp = nm4.x[2];
-                        b_wp = std::exp(nm4.x[3]);
+                    if (settings_.srv) {
+                        std::array<Scalar, 4> x_start = {
+                            std::log(std::clamp<Scalar>(b_a, 0.005, 30.0)),
+                            std::log(std::clamp<Scalar>(b_wm, 1e-3, 1.0)),
+                            std::clamp<Scalar>(b_pp, 1e-3, 0.99),
+                            std::log(std::clamp<Scalar>(b_wp, 1.0, 80.0))
+                        };
+                        std::array<Scalar, 4> lb = {std::log(0.005), std::log(1e-3), 0.0, std::log(1.0)};
+                        std::array<Scalar, 4> ub = {std::log(30.0),  std::log(1.0),  1.0, std::log(80.0)};
+                        auto nm4 = NelderMeadND<4>::minimize(
+                            [&](const std::array<Scalar, 4>& v) -> Scalar {
+                                return -eval_meme(std::exp(v[0]), std::exp(v[1]), v[2], std::exp(v[3]), false);
+                            },
+                            x_start, lb, ub, 1e-4, 55
+                        );
+                        if (-nm4.f > b_ll1) {
+                            b_ll1 = -nm4.f;
+                            b_a = std::exp(nm4.x[0]);
+                            b_wm = std::exp(nm4.x[1]);
+                            b_pp = nm4.x[2];
+                            b_wp = std::exp(nm4.x[3]);
+                        }
+                    } else {
+                        std::array<Scalar, 3> x_start = {
+                            std::log(std::clamp<Scalar>(b_wm, 1e-3, 1.0)),
+                            std::clamp<Scalar>(b_pp, 1e-3, 0.99),
+                            std::log(std::clamp<Scalar>(b_wp, 1.0, 80.0))
+                        };
+                        std::array<Scalar, 3> lb = {std::log(1e-3), 0.0, std::log(1.0)};
+                        std::array<Scalar, 3> ub = {std::log(1.0),  1.0, std::log(80.0)};
+                        auto nm3 = NelderMeadND<3>::minimize(
+                            [&](const std::array<Scalar, 3>& v) -> Scalar {
+                                return -eval_meme(1.0, std::exp(v[0]), v[1], std::exp(v[2]), false);
+                            },
+                            x_start, lb, ub, 1e-4, 55
+                        );
+                        if (-nm3.f > b_ll1) {
+                            b_ll1 = -nm3.f;
+                            b_a = 1.0;
+                            b_wm = std::exp(nm3.x[0]);
+                            b_pp = nm3.x[1];
+                            b_wp = std::exp(nm3.x[2]);
+                        }
                     }
                 }
 
@@ -1798,8 +1962,8 @@ public:
     ) {
         ensure_baseline();
         const size_t L = aln_.num_codons;
-        const size_t num_nodes = tree_.num_nodes();
         const auto& tree = baseline_.fitted_tree;
+        const size_t num_nodes = tree.num_nodes();
         const auto& topo = ExpCMCodeStructure::get(*gcode_);
         const int N = topo.N;
 
@@ -2035,8 +2199,8 @@ public:
             throw std::invalid_argument("ESM-Contrast-FEL requires at least 2 branch sets");
         }
         const size_t L = aln_.num_codons;
-        const size_t num_nodes = tree_.num_nodes();
         const auto& tree = baseline_.fitted_tree;
+        const size_t num_nodes = tree.num_nodes();
         const int N = ExpCMCodeStructure::get(*gcode_).N;
 
         std::vector<std::string> gnames;
@@ -2084,13 +2248,28 @@ public:
                 esm_internal::count_site_diversity(aln_, *gcode_, s, uniq_cod, cs.n_unique_aa);
                 const Scalar sw = LikelihoodEngine::effective_site_weight(aln_, s, settings_.weight_homology);
 
-                if (sw <= 0.0 || uniq_cod <= 1) {
+                if (sw <= 0.0) {
                     res.sites[s] = std::move(cs);
                     continue;
                 }
 
                 const auto& pat = aln_.patterns[aln_.site_to_pattern[s]];
                 const auto& split = baseline_splits_[s];
+
+                if (uniq_cod <= 1) {
+                    split.decompose_for_omega(1.0, eig_bg, 1.0);
+                    Scalar ll_inv = LikelihoodEngine::eval_expcm_pattern_from_eigen(
+                        tree, pat, leaf_to_taxon_, eig_bg, N, settings_.srv ? 0.0 : 1.0, ws
+                    );
+                    cs.alpha = settings_.srv ? 0.0 : 1.0;
+                    cs.omega_shared = 1.0;
+                    cs.null_log_l = sw * ll_inv;
+                    cs.alt_log_l = sw * ll_inv;
+                    cs.lrt = 0.0;
+                    cs.p_value = 1.0;
+                    res.sites[s] = std::move(cs);
+                    continue;
+                }
                 const Scalar bg_omega = std::clamp<Scalar>(baseline_.omega_0, 1e-3, 50.0);
                 split.decompose_for_omega(bg_omega, eig_bg, 1.0);
 

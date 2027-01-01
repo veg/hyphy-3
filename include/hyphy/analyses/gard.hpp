@@ -545,13 +545,7 @@ public:
                 if (node.is_leaf) {
                     size_t t_idx = leaf_to_taxon[node_id];
                     if (t_idx != static_cast<size_t>(-1)) {
-                        int8_t state = pattern.states[t_idx];
-                        if (state >= 0 && state < 4) {
-                            node_L[node_id].setZero();
-                            node_L[node_id](state) = 1.0;
-                        } else {
-                            node_L[node_id].setOnes();
-                        }
+                        LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, 4, node_L[node_id]);
                     } else {
                         node_L[node_id].setOnes();
                     }
@@ -719,10 +713,9 @@ public:
                 size_t t_idx = leaf_to_taxon[nid];
                 Mat4X& d0 = D[slot(0, nid)];
                 for (size_t p = 0; p < num_patterns; ++p) {
-                    int8_t state = (t_idx != static_cast<size_t>(-1)) ? nuc_aln.patterns[p].states[t_idx] : -1;
-                    if (state >= 0 && state < 4) {
-                        d0.col(static_cast<Eigen::Index>(p)).setZero();
-                        d0(state, static_cast<Eigen::Index>(p)) = 1.0;
+                    if (t_idx != static_cast<size_t>(-1)) {
+                        auto col = d0.col(static_cast<Eigen::Index>(p));
+                        LikelihoodEngine::init_leaf_likelihood(nuc_aln.patterns[p], t_idx, 4, col);
                     } else {
                         d0.col(static_cast<Eigen::Index>(p)).setOnes();
                     }
@@ -1394,7 +1387,7 @@ public:
             }
 
             model.log_likelihood = total_lnl;
-            size_t K = 5 + K_srv + (num_bp + 1) * result.min_partition_size;
+            size_t K = 5 + K_srv + static_cast<size_t>(num_bp) + (num_bp + 1) * result.min_partition_size;
             if (result.num_sites <= K + 1) {
                 model.aicc = std::numeric_limits<Scalar>::infinity();
             } else {
@@ -1464,22 +1457,50 @@ public:
         bool adding_improves = single_bp_improves;
         size_t current_B = 1;
 
+        const size_t eff_pop_size = std::max<size_t>(2, settings.population_size);
         std::mt19937 rng(42);
 
         while (adding_improves && current_B < settings.max_breakpoints &&
+               current_B < result.potential_breakpoints &&
                (current_B + 2) * result.min_partition_size <= result.num_sites) {
             current_B += 1;
 
-            visualizer.start_ga(current_B, settings.population_size, best_overall_model.aicc, best_overall_model.breakpoints);
+            visualizer.start_ga(current_B, eff_pop_size, best_overall_model.aicc, best_overall_model.breakpoints);
+
+            // Helper: build a random sorted unique tuple of size current_B
+            auto random_bp_tuple = [&]() -> std::vector<size_t> {
+                std::vector<size_t> cand;
+                cand.reserve(current_B);
+                size_t draw_attempts = 0;
+                const size_t max_draws = std::max<size_t>(100, current_B * 10);
+                while (cand.size() < current_B && draw_attempts < max_draws) {
+                    size_t rand_idx = rng() % result.potential_breakpoints;
+                    size_t bp = result.variable_sites[rand_idx];
+                    if (std::find(cand.begin(), cand.end(), bp) == cand.end()) {
+                        cand.push_back(bp);
+                    }
+                    draw_attempts++;
+                }
+                if (cand.size() < current_B) {
+                    for (size_t v_idx = 0; v_idx < result.variable_sites.size() && cand.size() < current_B; ++v_idx) {
+                        size_t bp = result.variable_sites[v_idx];
+                        if (std::find(cand.begin(), cand.end(), bp) == cand.end()) {
+                            cand.push_back(bp);
+                        }
+                    }
+                }
+                std::sort(cand.begin(), cand.end());
+                return cand;
+            };
 
             // Initialize population of models
             std::vector<std::vector<size_t>> population;
-            population.reserve(settings.population_size);
+            population.reserve(eff_pop_size);
 
             // 1. Seeds with bridge candidate breakpoints (if detected)
             if (!result.bridge_candidate_breakpoints.empty()) {
                 for (size_t bp_seed : result.bridge_candidate_breakpoints) {
-                    if (population.size() >= settings.population_size / 2) break;
+                    if (population.size() >= eff_pop_size / 2) break;
                     std::vector<size_t> cand = best_overall_model.breakpoints;
                     if (std::find(cand.begin(), cand.end(), bp_seed) == cand.end()) {
                         cand.push_back(bp_seed);
@@ -1501,7 +1522,7 @@ public:
             }
 
             // 2. Seeds with best overall model + 1 new random variable site
-            size_t num_seeded = settings.population_size / 2;
+            size_t num_seeded = eff_pop_size / 2;
             while (population.size() < num_seeded) {
                 int attempts = 0;
                 while (attempts < 100) {
@@ -1519,26 +1540,33 @@ public:
                 if (attempts >= 100) break;
             }
 
-            // 3. Other half purely random
-            while (population.size() < settings.population_size) {
+            // 3. Other half purely random (bounded retries with unconstrained fallback)
+            size_t outer_attempts = 0;
+            const size_t max_outer = eff_pop_size * 5;
+            while (population.size() < eff_pop_size && outer_attempts < max_outer) {
+                outer_attempts++;
                 int attempts = 0;
+                bool added = false;
                 while (attempts < 100) {
-                    std::vector<size_t> cand;
-                    cand.reserve(current_B);
-                    while (cand.size() < current_B) {
-                        size_t rand_idx = rng() % result.potential_breakpoints;
-                        size_t bp = result.variable_sites[rand_idx];
-                        if (std::find(cand.begin(), cand.end(), bp) == cand.end()) {
-                            cand.push_back(bp);
-                        }
-                    }
-                    std::sort(cand.begin(), cand.end());
-                    if (validate_breakpoints(cand)) {
-                        population.push_back(cand);
+                    std::vector<size_t> cand = random_bp_tuple();
+                    if (cand.size() == current_B && validate_breakpoints(cand)) {
+                        population.push_back(std::move(cand));
+                        added = true;
                         break;
                     }
                     attempts++;
                 }
+                if (!added) {
+                    std::vector<size_t> fallback = random_bp_tuple();
+                    if (fallback.size() == current_B) {
+                        population.push_back(std::move(fallback));
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (population.size() < 2) {
+                break;
             }
 
             // Generational GA loop
@@ -1566,10 +1594,10 @@ public:
 
                 // Produce child models via recombination with incest prevention
                 std::vector<std::vector<size_t>> child_models;
-                child_models.reserve(settings.population_size);
+                child_models.reserve(eff_pop_size);
 
                 size_t mating_pairs_accepted = 0;
-                for (size_t c = 0; c < settings.population_size; ++c) {
+                for (size_t c = 0; c < eff_pop_size; ++c) {
                     int attempts = 0;
                     while (attempts < 10) {
                         size_t p1 = rng() % population.size();
@@ -1628,7 +1656,7 @@ public:
                           [](const auto& a, const auto& b) { return a.second < b.second; });
 
                 std::vector<std::vector<size_t>> selected;
-                size_t num_keep = std::min(settings.population_size, evaluated_pool.size());
+                size_t num_keep = std::min(eff_pop_size, evaluated_pool.size());
                 selected.reserve(num_keep);
                 for (size_t k = 0; k < num_keep; ++k) {
                     selected.push_back(evaluated_pool[k].first);
@@ -1705,10 +1733,13 @@ public:
                     generations_no_new_models = 0;
 
                     if (mutated_pop.size() <= 1) {
-                        // Reinitialize with seeds
+                        // Reinitialize with seeds (bounded retries with random fallback)
                         mutated_pop.clear();
                         mutated_pop.push_back(selected[0]);
-                        while (mutated_pop.size() < settings.population_size) {
+                        size_t reinit_attempts = 0;
+                        const size_t max_reinit = eff_pop_size * 50;
+                        while (mutated_pop.size() < eff_pop_size && reinit_attempts < max_reinit) {
+                            reinit_attempts++;
                             std::vector<size_t> cand = best_overall_model.breakpoints;
                             size_t rand_idx = rng() % result.potential_breakpoints;
                             cand.push_back(result.variable_sites[rand_idx]);
@@ -1718,6 +1749,18 @@ public:
                                 mutated_pop.push_back(cand);
                             }
                         }
+                        while (mutated_pop.size() < eff_pop_size) {
+                            std::vector<size_t> fallback = random_bp_tuple();
+                            if (fallback.size() == current_B) {
+                                mutated_pop.push_back(std::move(fallback));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if (mutated_pop.size() < 2) {
+                        ga_terminated = true;
+                        break;
                     }
                     population = std::move(mutated_pop);
                 } else {

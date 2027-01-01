@@ -104,12 +104,12 @@
           "properties": {
             "method": { "type": "string" },
             "test_statistic": { "type": "string" },
-            "statistic_value": { "type": "number" },
+            "statistic_value": { "type": ["number", "null"] },
             "distribution": { "type": "string" },
             "degrees_of_freedom": { "type": "integer" },
             "null_hypothesis": { "type": "string" },
             "alternative_hypothesis": { "type": "string" },
-            "p_value": { "type": "number" },
+            "p_value": { "type": ["number", "null"] },
             "decision": { "type": "string" },
             "optimal_k": { "type": "integer" }
           }
@@ -137,7 +137,7 @@
     "error": { "type": "string" },
     "auto_model_selection": { "type": "object" },
     "error_sink_diagnostics": { "type": "object" },
-    "mss_rates": { "type": "object" },
+    "mss_rates": { "type": "array", "items": { "type": "object" } },
     "branch_site_posteriors": { "type": "object" },
     "multiple_hit_branch_evidence_ratios": { "type": "object" },
     "hierarchical": { "type": "object" },

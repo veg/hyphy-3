@@ -2,6 +2,7 @@
 
 #include "hyphy/core/types.hpp"
 #include "hyphy/core/genetic_code.hpp"
+#include "hyphy/core/nexus_utils.hpp"
 #include "nlohmann/json.hpp"
 #include <string>
 #include <vector>
@@ -183,12 +184,15 @@ public:
         if (!file.is_open()) {
             throw std::runtime_error("Could not open preferences file: " + filepath);
         }
+        std::ostringstream file_buf;
+        file_buf << file.rdbuf();
+        std::istringstream norm_stream(normalize_line_endings(file_buf.str()));
 
         std::string line;
         size_t line_num = 0;
         std::vector<std::vector<Scalar>> data;  // Temporary storage
 
-        while (std::getline(file, line)) {
+        while (std::getline(norm_stream, line)) {
             line_num++;
 
             // Trim whitespace

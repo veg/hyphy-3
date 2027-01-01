@@ -1046,7 +1046,22 @@ public:
             double t = std::max(0.0, static_cast<double>(branch_lengths[nid]));
             P_mats[nid] = regimes[rid].transition_matrix(t);
         }
-        const auto& root_pi = regimes[0].pi;
+        int r_root = 0;
+        {
+            const auto& rchs = tree.nodes[tree.root_id].children;
+            if (!rchs.empty()) {
+                int r0 = std::clamp(branch_regime[rchs[0]], 0, static_cast<int>(R) - 1);
+                bool all_same = true;
+                for (size_t ci = 1; ci < rchs.size(); ++ci) {
+                    if (std::clamp(branch_regime[rchs[ci]], 0, static_cast<int>(R) - 1) != r0) {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if (all_same) r_root = r0;
+            }
+        }
+        const auto& root_pi = regimes[r_root].pi;
         if (out_pattern_ll) out_pattern_ll->assign(P, 0.0);
 
         static constexpr size_t TILE = 64;
@@ -1159,7 +1174,22 @@ public:
 
         // Outside (upward messages from root to leaves)
         std::vector<Vec64> up(N_nodes, Vec64::Zero());
-        up[tree.root_id] = regimes[0].pi;
+        {
+            int r_root = 0;
+            const auto& rchs = tree.nodes[tree.root_id].children;
+            if (!rchs.empty()) {
+                int r0 = std::clamp(branch_regime[rchs[0]], 0, static_cast<int>(R) - 1);
+                bool all_same = true;
+                for (size_t ci = 1; ci < rchs.size(); ++ci) {
+                    if (std::clamp(branch_regime[rchs[ci]], 0, static_cast<int>(R) - 1) != r0) {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if (all_same) r_root = r0;
+            }
+            up[tree.root_id] = regimes[r_root].pi;
+        }
         for (int i = static_cast<int>(tree.post_order.size()) - 1; i >= 0; --i) {
             int32_t nid = tree.post_order[i];
             const auto& chs = tree.nodes[nid].children;
@@ -1259,7 +1289,22 @@ public:
                 }
             }
 
-            up[tree.root_id] = regimes[0].pi;
+            {
+                int r_root = 0;
+                const auto& rchs = tree.nodes[tree.root_id].children;
+                if (!rchs.empty()) {
+                    int r0 = std::clamp(branch_regime[rchs[0]], 0, static_cast<int>(R) - 1);
+                    bool all_same = true;
+                    for (size_t ci = 1; ci < rchs.size(); ++ci) {
+                        if (std::clamp(branch_regime[rchs[ci]], 0, static_cast<int>(R) - 1) != r0) {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    if (all_same) r_root = r0;
+                }
+                up[tree.root_id] = regimes[r_root].pi;
+            }
             for (int i = static_cast<int>(tree.post_order.size()) - 1; i >= 0; --i) {
                 int32_t nid = tree.post_order[i];
                 const auto& chs = tree.nodes[nid].children;
@@ -2314,9 +2359,13 @@ public:
 
         // Auto-promote the highest-dLL focal codon reassignment into M2/M3 when --branch-code was omitted
         bool has_alt_override = (global_alt_tbl != base_tbl) && (res.foreground_branches > 0);
+        size_t num_scanned_tables = 0;
         if (!has_alt_override && settings.auto_promote_m3 && res.foreground_branches > 0) {
             const CodeScanFocalCodonResult* best_fc = nullptr;
             for (const auto& fc : res.focal_codons) {
+                for (const auto& cd : fc.candidates) {
+                    if (cd.aa != fc.base_aa) num_scanned_tables++;
+                }
                 if (fc.best_aa != fc.base_aa && fc.best_delta_ll_vs_base > 0.0) {
                     if (!best_fc || fc.best_delta_ll_vs_base > best_fc->best_delta_ll_vs_base) {
                         best_fc = &fc;
@@ -2400,9 +2449,19 @@ public:
         res.dll_m3_minus_m2 = m3_ll - m2_ll;
         res.dll_m3_minus_m0 = m3_ll - m0_ll;
         const Scalar lrt_m3_m1 = std::max<Scalar>(0.0, 2.0 * res.dll_m3_minus_m1);
-        res.m3_vs_m1_p_value = (n_override_params > 0)
-            ? stats::chi2_p_value(lrt_m3_m1, static_cast<Scalar>(n_override_params))
-            : 1.0;
+        if (n_override_params > 0) {
+            const Scalar p_raw = stats::chi2_p_value(lrt_m3_m1, static_cast<Scalar>(n_override_params));
+            if (res.auto_promoted_m3 && num_scanned_tables > 1) {
+                const double m_tests = static_cast<double>(num_scanned_tables);
+                res.m3_vs_m1_p_value = (p_raw <= 1e-12)
+                    ? std::min<Scalar>(1.0, p_raw * static_cast<Scalar>(m_tests))
+                    : std::clamp<Scalar>(-std::expm1(m_tests * std::log1p(-std::min<double>(p_raw, 1.0 - 1e-15))), 0.0, 1.0);
+            } else {
+                res.m3_vs_m1_p_value = p_raw;
+            }
+        } else {
+            res.m3_vs_m1_p_value = 1.0;
+        }
 
         // Deliberate sense-codon breakage null controls (break top-K non-focal sense codons to stop in FG)
         res.best_null_control_delta_ll = -std::numeric_limits<Scalar>::infinity();

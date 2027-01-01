@@ -11,8 +11,19 @@ export function formatThreshold(t) {
   return Math.abs(Number(two) - t) < 1e-9 ? two : t.toFixed(3);
 }
 
+// HTML escaping for untrusted text and attribute interpolations
+export function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // FEL/MEME site p-values: scientific notation below 1e-4
 export function formatPValue(p, digits = 2) {
+  if (typeof p !== 'number' || !Number.isFinite(p)) return '—';
   return p < 0.0001 ? p.toExponential(digits) : p.toFixed(4);
 }
 

@@ -104,7 +104,15 @@ int run_mss(int argc, char* argv[]) {
             }
         } else if (arg == "--omega" && i + 1 < argc) {
             std::string o_str = argv[++i];
-            settings.fix_omega = (o_str == "Fix" || o_str == "fix" || o_str == "Fixed" || o_str == "fixed");
+            if (o_str == "Fix" || o_str == "fix" || o_str == "Fixed" || o_str == "fixed") {
+                settings.fix_omega = true;
+            } else if (o_str == "Fit" || o_str == "fit") {
+                settings.fix_omega = false;
+            } else {
+                std::cerr << Console::danger("Error: ") << "Unknown --omega mode '" << o_str
+                          << "'. Expected 'Fix' or 'Fit'.\n";
+                return 1;
+            }
         } else if (arg == "--fix-omega") {
             settings.fix_omega = true;
         } else if (arg == "--f81" || arg == "--F81") {
@@ -128,6 +136,14 @@ int run_mss(int argc, char* argv[]) {
         } else if (arg == "--help" || arg == "-h") {
             print_mss_usage(argv[0]);
             return 0;
+        } else if (arg == "--filelist" || arg == "--list" || arg == "--files" ||
+                   arg == "--model" || arg == "--type" || arg == "--mss" || arg == "--syn-model" ||
+                   arg == "--neutral" || arg == "--mss-neutral" || arg == "--reference" ||
+                   arg == "--norm" || arg == "--normalization" || arg == "--mss-norm" ||
+                   arg == "--omega" || arg == "--classes" || arg == "--rates" || arg == "-K" ||
+                   arg == "--ic" || arg == "--tsv" || arg == "--export-tsv") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_mss_usage(argv[0]);
@@ -393,6 +409,22 @@ int run_mss(int argc, char* argv[]) {
     } catch (const std::exception& e) {
         std::cerr << Console::danger("Error: Failed to write JSON output: ") << e.what() << "\n";
         return 1;
+    }
+
+    if (!cli.html_file.empty()) {
+#ifdef HYPHY3_HAS_HTML_REPORT
+        try {
+            hyphy::report::write_html_report(cli.output_file, cli.html_file);
+            std::cout << Console::success("✔") << " " << Console::bold("Saved HTML report to: ")
+                      << Console::brand(cli.html_file) << "\n\n";
+        } catch (const std::exception& e) {
+            std::cerr << Console::danger("Error writing HTML report: ") << e.what() << "\n";
+            return 1;
+        }
+#else
+        std::cerr << Console::danger("Error: HTML report generation is not available in this build.\n");
+        return 1;
+#endif
     }
 
     return 0;

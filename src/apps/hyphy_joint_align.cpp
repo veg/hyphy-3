@@ -74,6 +74,7 @@ int run_joint_align(int argc, char* argv[]) {
     std::string out_tree_path;
     std::string out_enewick_path;
     std::string out_json_path;
+    std::string html_file;
     std::string label_map_path;
     std::string internal_nodes_mode = "All";
     JointAlignSettings settings;
@@ -115,9 +116,29 @@ int run_joint_align(int argc, char* argv[]) {
         } else if ((arg == "--pvalue" || arg == "-p") && i + 1 < argc) {
             settings.p_value_threshold = parse_probability("--pvalue", argv[++i]);
         } else if (arg == "--gap-open" && i + 1 < argc) {
-            settings.gap_open_penalty = parse_double_full("--gap-open", argv[++i]);
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--gap-open", val_str);
+                if (v <= 0.0) {
+                    throw std::runtime_error("invalid --gap-open value '" + val_str + "'. Expected a finite number > 0.");
+                }
+                settings.gap_open_penalty = static_cast<Scalar>(v);
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
         } else if (arg == "--gap-extend" && i + 1 < argc) {
-            settings.gap_extend_penalty = parse_double_full("--gap-extend", argv[++i]);
+            std::string val_str = argv[++i];
+            try {
+                double v = parse_double_full("--gap-extend", val_str);
+                if (v <= 0.0) {
+                    throw std::runtime_error("invalid --gap-extend value '" + val_str + "'. Expected a finite number > 0.");
+                }
+                settings.gap_extend_penalty = static_cast<Scalar>(v);
+            } catch (const std::exception& e) {
+                std::cerr << Console::danger("Error: ") << e.what() << "\n";
+                return 1;
+            }
         } else if (arg == "--keep-pseudogenes" || arg == "--pseudogenes") {
             settings.keep_pseudogenes = true;
         } else if (arg == "--max-expansion" && i + 1 < argc) {
@@ -170,8 +191,14 @@ int run_joint_align(int argc, char* argv[]) {
             min_cohort_z_explicit = true;
             settings.min_edge_aa_identity = 0.12;
             settings.max_msa_expansion_ratio = std::max<Scalar>(settings.max_msa_expansion_ratio, 3.0);
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                html_file = argv[++i];
+            } else {
+                html_file = "__auto__";
+            }
         } else if (arg == "--no-html") {
-            // HTML is not emitted by joint-align; accepted for CLI parity.
+            html_file.clear();
         } else if ((arg == "--labels" || arg == "--label-map" || arg == "--branch-labels" || arg == "--groups") && i + 1 < argc) {
             label_map_path = argv[++i];
         } else if ((arg == "--internal-nodes" || arg == "--label-mode") && i + 1 < argc) {
@@ -196,10 +223,32 @@ int run_joint_align(int argc, char* argv[]) {
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));
         } else if (arg == "--quiet" || arg == "-q") {
             settings.quiet = true;
+        } else if (arg == "--unaligned" || arg == "-u" || arg == "--sequences" || arg == "-s" ||
+                   arg == "--alignment" || arg == "-a" || arg == "--score-alignments" ||
+                   arg == "--compare-alignments" || arg == "--cv-loto" || arg == "--tree" ||
+                   arg == "-t" || arg == "--code" || arg == "--pvalue" || arg == "-p" ||
+                   arg == "--gap-open" || arg == "--gap-extend" || arg == "--max-expansion" ||
+                   arg == "--min-homology-z" || arg == "--min-cohort-z" || arg == "--labels" ||
+                   arg == "--label-map" || arg == "--branch-labels" || arg == "--groups" ||
+                   arg == "--internal-nodes" || arg == "--label-mode" || arg == "--out-msa" ||
+                   arg == "--out-stk" || arg == "--out-stockholm" || arg == "--out-poa" ||
+                   arg == "--out-gfa" || arg == "--out-dot" || arg == "--out-tree" ||
+                   arg == "--out-enewick" || arg == "--out-enwk" || arg == "--output" ||
+                   arg == "-o" || arg == "--json" || arg == "--threads" || arg == "-T") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument '") << arg << "'. Use --help for usage.\n";
             return 1;
         }
+    }
+
+    if (!html_file.empty() && out_json_path.empty()) {
+        std::cerr << Console::danger("Error: --html requires --output <file>.\n");
+        return 1;
+    }
+    if (html_file == "__auto__" && !out_json_path.empty()) {
+        html_file = out_json_path + ".html";
     }
 
     if (unaligned_path.empty() && aln_path.empty() && score_aln_paths.empty()) {
@@ -317,6 +366,22 @@ int run_joint_align(int argc, char* argv[]) {
                 }
                 if (!settings.quiet) {
                     std::cout << Console::success("Saved objective alignment evaluation JSON to: ") << out_json_path << "\n";
+                }
+                if (!html_file.empty()) {
+#ifdef HYPHY3_HAS_HTML_REPORT
+                    try {
+                        hyphy::report::write_html_report(out_json_path, html_file);
+                        if (!settings.quiet) {
+                            std::cout << Console::success("Saved HTML report to: ") << html_file << "\n";
+                        }
+                    } catch (const std::exception& e) {
+                        std::cerr << Console::danger("Error writing HTML report: ") << e.what() << "\n";
+                        return 1;
+                    }
+#else
+                    std::cerr << Console::danger("Error: HTML report generation is not available in this build.\n");
+                    return 1;
+#endif
                 }
             } else {
                 std::cerr << Console::danger("Error: could not open output file: ") << out_json_path << "\n";
@@ -569,6 +634,22 @@ int run_joint_align(int argc, char* argv[]) {
             }
             if (!settings.quiet) {
                 std::cout << Console::success("Saved JSON summary to: ") << out_json_path << "\n";
+            }
+            if (!html_file.empty()) {
+#ifdef HYPHY3_HAS_HTML_REPORT
+                try {
+                    hyphy::report::write_html_report(out_json_path, html_file);
+                    if (!settings.quiet) {
+                        std::cout << Console::success("Saved HTML report to: ") << html_file << "\n";
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << Console::danger("Error writing HTML report: ") << e.what() << "\n";
+                    return 1;
+                }
+#else
+                std::cerr << Console::danger("Error: HTML report generation is not available in this build.\n");
+                return 1;
+#endif
             }
         } else {
             std::cerr << Console::danger("Error: could not open output file: ") << out_json_path << "\n";

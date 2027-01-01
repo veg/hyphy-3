@@ -81,8 +81,10 @@ export function dfelChangeTally(subs) {
 // A site's call at cutoff t, recomputed from p, alpha and beta. A site with nothing to fit
 // (alpha = beta = 0) is the 'invariant' display state of neutral.
 export function dfelSiteClass(r, t) {
-  if (r.pValue <= t && r.beta > r.alpha) return 'diversifying';
-  if (r.pValue <= t && r.alpha > r.beta) return 'purifying';
+  if (typeof r.pValue === 'number' && Number.isFinite(r.pValue) && r.pValue <= t) {
+    if (r.beta > r.alpha) return 'diversifying';
+    if (r.alpha > r.beta) return 'purifying';
+  }
   return r.invariant ? 'invariant' : 'neutral';
 }
 
@@ -259,6 +261,10 @@ export class DFELData {
     this.treeNewick = input.trees?.['0'] || '';
 
     const analysis = json.analysis || {};
+    const s = analysis.settings || {};
+    const pThr = dfelNumber(s.pvalue ?? s.p_value_threshold ?? s.pvalue_threshold ?? s['p-value']);
+    this.settings = { pThreshold: pThr };
+    this.runThreshold = pThr;
     this.description = typeof analysis.info === 'string' ? analysis.info : null;
     this.citation = analysis.citation ?? null;
     this.version = { analysis: analysis.version ?? null, software: null };
@@ -268,14 +274,15 @@ export class DFELData {
     const subs = v.substitutions == null ? null : parseDfelSubstitutions(v.substitutions);
     const alpha = v.alpha;
     const beta = v.beta;
+    const pValue = dfelNumber(v.pValue);
     return {
       site,
       alpha,
       beta,
       alphaNull: dfelNumber(v.alphaNull),
       lrt: v.lrt,
-      pValue: v.pValue,
-      negLogP: -Math.log10(Math.max(v.pValue, 1e-15)),
+      pValue,
+      negLogP: pValue == null ? 0 : -Math.log10(Math.max(pValue, 1e-15)),
       omega: dfelOmega(alpha, beta),
       classification: v.classification ?? null,
       substitutions: v.substitutions ?? null,

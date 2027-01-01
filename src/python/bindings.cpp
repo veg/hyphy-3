@@ -99,11 +99,17 @@ NB_MODULE(_hyphy3, m) {
     // Alignment
     nb::class_<Alignment>(m, "Alignment")
         .def(nb::init<>())
-        .def_static("load", [](const std::string& filepath) { return Alignment::load(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("load", [](const std::string& filepath, std::shared_ptr<const GeneticCode> code) {
+            return Alignment::load(filepath, std::move(code));
+        }, "filepath"_a, "code"_a = GeneticCode::universal(), nb::call_guard<nb::gil_scoped_release>())
         .def_static("load_nucleotide", [](const std::string& filepath) { return Alignment::load_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
-        .def_static("from_fasta", [](const std::string& filepath) { return Alignment::from_fasta(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_fasta", [](const std::string& filepath, std::shared_ptr<const GeneticCode> code) {
+            return Alignment::from_fasta(filepath, std::move(code));
+        }, "filepath"_a, "code"_a = GeneticCode::universal(), nb::call_guard<nb::gil_scoped_release>())
         .def_static("from_fasta_nucleotide", [](const std::string& filepath) { return Alignment::from_fasta_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
-        .def_static("from_nexus", [](const std::string& filepath) { return Alignment::from_nexus(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
+        .def_static("from_nexus", [](const std::string& filepath, std::shared_ptr<const GeneticCode> code) {
+            return Alignment::from_nexus(filepath, std::move(code));
+        }, "filepath"_a, "code"_a = GeneticCode::universal(), nb::call_guard<nb::gil_scoped_release>())
         .def_static("from_nexus_nucleotide", [](const std::string& filepath) { return Alignment::from_nexus_nucleotide(filepath); }, "filepath"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("slice_nucleotide", &Alignment::slice_nucleotide, "start"_a, "end"_a)
         .def_ro("num_taxa", &Alignment::num_taxa)
@@ -706,11 +712,22 @@ NB_MODULE(_hyphy3, m) {
             std::function<void(size_t, const PRIMESiteResult&)> site_cb,
             std::function<void(size_t, size_t, size_t, const PRIMESiteResult&)> live_site_cb
         ) {
-            if (!site_cb && !live_site_cb) {
-                nb::gil_scoped_release release;
-                return prime.run(nullptr, show_progress, force_progress, nullptr, nullptr);
+            std::function<void(size_t, const PRIMESiteResult&)> wrapped_site_cb;
+            if (site_cb) {
+                wrapped_site_cb = [&site_cb](size_t idx, const PRIMESiteResult& res) {
+                    nb::gil_scoped_acquire gil;
+                    site_cb(idx, res);
+                };
             }
-            return prime.run(nullptr, show_progress, force_progress, site_cb, live_site_cb);
+            std::function<void(size_t, size_t, size_t, const PRIMESiteResult&)> wrapped_live_cb;
+            if (live_site_cb) {
+                wrapped_live_cb = [&live_site_cb](size_t done, size_t total, size_t sig, const PRIMESiteResult& res) {
+                    nb::gil_scoped_acquire gil;
+                    live_site_cb(done, total, sig, res);
+                };
+            }
+            nb::gil_scoped_release release;
+            return prime.run(nullptr, show_progress, force_progress, wrapped_site_cb, wrapped_live_cb);
         }, "show_progress"_a = false, "force_progress"_a = false,
            "site_callback"_a = nb::none(), "live_site_callback"_a = nb::none());
 

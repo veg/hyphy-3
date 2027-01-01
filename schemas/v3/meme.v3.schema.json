@@ -106,7 +106,7 @@
             "degrees_of_freedom": { "type": "integer" },
             "null_hypothesis": { "type": "string" },
             "alternative_hypothesis": { "type": "string" },
-            "threshold": { "type": "number" },
+            "threshold": { "type": ["number", "null"] },
             "total_sites": { "type": "integer" },
             "diversifying_count": { "type": "integer" }
           }
@@ -172,9 +172,9 @@
                 "child_aa": { "type": "string" },
                 "is_synonymous": { "type": "boolean" },
                 "nucleotide_differences": { "type": "integer" },
-                "transition_probability": { "type": "number" },
-                "surprise_bits": { "type": "number" },
-                "branch_length": { "type": "number" },
+                "transition_probability": { "type": ["number", "null"] },
+                "surprise_bits": { "type": ["number", "null"] },
+                "branch_length": { "type": ["number", "null"] },
                 "is_tested": { "type": "boolean" }
               }
             }

@@ -214,6 +214,9 @@ nlohmann::json DirectionalFELAnalyzer::to_legacy_json(const std::string& input_f
         j["analysis"]["info"] = "Directional FEL detects site-level selection while accounting for lineage-specific compositional heterogeneity and auto-rooting via non-reversible dynamics";
         j["analysis"]["requirements"] = "in-frame codon alignment and a phylogenetic tree";
         j["analysis"]["version"] = "3.0.0";
+        j["analysis"]["settings"] = {
+            {"pvalue", finite_or_null(p_value_threshold)}
+        };
 
         j["MLE"]["headers"] = nlohmann::json::array({
             nlohmann::json::array({"alpha", "Synonymous substitution rate at a site"}),

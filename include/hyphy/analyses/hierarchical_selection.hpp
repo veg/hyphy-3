@@ -1539,6 +1539,10 @@ inline nlohmann::json run_multi_component_hierarchical(
             if (cres.contains("dataset") && cres["dataset"].is_object() &&
                 cres["dataset"].contains("codon_sites") && cres["dataset"]["codon_sites"].is_number_integer()) {
                 reported_sites = cres["dataset"]["codon_sites"].get<size_t>();
+            } else if (cres.contains("alignment_and_network") && cres["alignment_and_network"].is_object() &&
+                       cres["alignment_and_network"].contains("num_codons") &&
+                       cres["alignment_and_network"]["num_codons"].is_number_integer()) {
+                reported_sites = cres["alignment_and_network"]["num_codons"].get<size_t>();
             }
             entries.push_back({
                 {"component_id", static_cast<int>(comp.comp_id)},

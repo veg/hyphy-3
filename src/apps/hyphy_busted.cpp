@@ -172,6 +172,10 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
         } else if (arg == "--error-sink-bf" && i + 1 < argc) {
             settings.error_sink = true;
             settings.error_sink_bf_threshold = parse_double_full("--error-sink-bf", argv[++i]);
+            if (settings.error_sink_bf_threshold <= 0.0) {
+                std::cerr << Console::danger("Error: --error-sink-bf must be > 0.\n");
+                return 1;
+            }
         } else if ((arg == "--output-filtered-alignment" || arg == "--error-filter" || arg == "--filtered-alignment") && i + 1 < argc) {
             settings.error_sink = true;
             settings.output_filtered_alignment = argv[++i];
@@ -184,6 +188,16 @@ static int run_busted_impl(int argc, char* argv[], bool force_esm) {
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);
             return 0;
+        } else if (arg == "--test" || arg == "--foreground" || arg == "--comparison" ||
+                   arg == "--background" || arg == "--reference" || arg == "--rates" ||
+                   arg == "--syn-rates" || arg == "--mss" || arg == "--mss-type" ||
+                   arg == "--syn-model" || arg == "--mss-neutral" || arg == "--neutral" ||
+                   arg == "--mss-norm" || arg == "--mss-normalization" || arg == "--multiple-hits" ||
+                   arg == "--error-sink-weight" || arg == "--error-sink-bf" ||
+                   arg == "--output-filtered-alignment" || arg == "--error-filter" ||
+                   arg == "--filtered-alignment") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_usage(argv[0], settings.phenotype_mode, invoked_as_esm || cli.use_esm);

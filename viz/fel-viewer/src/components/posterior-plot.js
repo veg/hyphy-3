@@ -19,9 +19,10 @@ export function signedPosterior(pos, neg) {
 
 // A round tick step (1, 2 or 5 times a power of ten) giving about count intervals
 export function niceStep(span, count = 5) {
+  if (!(span > 0) || !Number.isFinite(span)) return 1;
   const raw = span / count;
   const power = 10 ** Math.floor(Math.log10(raw));
-  return [1, 2, 5, 10].map(m => m * power).find(step => step >= raw);
+  return [1, 2, 5, 10].map(m => m * power).find(step => step >= raw) ?? power * 10;
 }
 
 // The β − α axis: the plotted values and zero, widened to whole tick steps
@@ -29,15 +30,24 @@ export function roundedDomain(values) {
   let lo = 0;
   let hi = 0;
   for (const v of values) {
+    if (!Number.isFinite(v)) continue;
     if (v < lo) lo = v;
     if (v > hi) hi = v;
   }
   const step = niceStep(hi - lo || 1);
-  return [Math.floor(lo / step) * step, Math.ceil(hi / step) * step];
+  let rLo = Math.floor(lo / step) * step;
+  let rHi = Math.ceil(hi / step) * step;
+  if (rHi <= rLo) {
+    rLo -= 1;
+    rHi += 1;
+  }
+  return [rLo, rHi];
 }
 
 export function roundedTicks(min, max) {
-  const step = niceStep(max - min);
+  const span = max - min;
+  if (!(span > 0) || !Number.isFinite(span)) return Number.isFinite(min) ? [min] : [0];
+  const step = niceStep(span);
   const ticks = [];
   for (let v = min; v <= max + step / 2; v += step) ticks.push(Number(v.toPrecision(12)));
   return ticks;

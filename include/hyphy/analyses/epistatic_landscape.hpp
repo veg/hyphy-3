@@ -93,7 +93,7 @@ struct EpistaticBundle {
     std::vector<size_t> orig_codon_pos_1based;
     std::vector<std::vector<int8_t>> enc_codons;      // [L][N], 0..K-1 or -1 for gap/stop/ambig
     std::vector<std::vector<int8_t>> enc_aas;         // [L][N], 0..19 or -1 for gap/stop/ambig
-    std::vector<std::vector<int64_t>> enc_tcag;       // [L][N], TCAG 0..60 or 61 for gap
+    std::vector<std::vector<int64_t>> enc_tcag;       // [L][N], TCAG 0..63 or TCAG_GAP_INDEX (64) for gap
 
     Tree tree;                                        // Rooted tree
     Eigen::MatrixXd dist_mat;                         // [N][N] patristic distance matrix
@@ -145,7 +145,7 @@ struct EpistaticBundle {
         const auto g2t = core::hyphaeon_sel::build_gcode_to_tcag61_map(*b.gcode);
         b.enc_codons.assign(b.L, std::vector<int8_t>(b.N, int8_t(-1)));
         b.enc_aas.assign(b.L, std::vector<int8_t>(b.N, int8_t(-1)));
-        b.enc_tcag.assign(b.L, std::vector<int64_t>(b.N, int64_t(61)));
+        b.enc_tcag.assign(b.L, std::vector<int64_t>(b.N, core::hyphaeon_sel::TCAG_GAP_INDEX));
         b.n_obs = 0;
 
         for (size_t i = 0; i < b.L; ++i) {
@@ -172,14 +172,20 @@ struct EpistaticBundle {
         if (b.tree.nodes.empty()) {
             throw std::invalid_argument("EpistaticBundle::prepare: tree is empty");
         }
+        core::LikelihoodEngine::reconcile_tree_leaf_names(b.tree, aln);
         b.tree.compute_post_order();
         b.dist_mat = core::hyphaeon_sel::compute_tree_patristic_matrix(b.tree, b.taxa);
         b.leaf_taxon_for_node.assign(b.tree.nodes.size(), -1);
+        size_t matched_leaves = 0;
         for (size_t t = 0; t < b.N; ++t) {
             auto it = b.tree.leaf_name_to_id.find(b.taxa[t]);
             if (it != b.tree.leaf_name_to_id.end()) {
                 b.leaf_taxon_for_node[static_cast<size_t>(it->second)] = static_cast<int>(t);
+                ++matched_leaves;
             }
+        }
+        if (matched_leaves == 0) {
+            throw std::invalid_argument("EpistaticBundle::prepare: tree leaves do not match any alignment taxa");
         }
         return b;
     }
@@ -464,8 +470,7 @@ inline std::vector<Vector61Codon> compute_felsenstein_root_posteriors(
         std::vector<Vector61Codon> liks(n_nodes, Vector61Codon::Ones(K));
         std::vector<int8_t> direct_state(n_nodes, -1);
         Vector61Codon tmp(K), msg(K);
-        const Scalar a_s = (s < alpha_r3.size()) ? alpha_r3[s] : 1.0;
-
+        (void)alpha_r3;
         for (int uid : bundle.tree.post_order) {
             const auto& nd = nodes[static_cast<size_t>(uid)];
             if (nd.is_leaf || nd.children.empty()) {
@@ -484,7 +489,7 @@ inline std::vector<Vector61Codon> compute_felsenstein_root_posteriors(
             }
             Vector61Codon acc = Vector61Codon::Ones(K);
             for (int cid : nd.children) {
-                const Scalar t_eff = std::max<Scalar>(0.0, nodes[static_cast<size_t>(cid)].branch_length) * c_scale * a_s;
+                const Scalar t_eff = std::max<Scalar>(0.0, nodes[static_cast<size_t>(cid)].branch_length) * c_scale;
                 if (t_eff <= 0.0) {
                     acc.array() *= liks[static_cast<size_t>(cid)].array();
                 } else {
@@ -2991,9 +2996,14 @@ public:
                 p_fish = epistatic_detail::fisher_exact_greater(n11, n10, n01, n00);
             }
             {
-                std::ostringstream pf;
-                pf << std::scientific << std::setprecision(4) << p_fish;
-                r.branch_co_mut_fisher_p = std::stod(pf.str());
+                double p_val = std::isfinite(p_fish) ? std::clamp(p_fish, 0.0, 1.0) : 1.0;
+                double p_round = p_val;
+                if (p_val > 0.0) {
+                    double exp10 = std::floor(std::log10(p_val));
+                    double scale = std::pow(10.0, 4.0 - exp10);
+                    p_round = std::round(p_val * scale) / scale;
+                }
+                r.branch_co_mut_fisher_p = std::clamp(p_round, 0.0, 1.0);
                 r.same_branch_fisher_p_unadjusted = r.branch_co_mut_fisher_p;
             }
             if (opt_cherry != nullptr && ei < opt_cherry->per_edge_events.size()) {
@@ -3204,7 +3214,8 @@ public:
         for (size_t i = 0; i < L; ++i) a_seq[i] = code_struct.codon_aa_idx[static_cast<size_t>(c_root[i])];
         std::vector<Eigen::Matrix<double, 20, 1>> w_loc_mh(L);
         for (size_t i = 0; i < L; ++i) {
-            Eigen::Matrix<double, 20, 1> wd = (land.rho_i[i] - 1.0) * land.w_r3.row(static_cast<Eigen::Index>(i)).transpose();
+            Eigen::Matrix<double, 20, 1> wd =
+                (land.w_r4_unary.row(static_cast<Eigen::Index>(i)) - land.w_r3.row(static_cast<Eigen::Index>(i))).transpose();
             w_loc_mh[i] = wd;
             for (const auto& nb : adj[i]) w_loc_mh[i].noalias() += nb.J_self_nbr.col(a_seq[static_cast<size_t>(nb.nbr)]);
         }
@@ -4552,7 +4563,8 @@ public:
             return out;
         }();
         std::string title = "HyphAeon-Gen Epistatic Landscape Report";
-        if (doc.contains("input") && doc["input"].contains("gene_id") && !doc["input"]["gene_id"].is_null()) {
+        if (doc.contains("input") && doc["input"].is_object() &&
+            doc["input"].contains("gene_id") && doc["input"]["gene_id"].is_string()) {
             std::string gid = doc["input"]["gene_id"].get<std::string>();
             if (!gid.empty()) title += " — " + esc_html(gid);
         }
@@ -4578,7 +4590,7 @@ public:
              << "const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');\n"
              << "const inp=DATA.input||{}, inv=DATA.sparsej_invariants||{}, hs=DATA.hobolth_stone_diagnostic||{};\n"
              << "const kpis=[['Codons (L)',inp.num_sites],['Taxa (N)',inp.num_taxa],['Observed Codons',inp.n_observed_codons],"
-             << "['Active Edges',inv.n_active_undir_edges],['DB 61^L Max Err',inv.db_61L_max_error!==undefined?Number(inv.db_61L_max_error).toExponential(2):'n/a'],"
+             << "['Active Edges',inv.n_active_undir_edges],['DB 61^L Max Err',(inv.db_61L_max_error!=null&&Number.isFinite(Number(inv.db_61L_max_error)))?Number(inv.db_61L_max_error).toExponential(2):'n/a'],"
              << "['Hobolth-Stone dLL (nats)',hs.hobolth_stone_delta_nats!==undefined?fmt(hs.hobolth_stone_delta_nats,2):'n/a']];\n"
              << "document.getElementById('kpis').innerHTML=kpis.map(([k,v])=>`<div class='kpi'><div class='k'>${esc(k)}</div><div class='v'>${esc(v)}</div></div>`).join('');\n"
              << "const rungs=(DATA.fits||{}).ladder_rungs||{};\n"
@@ -4588,7 +4600,7 @@ public:
              << "return `<tr><td><b>${esc(k)}</b></td><td>${esc(r.n_params)}</td><td>${esc(r.fit_status||'-')}</td><td>${fmt(r.tree_total_ll,3)}</td><td>${fmt(r.aic,2)}</td><td>${fmt(r.bic,2)}</td><td>${esc(det)}</td></tr>`;}).join('')+'</tbody></table>';\n"
              << "const prs=(DATA.epistatic_pairs||[]).slice(0,50);\n"
              << "document.getElementById('pairs').innerHTML='<table><thead><tr><th>#</th><th>Sites (1b)</th><th>Ref AA</th><th>||J||_F</th><th>J_ref</th><th>ESM2</th><th>Co-mut / Tot</th><th>Fisher p</th><th>Favorable</th></tr></thead><tbody>'+"
-             << "prs.map(p=>`<tr><td>${esc(p.rank)}</td><td>${esc(p.codon_i_1based)}:${esc(p.codon_j_1based)}</td><td>${esc(p.ref_aa_i)}${esc(p.ref_aa_j)}</td><td>${fmt(p.J_frobenius,4)}</td><td>${fmt(p.J_ref_pair,4)}</td><td>${fmt(p.esm2_contact_prob,3)}</td><td>${esc(p.n_same_branch_co_mut)}/${esc(p.n_branches_total)}</td><td>${Number(p.branch_co_mut_fisher_p).toExponential(2)}</td><td>${esc(p.top_favorable_pairs||'-')}</td></tr>`).join('')+'</tbody></table>';\n"
+             << "prs.map(p=>`<tr><td>${esc(p.rank)}</td><td>${esc(p.codon_i_1based)}:${esc(p.codon_j_1based)}</td><td>${esc(p.ref_aa_i)}${esc(p.ref_aa_j)}</td><td>${fmt(p.J_frobenius,4)}</td><td>${fmt(p.J_ref_pair,4)}</td><td>${fmt(p.esm2_contact_prob,3)}</td><td>${esc(p.n_same_branch_co_mut)}/${esc(p.n_branches_total)}</td><td>${(p.branch_co_mut_fisher_p!=null&&Number.isFinite(Number(p.branch_co_mut_fisher_p)))?Number(p.branch_co_mut_fisher_p).toExponential(2):'n/a'}</td><td>${esc(p.top_favorable_pairs||'-')}</td></tr>`).join('')+'</tbody></table>';\n"
              << "const vs=DATA.scored_variants||[]; if(vs.length>0){document.getElementById('variants-card').style.display='block';"
              << "document.getElementById('variants').innerHTML='<table><thead><tr><th>Mutation</th><th>Depth</th><th>dE Rung3</th><th>dE Rung4</th><th>Sum Singles</th><th>ddE Epistasis</th><th>Damage</th></tr></thead><tbody>'+"
              << "vs.map(v=>`<tr><td><b>${esc(v.mutation)}</b></td><td>${esc(v.depth)}</td><td>${fmt(v.delta_E_rung3,4)}</td><td>${fmt(v.delta_E_rung4_sparsej,4)}</td><td>${fmt(v.sum_single_delta_E_rung4,4)}</td><td>${fmt(v.epistatic_ddE_rung4,4)}</td><td>${fmt(v.predicted_damage_score,4)}</td></tr>`).join('')+'</tbody></table>';}\n"

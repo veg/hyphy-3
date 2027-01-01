@@ -283,7 +283,8 @@ inline std::string render_summary_report_html(
     const std::string& source_name
 ) {
     const std::string name = html_escape(basename(source_name));
-    const std::string method_esc = html_escape(method);
+    const std::string method_js = json_for_script(nlohmann::json(method).dump());
+    const std::string source_name_js = json_for_script(nlohmann::json(basename(source_name)).dump());
     const std::string safe_json = json_for_script(json_text);
 
     std::ostringstream html;
@@ -397,8 +398,8 @@ inline std::string render_summary_report_html(
   <script>
     const payload = )HTML" << safe_json << R"HTML(;
     (function () {
-      const METHOD = ')HTML" << method_esc << R"HTML(';
-      const SOURCE_NAME = ')HTML" << name << R"HTML(';
+      const METHOD = )HTML" << method_js << R"HTML(;
+      const SOURCE_NAME = )HTML" << source_name_js << R"HTML(;
       const esc = (s) => String(s ?? '')
         .replace(/&/g, '&amp;').replace(/</g, '&lt;')
         .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -598,12 +599,17 @@ inline std::string render_summary_report_html(
           }
           rows = rows.slice().sort((a, b) => {
             const va = a[sortCol], vb = b[sortCol];
+            const aMiss = va === null || va === undefined || (typeof va === 'number' && Number.isNaN(va));
+            const bMiss = vb === null || vb === undefined || (typeof vb === 'number' && Number.isNaN(vb));
+            if (aMiss !== bMiss) return aMiss ? 1 : -1;
+            if (aMiss) return 0;
             if (typeof va === 'number' && typeof vb === 'number') {
+              if (va === vb) return 0;
               return sortAsc ? (va - vb) : (vb - va);
             }
             return sortAsc
-              ? String(va ?? '').localeCompare(String(vb ?? ''))
-              : String(vb ?? '').localeCompare(String(va ?? ''));
+              ? String(va).localeCompare(String(vb))
+              : String(vb).localeCompare(String(va));
           });
           countEl.textContent = '(' + rows.length + ' / ' + tableRows.length + ' rows)';
           tbody.innerHTML = rows.map((r) =>
@@ -653,7 +659,7 @@ inline std::string render_html(const std::string& json_text, const std::string& 
         }
         throw std::runtime_error("Cannot create HTML report: no HTML viewer for " +
                                  (method.empty() ? std::string("this result file") : "'" + method + "' results") +
-                                 " yet (available for: " + supported_analyses_text() + ")");
+                                 " yet (available for: " + all_supported_analyses_text() + ")");
     }
 
     const std::string& badge = viewer->badge;

@@ -351,12 +351,28 @@ public:
     }
 
     static void reconcile_tree_leaf_names(Tree& tree, const Alignment& aln) {
+        std::vector<bool> claimed(aln.sequences.size(), false);
+        // Reserve exact (case-sensitive) matches first so shorter prefix leaves
+        // cannot steal an alignment taxon that another leaf matches exactly.
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf) continue;
+            auto it = aln.taxon_to_index.find(node.name);
+            if (it != aln.taxon_to_index.end() && it->second < claimed.size()) {
+                claimed[it->second] = true;
+            }
+        }
         bool any_renamed = false;
         for (auto& node : tree.nodes) {
             if (node.is_leaf) {
                 size_t idx = find_taxon_index(aln, node.name, !node.model_tag.empty());
                 if (idx != static_cast<size_t>(-1) && idx < aln.sequences.size()) {
-                    if (node.name != aln.sequences[idx].name) {
+                    const bool is_exact = (node.name == aln.sequences[idx].name);
+                    if (!is_exact && claimed[idx]) {
+                        // Another tree leaf already claimed this alignment taxon.
+                        continue;
+                    }
+                    claimed[idx] = true;
+                    if (!is_exact) {
                         node.name = aln.sequences[idx].name;
                         any_renamed = true;
                     }

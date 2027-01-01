@@ -817,6 +817,7 @@
         "spatial_domains_detected": { "type": "integer", "minimum": 0 },
         "synonymous_constraint_islands": { "type": "integer", "minimum": 0 },
         "branches_episodic_diversifying": { "type": "integer", "minimum": 0 },
+        "branches_episodic_diversifying_holm": { "type": "integer", "minimum": 0 },
         "branches_intensified": { "type": "integer", "minimum": 0 },
         "branches_relaxed": { "type": "integer", "minimum": 0 },
         "branches_loss_of_constraint": { "type": "integer", "minimum": 0 },

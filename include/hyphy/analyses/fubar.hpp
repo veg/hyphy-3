@@ -1123,18 +1123,55 @@ public:
         int64_t samples_drawn = 0;
 
         Vector norm(P);
-        Vector inv_norm(P);
         Vector dir_params(G);
+        std::uniform_real_distribution<Scalar> u01(0.0, 1.0);
 
         for (int64_t step = 1; step <= chain_length; ++step) {
             norm.noalias() = C_pat.transpose() * current_weights;
+            dir_params.setZero();
             for (size_t p = 0; p < P; ++p) {
-                Scalar n_p = norm(static_cast<Eigen::Index>(p));
-                inv_norm(static_cast<Eigen::Index>(p)) = (n_p > 1e-300) ? (pat_weights(static_cast<Eigen::Index>(p)) / n_p) : 0.0;
-            }
+                const Eigen::Index ep = static_cast<Eigen::Index>(p);
+                const Scalar n_p = norm(ep);
+                const int64_t m_p = static_cast<int64_t>(std::llround(pat_weights(ep)));
+                if (m_p <= 0 || n_p <= 1e-300) continue;
 
-            dir_params.noalias() = C_pat * inv_norm;
-            dir_params.array() = concentration + current_weights.array() * dir_params.array();
+                if (m_p == 1) {
+                    const Scalar u = u01(rng) * n_p;
+                    Scalar cum = 0.0;
+                    size_t chosen = G - 1;
+                    for (size_t g = 0; g < G; ++g) {
+                        const Scalar wg = C_pat(static_cast<Eigen::Index>(g), ep) * current_weights(static_cast<Eigen::Index>(g));
+                        if (wg > 0.0) {
+                            chosen = g;
+                            cum += wg;
+                            if (cum >= u) break;
+                        }
+                    }
+                    dir_params(static_cast<Eigen::Index>(chosen)) += 1.0;
+                } else {
+                    int64_t rem = m_p;
+                    Scalar rem_prob = n_p;
+                    size_t last_nz = G - 1;
+                    for (size_t g = 0; g < G; ++g) {
+                        const Scalar wg = C_pat(static_cast<Eigen::Index>(g), ep) * current_weights(static_cast<Eigen::Index>(g));
+                        if (wg > 0.0) last_nz = g;
+                    }
+                    for (size_t g = 0; g < last_nz && rem > 0; ++g) {
+                        const Scalar wg = C_pat(static_cast<Eigen::Index>(g), ep) * current_weights(static_cast<Eigen::Index>(g));
+                        if (wg <= 0.0) continue;
+                        const double p_cond = std::clamp(static_cast<double>(wg / std::max<Scalar>(rem_prob, wg)), 0.0, 1.0);
+                        std::binomial_distribution<int64_t> binom(rem, p_cond);
+                        const int64_t cnt = binom(rng);
+                        dir_params(static_cast<Eigen::Index>(g)) += static_cast<Scalar>(cnt);
+                        rem -= cnt;
+                        rem_prob -= wg;
+                    }
+                    if (rem > 0) {
+                        dir_params(static_cast<Eigen::Index>(last_nz)) += static_cast<Scalar>(rem);
+                    }
+                }
+            }
+            dir_params.array() += concentration;
 
             for (size_t g = 0; g < G; ++g) {
                 current_weights(g) = portable_gamma(rng, std::max<Scalar>(1e-4, dir_params(g)));

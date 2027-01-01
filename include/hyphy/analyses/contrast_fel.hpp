@@ -154,9 +154,24 @@ public:
     Scalar shrinkage_lambda = 1.0;
     Scalar baseline_tree_length = 0.0;
     Scalar conversion_factor = 1.0;
+    std::vector<Scalar> group_conv_factors;
+    Scalar bg_conv_factor = 1.0;
     Scalar global_log_l = 0.0;
     Scalar global_aicc = 0.0;
     std::vector<ContrastSiteResult> site_results;
+
+    Scalar branch_conv_factor(int32_t node_id) const {
+        if (node_id >= 0 && static_cast<size_t>(node_id) < node_group_id.size()) {
+            int gid = node_group_id[node_id];
+            if (gid >= 0 && static_cast<size_t>(gid) < group_conv_factors.size()) {
+                return (group_conv_factors[gid] > 0.0) ? group_conv_factors[gid] : conversion_factor;
+            }
+            if (has_background) {
+                return (bg_conv_factor > 0.0) ? bg_conv_factor : conversion_factor;
+            }
+        }
+        return conversion_factor;
+    }
 
     bool has_gtr_fit = false;
     Scalar gtr_log_l = 0.0;
@@ -227,7 +242,7 @@ public:
         std::string mode_lower = to_lower(trim(settings.branch_specs));
 
         if (mode_lower == "internal,leaves" || mode_lower == "internal,terminal" || mode_lower == "internal_leaves") {
-            // Partition Internal vs Leaves
+            // Partition Internal vs Leaves (drop 0-branch groups and require >= 2)
             ContrastBranchGroup g_int;
             g_int.id = 0;
             g_int.name = "Internal";
@@ -248,8 +263,21 @@ public:
                     g_leaf.branch_count++;
                 }
             }
-            testable_groups.push_back(g_int);
-            testable_groups.push_back(g_leaf);
+            if (g_int.branch_count > 0) testable_groups.push_back(g_int);
+            if (g_leaf.branch_count > 0) testable_groups.push_back(g_leaf);
+            if (testable_groups.size() < 2) {
+                throw std::runtime_error("Contrast-FEL requires at least 2 non-empty branch groups (got " +
+                                         std::to_string(testable_groups.size()) + ").");
+            }
+            for (size_t gi = 0; gi < testable_groups.size(); ++gi) {
+                int old_id = testable_groups[gi].id;
+                testable_groups[gi].id = static_cast<int>(gi);
+                if (old_id != static_cast<int>(gi)) {
+                    for (int& ng : node_group_id) {
+                        if (ng == old_id) ng = static_cast<int>(gi);
+                    }
+                }
+            }
         } else if (!mode_lower.empty() && mode_lower != "auto" && mode_lower != "all") {
             // User explicitly specified branch groups via --branches / --branch-sets
             std::vector<std::string> requested_specs;
@@ -398,7 +426,7 @@ public:
                 }
             }
         } else {
-            // Fallback: Partition by Internal vs Leaves if no tags found
+            // Fallback: Partition by Internal vs Leaves if no tags found (drop 0-branch groups and require >= 2)
             ContrastBranchGroup g_int;
             g_int.id = 0;
             g_int.name = "Internal";
@@ -419,8 +447,21 @@ public:
                     g_leaf.branch_count++;
                 }
             }
-            testable_groups.push_back(g_int);
-            testable_groups.push_back(g_leaf);
+            if (g_int.branch_count > 0) testable_groups.push_back(g_int);
+            if (g_leaf.branch_count > 0) testable_groups.push_back(g_leaf);
+            if (testable_groups.size() < 2) {
+                throw std::runtime_error("Contrast-FEL requires at least 2 non-empty branch groups (got " +
+                                         std::to_string(testable_groups.size()) + ").");
+            }
+            for (size_t gi = 0; gi < testable_groups.size(); ++gi) {
+                int old_id = testable_groups[gi].id;
+                testable_groups[gi].id = static_cast<int>(gi);
+                if (old_id != static_cast<int>(gi)) {
+                    for (int& ng : node_group_id) {
+                        if (ng == old_id) ng = static_cast<int>(gi);
+                    }
+                }
+            }
         }
     }
 
@@ -454,6 +495,8 @@ public:
                 bg_conv = 3.0 / mgbg.scale_factor;
             }
         }
+        group_conv_factors = group_conv;
+        bg_conv_factor = bg_conv;
 
         baseline_tree_length = 0.0;
         for (auto& grp : testable_groups) {
@@ -663,26 +706,48 @@ public:
         res.site_index = p_idx;
         res.beta.assign(K, 0.0);
 
-        // Check if invariant across observed taxa
+        // Check if invariant via tree-mapped 64-bit sense-codon bitmask intersection
+        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+        uint64_t common_mask = all_sense;
+        bool any_valid = false;
         int8_t first_state = -1;
-        bool is_invariant = true;
-        for (int8_t s : pattern.states) {
-            if (s >= 0) {
-                if (first_state == -1) {
-                    first_state = s;
-                } else if (s != first_state) {
-                    is_invariant = false;
-                    break;
-                }
+        bool all_single_same = true;
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf) continue;
+            size_t t_idx = leaf_to_taxon[node.id];
+            if (t_idx == static_cast<size_t>(-1) || t_idx >= pattern.states.size()) continue;
+            uint64_t tip_mask = 0;
+            int8_t s = pattern.states[t_idx];
+            if (s >= 0 && s < S) {
+                tip_mask = (uint64_t(1) << s);
+            } else if (t_idx < pattern.ambiguous_masks.size()) {
+                tip_mask = pattern.ambiguous_masks[t_idx] & all_sense;
+            }
+            if (tip_mask == 0 || tip_mask == all_sense) continue;
+            any_valid = true;
+            common_mask &= tip_mask;
+            if (s >= 0 && s < S) {
+                if (first_state == -1) first_state = s;
+                else if (first_state != s) all_single_same = false;
+            } else {
+                all_single_same = false;
             }
         }
+        const bool is_invariant = !any_valid || (common_mask != 0 && all_single_same && first_state >= 0);
 
         if (is_invariant) {
+            Scalar const_ll = 0.0;
+            if (any_valid && first_state >= 0 && first_state < aln.codon_frequencies_f3x4.size()) {
+                const_ll = std::log(std::max<Scalar>(aln.codon_frequencies_f3x4(first_state), 1e-300));
+            }
             res.alpha = 0.0;
             res.beta.assign(K, 0.0);
             res.beta_background = 0.0;
             res.alpha_null = 0.0;
             res.beta_null = 0.0;
+            res.log_l_alt = const_ll;
+            res.penalized_log_l_alt = const_ll;
+            res.log_l_null = const_ll;
             res.penalized_lrt = 0.0;
             res.raw_lrt = 0.0;
             res.p_value = 1.0;
@@ -814,6 +879,9 @@ public:
         std::vector<Scalar> lb_alt(alt_dim, min_rate_bound);
         std::vector<Scalar> ub_alt(alt_dim, 10000.0);
         lb_alt[0] = 0.0; ub_alt[0] = 10000.0; // alpha bound
+        if (has_background) {
+            lb_alt[1 + K] = 0.0; // align beta_bg lower bound with lb_null
+        }
 
         auto obj_alt = [&](const std::vector<Scalar>& x) -> Scalar {
             Scalar a = x[0];
@@ -850,6 +918,27 @@ public:
                 for (auto& g : grid_pts) {
                     if (g.size() < alt_dim) g.push_back(1.0);
                 }
+            }
+        } else if (K > 2) {
+            // Per-group asymmetric seeds so one elevated or constrained group is not missed
+            for (size_t g = 0; g < K; ++g) {
+                std::vector<Scalar> p_hi(alt_dim, 0.1);
+                p_hi[0] = 1.0;
+                p_hi[1 + g] = 5.0;
+                if (has_background) p_hi[1 + K] = 1.0;
+                grid_pts.push_back(std::move(p_hi));
+
+                std::vector<Scalar> p_lo(alt_dim, 3.0);
+                p_lo[0] = 1.0;
+                p_lo[1 + g] = 0.05;
+                if (has_background) p_lo[1 + K] = 1.0;
+                grid_pts.push_back(std::move(p_lo));
+
+                std::vector<Scalar> p_hi_low_a(alt_dim, 0.05);
+                p_hi_low_a[0] = 0.1;
+                p_hi_low_a[1 + g] = 5.0;
+                if (has_background) p_hi_low_a[1 + K] = 1.0;
+                grid_pts.push_back(std::move(p_hi_low_a));
             }
         }
 
@@ -1127,7 +1216,8 @@ public:
                 ContrastSubEvent ev;
                 ev.node_id = node_id;
                 ev.branch_name = node.name;
-                ev.branch_length = (conversion_factor > 0.0) ? (node.branch_length / conversion_factor) : node.branch_length;
+                const Scalar node_conv = branch_conv_factor(node_id);
+                ev.branch_length = (node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length;
                 ev.parent_codon_idx = parent_c;
                 ev.child_codon_idx = child_c;
                 ev.parent_codon = code.sense_codons[parent_c];
@@ -1227,15 +1317,7 @@ public:
             .enable_chart = true
         });
 
-        std::vector<size_t> leaf_to_taxon(tree.num_nodes(), static_cast<size_t>(-1));
-        for (const auto& node : tree.nodes) {
-            if (node.is_leaf) {
-                auto it = aln.taxon_to_index.find(node.name);
-                if (it != aln.taxon_to_index.end()) {
-                    leaf_to_taxon[node.id] = it->second;
-                }
-            }
-        }
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
         const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
         const int S = gcode.num_sense_codons;

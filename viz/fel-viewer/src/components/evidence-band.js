@@ -128,6 +128,11 @@ export class EvidenceBand {
   drawBackground(ctx, frame, track) {
     this.colors = track.colors ?? PALETTE;
     [this.yMin, this.yMax] = this.domain(track.rows, track);
+    if (!Number.isFinite(this.yMin) || !Number.isFinite(this.yMax) || this.yMax === this.yMin) {
+      const mid = Number.isFinite(this.yMin) ? this.yMin : 0;
+      this.yMin = mid - 1;
+      this.yMax = mid + 1;
+    }
     const { yMin, yMax } = this;
     frame.scaleY = (val) => frame.top + (1 - (val - yMin) / (yMax - yMin)) * frame.height;
     const right = frame.left + frame.width;

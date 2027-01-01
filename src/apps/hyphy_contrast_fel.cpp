@@ -89,6 +89,10 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
             continue;
         } else if (arg == "--shrinkage" && i + 1 < argc) {
             shrinkage_lambda = parse_double_full("--shrinkage", argv[++i]);
+            if (shrinkage_lambda < 0.0) {
+                std::cerr << Console::danger("Error: --shrinkage must be >= 0.\n");
+                return 1;
+            }
             continue;
         } else if (arg == "--no-shrinkage") {
             shrinkage_lambda = 0.0;
@@ -109,6 +113,12 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
         if (status == CommonArgParseStatus::Handled) continue;
         if (status == CommonArgParseStatus::Error) return 1;
 
+        if (arg == "--branches" || arg == "-b" || arg == "--branch-set" || arg == "--branch-sets" ||
+            arg == "--shrinkage" || arg == "--pvalue" || arg == "--p-value" || arg == "-p" ||
+            arg == "--qvalue" || arg == "--q-value") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
+        }
         std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
         print_usage(argv[0], invoked_as_esm || cli.use_esm);
         return 1;
@@ -116,6 +126,8 @@ static int run_contrast_fel_impl(int argc, char* argv[], bool force_esm) {
     if (branch_specs == "auto" && cli.branches != "All" && !cli.branches.empty()) {
         branch_specs = cli.branches;
     }
+    cli.pvalue_threshold = pvalue_threshold;
+    cli.branches = branch_specs;
 
     if (cli.alignment_file.empty()) {
         std::cerr << Console::danger("Error: --alignment is required.\n\n");

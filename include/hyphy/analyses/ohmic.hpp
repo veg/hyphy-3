@@ -301,11 +301,20 @@ private:
             std::vector<Scalar> p1_vec(num_patterns, 0.0);
             std::vector<Scalar> p2_vec(num_patterns, 0.0);
 
-            auto normalize_cols_underflow = [&](Mat4X& M) {
+            std::vector<std::vector<double>> D_scale(num_nodes, std::vector<double>(num_patterns, 0.0));
+            std::vector<std::vector<double>> U_scale(num_nodes, std::vector<double>(num_patterns, 0.0));
+            std::vector<double> u_bel_scale(num_patterns, 0.0);
+            std::vector<double> u_c_scale(num_patterns, 0.0);
+            std::vector<double> bridge_scale(num_patterns, 0.0);
+
+            auto normalize_cols_underflow = [&](Mat4X& M, std::vector<double>& log_scale_acc) {
                 for (size_t p = 0; p < num_patterns; ++p) {
                     const Eigen::Index ep = static_cast<Eigen::Index>(p);
                     Scalar mx = M.col(ep).maxCoeff();
-                    if (mx > 0.0 && mx < 1e-100) M.col(ep) /= mx;
+                    if (mx > 0.0 && mx < 1e-50) {
+                        M.col(ep) /= mx;
+                        log_scale_acc[p] += std::log(mx);
+                    }
                 }
             };
 
@@ -327,6 +336,7 @@ private:
                 for (int32_t nid : tree.post_order) {
                     const auto& node = tree.nodes[nid];
                     if (node.is_leaf) {
+                        std::fill(D_scale[nid].begin(), D_scale[nid].end(), 0.0);
                         if (nid != tree.root_id) {
                             P_D[nid].noalias() = P_branch[nid] * D[nid];
                         }
@@ -349,12 +359,19 @@ private:
                                 PY2_buf.noalias() = P_bridges[b_idx][1] * Y_buf;
                                 D[nid].noalias() += wb.weights[1] * PY2_buf.cwiseProduct(M_B);
                             }
-                            normalize_cols_underflow(D[nid]);
+                            for (size_t p = 0; p < num_patterns; ++p) {
+                                D_scale[nid][p] = D_scale[wb.children[0]][p] + D_scale[wb.children[1]][p] + D_scale[wb.children[2]][p];
+                            }
+                            normalize_cols_underflow(D[nid], D_scale[nid]);
                         } else {
                             D[nid].setOnes();
+                            std::fill(D_scale[nid].begin(), D_scale[nid].end(), 0.0);
                             for (int32_t cid : node.children) {
                                 D[nid].array() *= P_D[cid].array();
-                                normalize_cols_underflow(D[nid]);
+                                for (size_t p = 0; p < num_patterns; ++p) {
+                                    D_scale[nid][p] += D_scale[cid][p];
+                                }
+                                normalize_cols_underflow(D[nid], D_scale[nid]);
                             }
                         }
                         if (nid != tree.root_id) {
@@ -364,6 +381,7 @@ private:
                 }
 
                 U[tree.root_id].colwise() = gtr.pi;
+                std::fill(U_scale[tree.root_id].begin(), U_scale[tree.root_id].end(), 0.0);
 
                 std::function<void(int32_t)> dfs_bridge = [&](int32_t uid) {
                     const auto& node = tree.nodes[uid];
@@ -372,10 +390,12 @@ private:
                     Mat4X& u_bel = u_below[uid];
                     if (uid == tree.root_id) {
                         u_bel.colwise() = gtr.pi;
+                        std::fill(u_bel_scale.begin(), u_bel_scale.end(), 0.0);
                     } else {
                         u_bel.noalias() = P_branch[uid].transpose() * U[uid];
+                        u_bel_scale = U_scale[uid];
                     }
-                    normalize_cols_underflow(u_bel);
+                    normalize_cols_underflow(u_bel, u_bel_scale);
 
                     int32_t b_idx = (static_cast<size_t>(uid) < result.network.node_to_bridge_idx.size())
                         ? result.network.node_to_bridge_idx[uid] : -1;
@@ -386,6 +406,9 @@ private:
                         int32_t id_A = wb.children[0];
                         int32_t id_B = wb.children[1];
                         int32_t id_C = wb.children[2];
+                        for (size_t p = 0; p < num_patterns; ++p) {
+                            bridge_scale[p] = u_bel_scale[p] + D_scale[id_A][p] + D_scale[id_B][p] + D_scale[id_C][p];
+                        }
 
                         // 1. Optimize secondary bridge length t_{k,2}
                         if (settings.optimize_branch_lengths && wb.weights[1] > 0.0) {
@@ -410,7 +433,7 @@ private:
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
                                     Scalar lk = base_vec[p] + lk_row(static_cast<Eigen::Index>(p));
-                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    lnl += pat_weights[p] * (((lk > 1e-300) ? std::log(lk) : -690.7755) + bridge_scale[p]);
                                 }
                                 return -lnl;
                             };
@@ -442,7 +465,7 @@ private:
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
                                     Scalar lk = base_vec[p] + lk_row(static_cast<Eigen::Index>(p));
-                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    lnl += pat_weights[p] * (((lk > 1e-300) ? std::log(lk) : -690.7755) + bridge_scale[p]);
                                 }
                                 return -lnl;
                             };
@@ -472,7 +495,7 @@ private:
                                 Scalar lnl = 0.0;
                                 for (size_t p = 0; p < num_patterns; ++p) {
                                     Scalar lk = w1 * p1_vec[p] + w2 * p2_vec[p];
-                                    lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                    lnl += pat_weights[p] * (((lk > 1e-300) ? std::log(lk) : -690.7755) + bridge_scale[p]);
                                 }
                                 return -lnl;
                             };
@@ -516,7 +539,7 @@ private:
                                     Scalar lnl = 0.0;
                                     for (size_t p = 0; p < num_patterns; ++p) {
                                         Scalar lk = lk_row(static_cast<Eigen::Index>(p));
-                                        lnl += pat_weights[p] * ((lk > 1e-300) ? std::log(lk) : -690.7755);
+                                        lnl += pat_weights[p] * (((lk > 1e-300) ? std::log(lk) : -690.7755) + bridge_scale[p]);
                                     }
                                     return -lnl;
                                 };
@@ -544,9 +567,14 @@ private:
                             U[id_A].noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_B) + wb.weights[1] * Z2_buf.cwiseProduct(M_C);
                             U[id_B].noalias() = wb.weights[0] * Z1_buf.cwiseProduct(M_A) + wb.weights[1] * u_bel.cwiseProduct(PY2_buf);
                             U[id_C].noalias() = wb.weights[0] * u_bel.cwiseProduct(PY1_buf) + wb.weights[1] * Z2_buf.cwiseProduct(M_A);
-                            normalize_cols_underflow(U[id_A]);
-                            normalize_cols_underflow(U[id_B]);
-                            normalize_cols_underflow(U[id_C]);
+                            for (size_t p = 0; p < num_patterns; ++p) {
+                                U_scale[id_A][p] = u_bel_scale[p] + D_scale[id_B][p] + D_scale[id_C][p];
+                                U_scale[id_B][p] = u_bel_scale[p] + D_scale[id_A][p] + D_scale[id_C][p];
+                                U_scale[id_C][p] = u_bel_scale[p] + D_scale[id_A][p] + D_scale[id_B][p];
+                            }
+                            normalize_cols_underflow(U[id_A], U_scale[id_A]);
+                            normalize_cols_underflow(U[id_B], U_scale[id_B]);
+                            normalize_cols_underflow(U[id_C], U_scale[id_C]);
                         }
                         dfs_bridge(id_A);
                         dfs_bridge(id_B);
@@ -563,30 +591,43 @@ private:
                             PY2_buf.noalias() = P_bridges[k][1] * Y_buf;
                             D[uid].noalias() = wb.weights[0] * PY1_buf.cwiseProduct(M_C)
                                              + wb.weights[1] * PY2_buf.cwiseProduct(M_B);
-                            normalize_cols_underflow(D[uid]);
+                            for (size_t p = 0; p < num_patterns; ++p) {
+                                D_scale[uid][p] = D_scale[id_A][p] + D_scale[id_B][p] + D_scale[id_C][p];
+                            }
+                            normalize_cols_underflow(D[uid], D_scale[uid]);
                             if (uid != tree.root_id) {
                                 P_D[uid].noalias() = P_branch[uid] * D[uid];
                             }
                         }
                     } else {
                         size_t n_ch = node.children.size();
+                        std::vector<double> saved_u_bel_scale = u_bel_scale;
                         for (size_t i = 0; i < n_ch; ++i) {
                             int32_t cid = node.children[i];
                             u_c_buf = u_below[uid];
+                            u_c_scale = saved_u_bel_scale;
                             for (size_t j = 0; j < n_ch; ++j) {
                                 if (j != i) {
                                     u_c_buf.array() *= P_D[node.children[j]].array();
-                                    normalize_cols_underflow(u_c_buf);
+                                    for (size_t p = 0; p < num_patterns; ++p) {
+                                        u_c_scale[p] += D_scale[node.children[j]][p];
+                                    }
+                                    normalize_cols_underflow(u_c_buf, u_c_scale);
                                 }
                             }
-                            normalize_cols_underflow(u_c_buf);
+                            normalize_cols_underflow(u_c_buf, u_c_scale);
                             U[cid] = u_c_buf;
+                            U_scale[cid] = u_c_scale;
                             dfs_bridge(cid);
                         }
                         D[uid].setOnes();
+                        std::fill(D_scale[uid].begin(), D_scale[uid].end(), 0.0);
                         for (int32_t cid : node.children) {
                             D[uid].array() *= P_D[cid].array();
-                            normalize_cols_underflow(D[uid]);
+                            for (size_t p = 0; p < num_patterns; ++p) {
+                                D_scale[uid][p] += D_scale[cid][p];
+                            }
+                            normalize_cols_underflow(D[uid], D_scale[uid]);
                         }
                         if (uid != tree.root_id) {
                             P_D[uid].noalias() = P_branch[uid] * D[uid];
@@ -620,7 +661,7 @@ private:
         }
         size_t params_per_active = (settings.optimize_bridge_weights ? 1 : 0) + (settings.optimize_branch_lengths ? 1 : 0);
         size_t k_plus = k_single + k_active_bridges * params_per_active;
-        size_t k_ohmic = (k_plus > result.num_collapsed_polytomies) ? (k_plus - result.num_collapsed_polytomies) : 1;
+        size_t k_ohmic = k_plus;
 
         result.single_tree_aicc = compute_aicc(result.single_tree_log_l, k_single, n_obs);
         result.ohmic_aicc = compute_aicc(result.ohmic_log_l, k_ohmic, n_obs);
@@ -778,7 +819,7 @@ private:
         }
         size_t params_per_active = (settings.optimize_bridge_weights ? 1 : 0) + (settings.optimize_branch_lengths ? 1 : 0);
         size_t k_plus = k_single + k_active_bridges * params_per_active;
-        size_t k_ohmic = (k_plus > result.num_collapsed_polytomies) ? (k_plus - result.num_collapsed_polytomies) : 1;
+        size_t k_ohmic = k_plus;
 
         result.single_tree_aicc = compute_aicc(result.single_tree_log_l, k_single, n_obs);
         result.ohmic_aicc = compute_aicc(result.ohmic_log_l, k_ohmic, n_obs);

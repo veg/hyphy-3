@@ -16,6 +16,7 @@
 #include <regex>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 
@@ -322,7 +323,7 @@ public:
         }
         std::stringstream buffer;
         buffer << file.rdbuf();
-        return from_newick(buffer.str(), keep_rooted);
+        return from_newick(normalize_line_endings(buffer.str()), keep_rooted);
     }
 
     static Tree from_newick(std::string_view newick_sv, bool keep_rooted = true) {
@@ -340,10 +341,10 @@ public:
             newick.pop_back();
         }
 
-        // Clean comments [comment] outside quotes, keep model tags {Tag}, preserve characters inside quotes
+        // Clean nested comments [comment] outside quotes, keep model tags {Tag}, preserve characters inside quotes
         std::string clean;
         clean.reserve(newick.size());
-        bool in_comment = false;
+        int comment_depth = 0;
         char quote_char = '\0';
         for (size_t k = 0; k < newick.size(); ++k) {
             char c = newick[k];
@@ -358,13 +359,20 @@ public:
                 }
                 continue;
             }
-            if (in_comment) {
-                if (c == ']') in_comment = false;
+            if (comment_depth > 0) {
+                if (c == '[') {
+                    ++comment_depth;
+                } else if (c == ']') {
+                    --comment_depth;
+                }
                 continue;
             }
             if (c == '[') {
-                in_comment = true;
+                comment_depth = 1;
                 continue;
+            }
+            if (c == ']') {
+                throw std::runtime_error("Invalid Newick tree: unmatched ']' in comment");
             }
             if (c == '\'' || c == '"') {
                 quote_char = c;
@@ -374,6 +382,9 @@ public:
             if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
                 clean += c;
             }
+        }
+        if (comment_depth != 0) {
+            throw std::runtime_error("Invalid Newick tree: unclosed '[' comment");
         }
 
         // Parse Newick
@@ -455,11 +466,18 @@ public:
             Scalar length = 0.0;
             if (colon != std::string::npos) {
                 name = str.substr(0, colon);
-                try {
-                    length = std::stod(str.substr(colon + 1));
-                } catch (...) {
-                    length = 0.0;
+                std::string bl_str = str.substr(colon + 1);
+                if (bl_str.empty() || std::isspace(static_cast<unsigned char>(bl_str.front()))) {
+                    throw std::runtime_error("Invalid Newick tree: invalid branch length '" + bl_str + "'");
                 }
+                char* end = nullptr;
+                errno = 0;
+                double parsed_len = std::strtod(bl_str.c_str(), &end);
+                if (end != bl_str.c_str() + bl_str.size() || !std::isfinite(parsed_len) || parsed_len < 0.0 ||
+                    (errno == ERANGE && parsed_len != 0.0)) {
+                    throw std::runtime_error("Invalid Newick tree: invalid branch length '" + bl_str + "'");
+                }
+                length = static_cast<Scalar>(parsed_len);
             } else {
                 name = str;
             }
@@ -612,6 +630,12 @@ public:
         if (!parent_stack.empty()) {
             throw std::runtime_error("Invalid Newick tree: unbalanced parentheses");
         }
+        if (tree.nodes.empty() && !token.empty()) {
+            int32_t leaf_id = create_node();
+            tree.nodes[leaf_id].is_leaf = true;
+            process_token(leaf_id, token);
+            token.clear();
+        }
         if (tree.nodes.empty()) {
             throw std::runtime_error("Failed to parse Newick tree: empty tree");
         }
@@ -624,7 +648,9 @@ public:
         used_names.reserve(tree.nodes.size() * 2);
         for (const auto& node : tree.nodes) {
             if (node.is_leaf && !node.name.empty()) {
-                used_names.insert(node.name);
+                if (!used_names.insert(node.name).second) {
+                    throw std::runtime_error("Invalid Newick tree: duplicate leaf name '" + node.name + "'");
+                }
             }
         }
         int node_counter = 1;
@@ -894,7 +920,7 @@ public:
         if (root_pair.first.empty() || root_pair.first.find('(') == std::string::npos) {
             throw std::runtime_error("Pruning left fewer than 2 tips in the tree.");
         }
-        return Tree::from_newick(root_pair.first + ";", unroot);
+        return Tree::from_newick(root_pair.first + ";", /*keep_rooted=*/!unroot);
     }
 
     /**
@@ -953,7 +979,7 @@ public:
                     } else {
                         res = "((" + sub_A + "," + sub_B + "):" + fmt_num(t1) + "," + sub_C + ")";
                     }
-                    res += node.name;
+                    res += quote_newick_label(node.name);
                     if (include_nhx) {
                         res += "[&&NHX:wheatstone_hub=true:ohmic_support=" + fmt_num(wb.ohmic_support, 4) +
                                ":shunt_stress=" + fmt_num(wb.shunt_stress, 4) +
@@ -976,7 +1002,7 @@ public:
                 }
                 res += ")";
             }
-            res += node.name;
+            res += quote_newick_label(node.name);
             if (!node.model_tag.empty()) {
                 res += "{" + node.model_tag + "}";
             }
@@ -1212,9 +1238,12 @@ public:
         if (spec.find('\n') == std::string::npos && spec.find('\r') == std::string::npos) {
             std::ifstream ifs(spec);
             if (ifs.is_open()) {
+                std::ostringstream buf;
+                buf << ifs.rdbuf();
+                std::istringstream iss(normalize_line_endings(buf.str()));
                 std::string line;
                 bool is_fasta = false;
-                while (std::getline(ifs, line)) {
+                while (std::getline(iss, line)) {
                     std::string t = trim_ws(line);
                     if (t.empty() || t[0] == '#') continue;
                     if (t[0] == '>') {
@@ -1283,6 +1312,9 @@ public:
         if (!ifs.is_open()) {
             throw std::runtime_error("Could not open branch label file: " + filepath);
         }
+        std::ostringstream file_buf;
+        file_buf << ifs.rdbuf();
+        std::istringstream iss(normalize_line_endings(file_buf.str()));
 
         const std::unordered_set<std::string> col0_headers = {
             "taxon", "taxa", "species", "tip", "tips", "branch", "branches",
@@ -1299,7 +1331,7 @@ public:
 
         std::string raw_line;
         bool seen_first_data_row = false;
-        while (std::getline(ifs, raw_line)) {
+        while (std::getline(iss, raw_line)) {
             std::string line = trim_ws(raw_line);
             if (line.empty() || line[0] == '#') continue;
 

@@ -713,6 +713,12 @@ public:
                 branch_class[node.name] = "Unclassified";
             }
         }
+        if (test_branch_names.empty()) {
+            throw std::runtime_error(
+                "No test branches were selected for RELAX. "
+                "Specify test branches explicitly via --branches <group>."
+            );
+        }
         if (ref_branch_names.empty()) {
             throw std::runtime_error(
                 "No reference branches were selected for RELAX (either all branches matched the test branch set, "
@@ -3093,7 +3099,7 @@ public:
             if (result.is_significant) {
                 if (result.k > 1.0) {
                     result.is_intensified = true;
-                } else {
+                } else if (result.k < 1.0) {
                     result.is_relaxed = true;
                 }
             }

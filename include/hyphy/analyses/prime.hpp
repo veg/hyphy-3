@@ -953,19 +953,14 @@ public:
         size_t num_nodes = tree.num_nodes();
         bool has_bg = (num_background > 0 && num_tested > 0);
 
-        std::vector<size_t> leaf_to_taxon(num_nodes, static_cast<size_t>(-1));
-        for (size_t i = 0; i < num_nodes; ++i) {
-            if (tree.nodes[i].is_leaf) {
-                auto it = aln.taxon_to_index.find(tree.nodes[i].name);
-                if (it != aln.taxon_to_index.end()) {
-                    leaf_to_taxon[i] = it->second;
-                }
-            }
-        }
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
         PRIMESparseTemplate tpl = build_sparse_template();
         PRIMEMatrix pm;
         MG94Matrix pm_bg;
+        MG94Matrix mg_base;
+        mg_base.update(base_params, aln.pos_nuc_frequencies, aln.codon_frequencies_f3x4, code);
+        const Scalar g_conv = (mg_base.scale_factor > 1e-12) ? (3.0 / mg_base.scale_factor) : 1.0;
         Scalar cached_omega_bg = -1.0;
         std::vector<Scalar> lams(K, 0.0);
         std::vector<Matrix> P_branches(num_nodes, Matrix::Identity(S, S));
@@ -1009,10 +1004,11 @@ public:
 
             for (size_t i = 0; i < num_nodes; ++i) {
                 if (tree.nodes[i].id != tree.root_id) {
+                    const Scalar eff_t = tree.nodes[i].branch_length * g_conv;
                     if (is_test_branch[i] || !has_bg) {
-                        pm.transition_matrix_into(tree.nodes[i].branch_length, P_branches[i]);
+                        pm.transition_matrix_into(eff_t, P_branches[i]);
                     } else {
-                        pm_bg.transition_matrix_into(tree.nodes[i].branch_length, P_branches[i]);
+                        pm_bg.transition_matrix_into(eff_t, P_branches[i]);
                     }
                 }
             }
@@ -1026,7 +1022,7 @@ public:
                     const MG94Matrix& br_model = br_is_test ? static_cast<const MG94Matrix&>(pm) : pm_bg;
                     for (int r = 0; r < 3; ++r) {
                         if (wb.weights[r] > 0.0 || r == 0) {
-                            br_model.transition_matrix_into(wb.branch_lengths[r], P_bridges[k][r]);
+                            br_model.transition_matrix_into(wb.branch_lengths[r] * g_conv, P_bridges[k][r]);
                         } else {
                             P_bridges[k][r] = Matrix::Identity(S, S);
                         }
@@ -1085,15 +1081,7 @@ public:
         const auto& code = *(aln.code ? aln.code : GeneticCode::universal());
         int S = code.num_sense_codons;
 
-        std::vector<size_t> leaf_to_taxon(num_nodes, static_cast<size_t>(-1));
-        for (size_t i = 0; i < num_nodes; ++i) {
-            if (tree.nodes[i].is_leaf) {
-                auto it = aln.taxon_to_index.find(tree.nodes[i].name);
-                if (it != aln.taxon_to_index.end()) {
-                    leaf_to_taxon[i] = it->second;
-                }
-            }
-        }
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
         // First: Compute site-level FEL baseline for all patterns on the matching branch partition
         FELSettings fel_settings;
@@ -1475,7 +1463,7 @@ private:
 
             if (tree.bridges.empty()) {
                 auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
-                    const Scalar eff_t = a_safe * tree.nodes[static_cast<size_t>(cid)].branch_length;
+                    const Scalar eff_t = a_safe * fel_to_prime_scale * tree.nodes[static_cast<size_t>(cid)].branch_length;
                     if (!has_bg || is_test_branch[static_cast<size_t>(cid)]) {
                         ws.pm.apply_transition_to_vec(eff_t, v, leaf_st, ws.spec_tmp, out, 0.0);
                     } else {
@@ -1490,10 +1478,11 @@ private:
 
             for (size_t i = 0; i < num_nodes; ++i) {
                 if (tree.nodes[i].id != tree.root_id) {
+                    const Scalar eff_t = a_safe * fel_to_prime_scale * tree.nodes[i].branch_length;
                     if (is_test_branch[i] || !has_bg) {
-                        ws.pm.transition_matrix_into(a_safe * tree.nodes[i].branch_length, ws.P_branches[i]);
+                        ws.pm.transition_matrix_into(eff_t, ws.P_branches[i]);
                     } else {
-                        ws.pm_bg.transition_matrix_into(a_safe * tree.nodes[i].branch_length, ws.P_branches[i]);
+                        ws.pm_bg.transition_matrix_into(eff_t, ws.P_branches[i]);
                     }
                 }
             }
@@ -1504,7 +1493,7 @@ private:
                 const MG94Matrix& br_model = br_is_test ? static_cast<const MG94Matrix&>(ws.pm) : ws.pm_bg;
                 for (int r = 0; r < 3; ++r) {
                     if (wb.weights[r] > 0.0 || r == 0) {
-                        br_model.transition_matrix_into(a_safe * wb.branch_lengths[r], ws.P_bridges[k][r]);
+                        br_model.transition_matrix_into(a_safe * fel_to_prime_scale * wb.branch_lengths[r], ws.P_bridges[k][r]);
                     } else {
                         ws.P_bridges[k][r] = Matrix::Identity(S, S);
                     }
@@ -1538,7 +1527,7 @@ private:
         size_t alt_dim = 2 + (has_bg ? 1 : 0) + K;
         std::vector<Scalar> lb_alt(alt_dim, -10.0);
         std::vector<Scalar> ub_alt(alt_dim, 10.0);
-        lb_alt[0] = 1e-4; ub_alt[0] = 100.0;  // alpha
+        lb_alt[0] = 1e-4; ub_alt[0] = 1000.0; // alpha
         lb_alt[1] = 1e-4; ub_alt[1] = 1000.0; // beta
         if (has_bg) {
             lb_alt[2] = 1e-4; ub_alt[2] = 1000.0; // beta_bg
@@ -1559,11 +1548,11 @@ private:
         // Simplex Grid Initialization
         std::vector<std::vector<Scalar>> grid_pts;
 
-        // Point 0: The nested FEL point (lambdas = 0) mapped onto PRIME's tree branch-length scale
+        // Point 0: The nested FEL point (lambdas = 0) in FEL codon units
         std::vector<Scalar> pt_fel(alt_dim, 0.0);
-        pt_fel[0] = std::clamp(fel_res.alpha * fel_to_prime_scale, 1e-4, 100.0);
-        pt_fel[1] = std::clamp(fel_res.beta * fel_to_prime_scale, 1e-4, 1000.0);
-        if (has_bg) pt_fel[2] = std::clamp(fel_res.beta_nuisance * fel_to_prime_scale, 1e-4, 1000.0);
+        pt_fel[0] = std::clamp(fel_res.alpha, 1e-4, 1000.0);
+        pt_fel[1] = std::clamp(fel_res.beta, 1e-4, 1000.0);
+        if (has_bg) pt_fel[2] = std::clamp(fel_res.beta_nuisance, 1e-4, 1000.0);
         grid_pts.push_back(pt_fel);
 
         // Point 1: Global G-PRIME parameters
@@ -1636,7 +1625,7 @@ private:
                     size_t null_dim = alt_dim - 1;
                     std::vector<Scalar> lb_null(null_dim, -10.0);
                     std::vector<Scalar> ub_null(null_dim, 10.0);
-                    lb_null[0] = 1e-4; ub_null[0] = 100.0;
+                    lb_null[0] = 1e-4; ub_null[0] = 1000.0;
                     lb_null[1] = 1e-4; ub_null[1] = 1000.0;
                     if (has_bg) {
                         lb_null[2] = 1e-4; ub_null[2] = 1000.0;

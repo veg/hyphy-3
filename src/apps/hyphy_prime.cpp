@@ -119,6 +119,10 @@ int run_prime(int argc, char* argv[]) {
             property_file = argv[++i];
         } else if (arg == "--shrinkage" && i + 1 < argc) {
             shrinkage_lambda = parse_double_full("--shrinkage", argv[++i]);
+            if (shrinkage_lambda < 0.0) {
+                std::cerr << Console::danger("Error: --shrinkage must be >= 0.\n");
+                return 1;
+            }
         } else if (arg == "--no-shrinkage") {
             shrinkage_lambda = 0.0;
         } else if ((arg == "--prior" || arg == "--shrinkage-prior") && i + 1 < argc) {
@@ -141,6 +145,11 @@ int run_prime(int argc, char* argv[]) {
         } else if (arg == "--help" || arg == "-h") {
             print_prime_usage(argv[0]);
             return 0;
+        } else if (arg == "--property-set" || arg == "--properties" || arg == "--property-file" ||
+                   arg == "--shrinkage" || arg == "--prior" || arg == "--shrinkage-prior" ||
+                   arg == "--pvalue2" || arg == "--test-branches") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_prime_usage(argv[0]);

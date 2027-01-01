@@ -517,12 +517,16 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
             }
 
             if (res.settings.error_sink) {
-                f["error_sink"] = {
+                nlohmann::json es_json = {
                     {"type", "saturation_replacement"},
                     {"kernel", "P_sink(i,j) = pi_j / (1 - pi_i) for i != j, 0 for i == j"},
                     {"proportion", finite_or_null(fit.error_sink_weight)},
                     {"max_weight_bound", finite_or_null(res.settings.error_sink_max_weight)}
                 };
+                if (fit.has_background_distribution) {
+                    es_json["background_proportion"] = finite_or_null(fit.background_distribution.error_sink_weight);
+                }
+                f["error_sink"] = std::move(es_json);
             }
 
             if (d.syn_rates.size() > 1 && d.syn_rates.size() == d.syn_weights.size()) {
@@ -603,12 +607,16 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
         };
 
         // Statistical tests
+        const int gene_df = (res.optimal_k == 1) ? 1 : 2;
+        const std::string gene_dist = (res.optimal_k == 1)
+            ? "0.5 * chi^2_0 + 0.5 * chi^2_1"
+            : "0.5 * chi^2_0 + 0.5 * chi^2_2";
         j["statistical_tests"]["gene_level"] = {
             {"method", "Likelihood Ratio Test (LRT)"},
             {"test_statistic", "LRT"},
             {"statistic_value", finite_or_null(res.lrt)},
-            {"distribution", "0.5 * chi^2_0 + 0.5 * chi^2_2"},
-            {"degrees_of_freedom", 2},
+            {"distribution", gene_dist},
+            {"degrees_of_freedom", gene_df},
             {"null_hypothesis", "omega_k <= 1 for all k on test branches (Constrained model)"},
             {"alternative_hypothesis", "omega_k > 1 for at least one k on test branches (Unconstrained model)"},
             {"p_value", finite_or_null(res.p_value)},
@@ -622,8 +630,8 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
                 {"statistic_value", finite_or_null(res.background_lrt)},
                 {"delta_aicc", finite_or_null(res.background_delta_aicc)},
                 {"neutral_supported_by_aicc", res.background_neutral_supported},
-                {"distribution", "0.5 * chi^2_0 + 0.5 * chi^2_2"},
-                {"degrees_of_freedom", 2},
+                {"distribution", gene_dist},
+                {"degrees_of_freedom", gene_df},
                 {"null_hypothesis", "omega_k <= 1 for all k on background/comparison branches"},
                 {"alternative_hypothesis", "omega_k > 1 for at least one k on background/comparison branches"},
                 {"p_value", finite_or_null(res.background_p_value)},
@@ -767,7 +775,7 @@ nlohmann::json BUSTEDAnalyzer::to_modern_json(const BUSTEDResult& res, const Pro
             if (res.settings.error_sink) {
                 col_err_bf.push_back(s < res.site_error_bfs.size()
                     ? res.site_error_bfs[s]
-                    : std::numeric_limits<double>::quiet_NaN());
+                    : 0.0);
             }
         }
 

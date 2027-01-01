@@ -872,6 +872,7 @@ public:
         std::vector<size_t> internal_gaps_per_site(C, 0);
         for (size_t c = 0; c < C; ++c) {
             for (size_t t = 0; t < N; ++t) {
+                if (first_ungapped[t] == C) continue;
                 if (is_gap_codon(aln.sequences[t], c)) {
                     bool is_long_leading_missing = (c < first_ungapped[t] && first_ungapped[t] > 8);
                     bool is_long_trailing_missing = (c > last_ungapped[t] && (C - 1 - last_ungapped[t]) > 8);
@@ -2916,11 +2917,9 @@ public:
                     if (c + 1 < res.map_alignment.num_codons) {
                         stops++;
                     }
-                    if (settings.keep_pseudogenes || c + 1 == res.map_alignment.num_codons) {
-                        res.initial_alignment.sequences[t].raw_seq.replace(3 * c, 3, "NNN");
-                        res.map_alignment.sequences[t].raw_seq.replace(3 * c, 3, "NNN");
-                        sanitized_raw_pseudogenes = true;
-                    }
+                    res.initial_alignment.sequences[t].raw_seq.replace(3 * c, 3, "NNN");
+                    res.map_alignment.sequences[t].raw_seq.replace(3 * c, 3, "NNN");
+                    sanitized_raw_pseudogenes = true;
                 }
             }
             ent.codon_length = valid_cods;
@@ -2955,6 +2954,23 @@ public:
             res.initial_alignment.finalize(res.initial_alignment.code);
             res.map_alignment.finalize(res.map_alignment.code);
         }
+        if (res.map_alignment.num_codons == 0) {
+            throw std::runtime_error(
+                "Gate 1 (Empty Alignment Gate): Input alignment contains 0 codon columns after reading-frame preparation."
+            );
+        }
+        {
+            size_t seqs_with_sense_codon = 0;
+            for (const auto& ent : res.admission_report.entries) {
+                if (ent.codon_length >= 1) seqs_with_sense_codon++;
+            }
+            if (seqs_with_sense_codon < 3) {
+                throw std::runtime_error(
+                    "Gate 1 (Input Size Gate): Phylogenetic selection analysis requires at least 3 sequences with at least 1 valid sense codon (found " +
+                    std::to_string(seqs_with_sense_codon) + ")."
+                );
+            }
+        }
         const Alignment& cur_aln = res.map_alignment;
         res.admission_report.keep_pseudogenes = settings.keep_pseudogenes;
         res.admission_report.max_msa_expansion_ratio = settings.max_msa_expansion_ratio;
@@ -2987,11 +3003,12 @@ public:
                 size_t clean_cnt = 0;
                 for (size_t t = 0; t < cur_aln.num_taxa; ++t) {
                     bool has_st = false;
+                    const std::string& raw_check = input_aln.sequences[t].raw_seq;
                     for (size_t c = 0; c + 1 < cur_aln.num_codons; ++c) {
-                        if (3 * c + 2 >= cur_aln.sequences[t].raw_seq.size()) continue;
-                        char c1 = cur_aln.sequences[t].raw_seq[3 * c];
-                        char c2 = cur_aln.sequences[t].raw_seq[3 * c + 1];
-                        char c3 = cur_aln.sequences[t].raw_seq[3 * c + 2];
+                        if (3 * c + 2 >= raw_check.size()) continue;
+                        char c1 = raw_check[3 * c];
+                        char c2 = raw_check[3 * c + 1];
+                        char c3 = raw_check[3 * c + 2];
                         if (c1 == '-' || c2 == '-' || c3 == '-' || c1 == 'N' || c2 == 'N' || c3 == 'N') continue;
                         if (alt_gc->is_stop_triplet(c1, c2, c3)) { has_st = true; break; }
                     }
@@ -5892,7 +5909,9 @@ public:
 
         if (!use_subquadratic_gate3) {
             if (M <= 12) {
-                #pragma omp parallel for schedule(dynamic)
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel())
+                #endif
                 for (size_t a = 0; a < M; ++a) {
                     std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
                     std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
@@ -5911,7 +5930,9 @@ public:
                 std::vector<Scalar> tx_mu_id(M, 0.0), tx_var_id(M, 0.0);
                 std::vector<Scalar> tx_mu_dp(M, 0.0), tx_var_dp(M, 0.0);
 
-                #pragma omp parallel for schedule(dynamic)
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel())
+                #endif
                 for (size_t a = 0; a < M; ++a) {
                     std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
                     std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;
@@ -5949,7 +5970,9 @@ public:
                     tx_var_dp[a] = vdp / static_cast<Scalar>(K_cal - 1);
                 }
 
-                #pragma omp parallel for schedule(dynamic)
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel())
+                #endif
                 for (size_t a = 0; a < M; ++a) {
                     std::vector<Scalar> prev_M, curr_M, prev_D, curr_D;
                     std::vector<size_t> prev_id_M, curr_id_M, prev_id_D, curr_id_D;

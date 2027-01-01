@@ -5155,7 +5155,7 @@
           if (nd.compositional_regime === 'AT-Rich') return '#2563EB';
           return '#4A4945';
         } else {
-          const w = nd.empirical_omega || 0.25;
+          const w = nd.empirical_omega ?? 0.25;
           if (w > 0.80) return '#E04F16';
           if (w < 0.25) return '#18794E';
           return '#4A4945';
@@ -5345,57 +5345,85 @@
     }
 
     function parseNewickClient(nwkStr) {
-      const s = String(nwkStr || '').trim().replace(/;$/, '');
-      if (!s) return null;
-      let pos = 0;
+      const s = String(nwkStr || '');
+      if (!s.trim()) return null;
+      const END = new Set([',', '(', ')', ';']);
+      let i = 0;
       let nextId = 1;
-      function parseSub() {
-        const node = { id: nextId++, name: '', tag: '', length: 0, children: [] };
-        if (pos < s.length && s[pos] === '(') {
-          pos++;
-          while (pos < s.length) {
-            node.children.push(parseSub());
-            while (pos < s.length && /\s/.test(s[pos])) pos++;
-            if (pos < s.length && s[pos] === ',') {
-              pos++;
-            } else if (pos < s.length && s[pos] === ')') {
-              pos++;
-              break;
-            } else {
-              break;
-            }
-          }
-        }
-        while (pos < s.length && /\s/.test(s[pos])) pos++;
-        let rawLabel = '';
-        while (pos < s.length && s[pos] !== ',' && s[pos] !== ')' && s[pos] !== ':') {
-          rawLabel += s[pos++];
-        }
-        rawLabel = rawLabel.trim();
-        const tagMatch = rawLabel.match(/^(.*?)\{([^}]*)\}$/);
-        if (tagMatch) {
-          node.name = tagMatch[1].trim();
-          node.tag = tagMatch[2].trim();
-        } else {
-          node.name = rawLabel;
-        }
-        if ((node.name.startsWith("'") && node.name.endsWith("'")) ||
-            (node.name.startsWith('"') && node.name.endsWith('"'))) {
-          node.name = node.name.slice(1, -1);
-        }
-        if (pos < s.length && s[pos] === ':') {
-          pos++;
-          let lenStr = '';
-          while (pos < s.length && s[pos] !== ',' && s[pos] !== ')') {
-            lenStr += s[pos++];
-          }
-          const parsedLen = parseFloat(lenStr.trim());
-          if (!isNaN(parsedLen) && parsedLen >= 0) node.length = parsedLen;
-        }
-        return node;
+
+      function makeNode() {
+        return { id: nextId++, name: '', tag: '', length: 0, children: [] };
       }
+
+      function readLabel(node) {
+        let name = '';
+        let tag = '';
+        let lenStr = null;
+        while (i < s.length && !END.has(s[i])) {
+          const ch = s[i];
+          if (ch === "'" || ch === '"') {
+            i++;
+            while (i < s.length) {
+              if (s[i] === ch && s[i + 1] === ch) {
+                name += ch;
+                i += 2;
+              } else if (s[i] === ch) {
+                i++;
+                break;
+              } else {
+                name += s[i++];
+              }
+            }
+          } else if (ch === '{' || ch === '[') {
+            const close = s.indexOf(ch === '{' ? '}' : ']', i);
+            const end = close < 0 ? s.length : close;
+            if (ch === '{') {
+              tag = s.slice(i + 1, end).trim();
+            }
+            i = end + 1;
+          } else if (ch === ':') {
+            let j = i + 1;
+            while (j < s.length && !END.has(s[j]) && s[j] !== '{' && s[j] !== '[') j++;
+            lenStr = s.slice(i + 1, j).trim();
+            i = j;
+          } else {
+            name += ch;
+            i++;
+          }
+        }
+        node.name = name.trim();
+        node.tag = tag;
+        const parsedLen = lenStr ? Number(lenStr) : NaN;
+        if (Number.isFinite(parsedLen) && parsedLen >= 0) node.length = parsedLen;
+      }
+
       try {
-        return parseSub();
+        const top = { children: [] };
+        const stack = [top];
+        while (i < s.length) {
+          const ch = s[i];
+          if (ch === ';') break;
+          if (ch === '[') {
+            const close = s.indexOf(']', i);
+            i = close < 0 ? s.length : close + 1;
+          } else if (ch === '(') {
+            const node = makeNode();
+            stack[stack.length - 1].children.push(node);
+            stack.push(node);
+            i++;
+          } else if (ch === ')') {
+            const node = stack.length > 1 ? stack.pop() : makeNode();
+            i++;
+            readLabel(node);
+          } else if (ch === ',' || /\s/.test(ch)) {
+            i++;
+          } else {
+            const leaf = makeNode();
+            stack[stack.length - 1].children.push(leaf);
+            readLabel(leaf);
+          }
+        }
+        return top.children[0] || null;
       } catch (_) {
         return null;
       }
@@ -5823,19 +5851,31 @@
       });
     }
 
+    function isFiniteNum(v) {
+      return typeof v === 'number' && Number.isFinite(v);
+    }
+
+    function getStage3PThr() {
+      const t = stage3Data?.analysis?.p_value_threshold;
+      return (isFiniteNum(t) && t >= 0) ? t : 0.05;
+    }
+
+    function getStage3FdrThr() {
+      const t = stage3Data?.analysis?.fdr_threshold;
+      return (isFiniteNum(t) && t >= 0) ? t : 0.10;
+    }
+
     function fmtPVal(p) {
-      const v = Number(p ?? 1.0);
-      if (!Number.isFinite(v)) return '1.0000';
-      if (v <= 0) return '< 1e-15';
-      if (v < 0.0001) return v.toExponential(1);
-      return v.toFixed(4);
+      if (!isFiniteNum(p)) return '—';
+      if (p <= 0) return '< 1e-15';
+      if (p < 0.0001) return p.toExponential(1);
+      return p.toFixed(4);
     }
 
     function fmtQVal(q) {
-      const v = Number(q ?? 1.0);
-      if (!Number.isFinite(v)) return '1.000';
-      if (v < 0.001) return '< 0.001';
-      return v.toFixed(3);
+      if (!isFiniteNum(q)) return '—';
+      if (q < 0.001) return '< 0.001';
+      return q.toFixed(3);
     }
 
     function getSiteMinP(s, cladeTriggered) {
@@ -5876,12 +5916,14 @@
       const isConstrainedToggle = (String(s.exchangeability_mode || '').indexOf('Constrained Toggle') === 0);
       const minP = getSiteMinP(s, cladeTriggered);
       const minQ = getSiteMinQ(s, cladeTriggered);
-      const fdrThr = (typeof stage3Data?.analysis?.fdr_threshold === 'number' && Number.isFinite(stage3Data.analysis.fdr_threshold)) ? stage3Data.analysis.fdr_threshold : 0.10;
+      const pThr = getStage3PThr();
+      const fdrThr = getStage3FdrThr();
+      const contrastQ = s.contrast_fel_bh_q ?? minQ;
       if (cls === 'Oligo-Allelic Balancing') return 'balancing';
-      if (cls.indexOf('Diversifying') !== -1 && minP <= 0.05 && minQ <= fdrThr) return 'positive';
-      if (cladeTriggered && (s.contrast_fel_p_value <= 0.05 || cls === 'Regime-Specific Shift') && (s.contrast_fel_bh_q ?? minQ) <= fdrThr) return 'contrast';
+      if (cls.indexOf('Diversifying') !== -1 && isFiniteNum(minP) && minP <= pThr && isFiniteNum(minQ) && minQ <= fdrThr) return 'positive';
+      if (cladeTriggered && ((isFiniteNum(s.contrast_fel_p_value) && s.contrast_fel_p_value <= pThr) || cls === 'Regime-Specific Shift') && isFiniteNum(contrastQ) && contrastQ <= fdrThr) return 'contrast';
       if (isBal) return 'balancing';
-      if (!isConstrainedToggle && s.key_property_driver && s.key_property_driver.length > 0 && (s.exchangeability_p_value ?? 1.0) <= 0.05 && (s.exchangeability_bh_q ?? 1.0) <= fdrThr) return 'prime';
+      if (!isConstrainedToggle && s.key_property_driver && s.key_property_driver.length > 0 && isFiniteNum(s.exchangeability_p_value) && s.exchangeability_p_value <= pThr && isFiniteNum(s.exchangeability_bh_q) && s.exchangeability_bh_q <= fdrThr) return 'prime';
       if (cls.indexOf('Purifying') !== -1) return 'purifying';
       if (cls === 'Invariant') return 'invariant';
       return 'neutral';
@@ -5908,7 +5950,9 @@
       const wWeights = gw.omega_weights || [0, 0, 0];
       const w3 = Number(wClasses[2] ?? 1.0).toFixed(2);
       const p3 = (Number(wWeights[2] ?? 0) * 100).toFixed(1);
-      const bpStr = (gw.p_value < 0.0001) ? '< 1e-4' : Number(gw.p_value ?? 1).toFixed(4);
+      const bpStr = isFiniteNum(gw.p_value)
+        ? (gw.p_value < 0.0001 ? '< 1e-4' : gw.p_value.toFixed(4))
+        : '—';
       document.getElementById('s3StatGeneWideSub').textContent =
         `p = ${bpStr} • ω₃ = ${w3} (${p3}%)`;
 
@@ -6036,6 +6080,8 @@
       const islands = stage3Data.synonymous_constraint_islands || [];
       const pairs = stage3Data.coevolution_pairs || [];
       const cladeTriggered = !!(stage3Data.clade_macro_regime && stage3Data.clade_macro_regime.triggered);
+      const pThr = getStage3PThr();
+      const fdrThr = getStage3FdrThr();
       const C = Math.max(1, sites.length);
 
       const W = 980;
@@ -6076,7 +6122,7 @@
           const midX = 0.5 * (x1 + x2);
           const span = Math.abs(x2 - x1);
           const peakY = (arcTop + arcH) - Math.min(arcH - 12, Math.max(14, span * 0.18));
-          const isHigh = (cp.bh_q_value <= 0.10);
+          const isHigh = isFiniteNum(cp.bh_q_value) && cp.bh_q_value <= fdrThr;
           const col = isHigh ? '#E04F16' : '#7C3AED';
           svg += `<path d="M ${x1} ${arcTop + arcH} Q ${midX} ${peakY} ${x2} ${arcTop + arcH}" fill="none" stroke="${col}" stroke-width="${isHigh ? 2.2 : 1.5}" stroke-opacity="0.75" style="cursor:pointer;" onclick="openStage3PairDrawer(${idx})">`;
           svg += `<title>Epistatic Pair: Codon ${cp.site_i} ↔ Codon ${cp.site_j} (r = ${Number(cp.cosine_similarity ?? 0).toFixed(2)}, p = ${fmtPVal(cp.p_value)}, BH q = ${fmtQVal(cp.bh_q_value)})</title></path>`;
@@ -6097,7 +6143,7 @@
         const x2 = xCodon(d.end_codon) + (0.45 * (W - padL - padR) / C);
         const w = Math.max(2, x2 - x1);
         svg += `<rect x="${x1}" y="${domY}" width="${w}" height="${domH}" fill="${domColor(d.domain_type)}" opacity="0.82">`;
-        svg += `<title>Spatial Domain (${d.domain_type}): Codons ${d.start_codon}–${d.end_codon}, mean ω = ${Number(d.mean_omega ?? 0).toFixed(2)}</title></rect>`;
+        svg += `<title>Spatial Domain (${escapeHtml(d.domain_type)}): Codons ${d.start_codon}–${d.end_codon}, mean ω = ${Number(d.mean_omega ?? 0).toFixed(2)}</title></rect>`;
       });
 
       // Synonymous Constraint Islands overlay on bottom edge of domain bar
@@ -6117,10 +6163,10 @@
       }
       svg += `<text x="16" y="${0.5 * (plotTop + plotBot)}" text-anchor="middle" transform="rotate(-90 16 ${0.5 * (plotTop + plotBot)})" font-family="JetBrains Mono" font-size="11" fill="#5A5955">-log10(p)</text>`;
 
-      // p = 0.05 reference line (-log10(0.05) = 1.301)
-      const yThresh = yNlp(1.30103);
+      // p threshold reference line
+      const yThresh = yNlp(-Math.log10(pThr > 0 ? pThr : 1e-12));
       svg += `<line x1="${padL}" y1="${yThresh}" x2="${W - padR}" y2="${yThresh}" stroke="#E04F16" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.7" />`;
-      svg += `<text x="${W - padR - 6}" y="${yThresh - 5}" text-anchor="end" font-family="JetBrains Mono" font-size="10.5" fill="#E04F16">p = 0.05</text>`;
+      svg += `<text x="${W - padR - 6}" y="${yThresh - 5}" text-anchor="end" font-family="JetBrains Mono" font-size="10.5" fill="#E04F16">p = ${pThr}</text>`;
 
       // 4. Codon Markers (Background neutral/purifying dots first, then foreground lollipops)
       const fgSites = [];
@@ -6134,10 +6180,10 @@
           fgSites.push({ s, role, nlp, cx, cy });
         } else if (role === 'purifying') {
           svg += `<circle cx="${cx}" cy="${cy}" r="3.2" fill="#18794E" fill-opacity="0.65" style="cursor:pointer;" onclick="openStage3SiteDrawer(${s.site})">`;
-          svg += `<title>Codon ${s.site} (${s.classification}): α=${Number(s.alpha || 0).toFixed(2)}, β=${Number(s.beta_pervasive || 0).toFixed(2)}, p=${fmtPVal(getSiteMinP(s, cladeTriggered))}</title></circle>`;
+          svg += `<title>Codon ${s.site} (${escapeHtml(s.classification)}): α=${Number(s.alpha ?? 0).toFixed(2)}, β=${Number(s.beta_pervasive ?? 0).toFixed(2)}, p=${fmtPVal(getSiteMinP(s, cladeTriggered))}</title></circle>`;
         } else {
           svg += `<circle cx="${cx}" cy="${cy}" r="2.2" fill="#CBD5E1" fill-opacity="0.65" style="cursor:pointer;" onclick="openStage3SiteDrawer(${s.site})">`;
-          svg += `<title>Codon ${s.site} (${s.classification})</title></circle>`;
+          svg += `<title>Codon ${s.site} (${escapeHtml(s.classification)})</title></circle>`;
         }
       });
 
@@ -6151,7 +6197,7 @@
         if (fgSites.length <= 28 || item.nlp >= 2.2) {
           svg += `<text x="${cx}" y="${Math.max(plotTop + 11, cy - 8)}" text-anchor="middle" font-family="JetBrains Mono" font-size="10.5" font-weight="700" fill="${col}">${s.site}</text>`;
         }
-        svg += `<title>Codon ${s.site} — ${s.classification}${s.key_property_driver ? ' (' + s.key_property_driver + ')' : ''}: p = ${fmtPVal(getSiteMinP(s, cladeTriggered))}, q = ${fmtQVal(getSiteMinQ(s, cladeTriggered))} (Click for Codon-Substitution Tree)</title>`;
+        svg += `<title>Codon ${s.site} — ${escapeHtml(s.classification)}${s.key_property_driver ? ' (' + escapeHtml(s.key_property_driver) + ')' : ''}: p = ${fmtPVal(getSiteMinP(s, cladeTriggered))}, q = ${fmtQVal(getSiteMinQ(s, cladeTriggered))} (Click for Codon-Substitution Tree)</title>`;
         svg += `</g>`;
       });
 
@@ -6182,6 +6228,7 @@
       const branches = stage3Data.branch_profiles || [];
       const pairs = stage3Data.coevolution_pairs || [];
       const cladeTriggered = !!(stage3Data.clade_macro_regime && stage3Data.clade_macro_regime.triggered);
+      const pThr = getStage3PThr();
 
       const rows = [];
 
@@ -6204,8 +6251,8 @@
               `q = ${fmtQVal(s.toggle_bh_q)}`
             ]
           : [
-              `α = ${Number(s.alpha || 0).toFixed(2)}`,
-              `β+ = ${Number(s.beta_plus || s.beta_pervasive || 0).toFixed(2)}`,
+              `α = ${Number(s.alpha ?? 0).toFixed(2)}`,
+              `β+ = ${Number(s.beta_plus ?? s.beta_pervasive ?? 0).toFixed(2)}`,
               `p = ${fmtPVal(pVal)}`,
               `q = ${fmtQVal(qVal)}`
             ];
@@ -6238,21 +6285,21 @@
 
       // 2. Adaptive or LoF Branches
       branches.forEach((bp, bIdx) => {
-        const isEpi = (bp.absrel_p_value <= 0.05);
+        const isEpi = isFiniteNum(bp.absrel_p_value) && bp.absrel_p_value <= pThr;
         const isLof = !!bp.lof_flagged;
         if (!isEpi && !isLof) return;
         const badgeCls = isLof ? 'quarantined' : 'rescued';
         const badgeTxt = isLof ? 'LoF Erosion' : 'Branch Burst';
         const subParts = [
-          `ω+ = ${Number(bp.omega_plus || 1).toFixed(2)} (${(Number(bp.weight_plus || 0) * 100).toFixed(1)}%)`,
+          `ω+ = ${Number(bp.omega_plus ?? 1).toFixed(2)} (${(Number(bp.weight_plus ?? 0) * 100).toFixed(1)}%)`,
           `aBSREL p = ${fmtPVal(bp.absrel_p_value)}`,
-          `RELAX K = ${Number(bp.relax_k || 1).toFixed(2)}`,
-          `${bp.episodic_site_count || 0} Burst Sites`
+          `RELAX K = ${Number(bp.relax_k ?? 1).toFixed(2)}`,
+          `${bp.episodic_site_count ?? 0} Burst Sites`
         ];
         if (bp.core_invaded_sites) subParts.push(`Core Sites: ${bp.core_invaded_sites}`);
 
         rows.push({
-          sortP: Math.min(bp.absrel_p_value ?? 1.0, bp.lof_p_value ?? 1.0),
+          sortP: Math.min(isFiniteNum(bp.absrel_p_value) ? bp.absrel_p_value : 1.0, isFiniteNum(bp.lof_p_value) ? bp.lof_p_value : 1.0),
           html: `
             <div class="seq-row no-checkbox" onclick="openStage3BranchDrawer(${bIdx})">
               <div>
@@ -6308,6 +6355,7 @@
       if (!stage3Data) return;
       const branches = stage3Data.branch_profiles || [];
       const treeNodes = stage3Data.tree_nodes || [];
+      const pThr = getStage3PThr();
       const wrap = document.getElementById('s3LineageTreeWrap');
       const container = document.getElementById('s3LineagesContainer');
 
@@ -6366,7 +6414,7 @@
           const y = yMap.get(nd.node_id) || 20;
           const bInfo = bpByName.get(nd.name);
           const bp = bInfo ? bInfo.bp : null;
-          const isEpi = bp && bp.absrel_p_value <= 0.05;
+          const isEpi = bp && isFiniteNum(bp.absrel_p_value) && bp.absrel_p_value <= pThr;
           const isLof = bp && bp.lof_flagged;
           const isFg = bp && bp.macro_regime && bp.macro_regime.indexOf('Reference') === -1 && bp.macro_regime.indexOf('Homogeneous') === -1;
           const stroke = isLof ? '#DC2626' : (isEpi ? '#E04F16' : (isFg ? '#2563EB' : '#64748B'));
@@ -6381,7 +6429,7 @@
           if (nd.is_leaf) {
             const clickAttr = bInfo ? `style="cursor:pointer;" onclick="openStage3BranchDrawer(${bInfo.idx})"` : '';
             svg += `<circle cx="${x}" cy="${y}" r="3.5" fill="${stroke}" ${clickAttr} />`;
-            const kTag = bp ? ` (K=${Number(bp.relax_k || 1).toFixed(2)})` : '';
+            const kTag = bp ? ` (K=${Number(bp.relax_k ?? 1).toFixed(2)})` : '';
             svg += `<text x="${x + 8}" y="${y + 4}" font-family="JetBrains Mono" font-size="11.5" font-weight="${(isEpi || isLof) ? '700' : '500'}" fill="${(isEpi || isLof) ? stroke : '#141413'}" ${clickAttr}>${escapeHtml(nd.name)}${escapeHtml(kTag)}</text>`;
           }
         });
@@ -6391,7 +6439,7 @@
 
       if (container) {
         container.innerHTML = branches.map((bp, idx) => {
-          const isEpi = bp.absrel_p_value <= 0.05;
+          const isEpi = isFiniteNum(bp.absrel_p_value) && bp.absrel_p_value <= pThr;
           const isLof = !!bp.lof_flagged;
           const badgeCls = isLof ? 'quarantined' : (isEpi ? 'rescued' : 'admitted');
           const badgeTxt = isLof ? 'LoF Erosion' : (isEpi ? 'Episodic Burst' : (bp.relax_call || 'Baseline'));
@@ -6399,14 +6447,14 @@
             <div class="seq-row no-checkbox" onclick="openStage3BranchDrawer(${idx})">
               <div>
                 <div class="seq-name">${escapeHtml(bp.branch_name)}</div>
-                <div class="seq-meta">${bp.is_leaf ? 'Leaf Taxon' : 'Internal Node'} • ${Number(bp.branch_length_subs || 0).toFixed(4)} subs/site</div>
+                <div class="seq-meta">${bp.is_leaf ? 'Leaf Taxon' : 'Internal Node'} • ${Number(bp.branch_length_subs ?? 0).toFixed(4)} subs/site</div>
               </div>
               <div>
                 <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
               </div>
               <div class="seq-reason-col">
-                <div class="reason-title">Regime: ${escapeHtml(bp.macro_regime || 'Baseline')} • RELAX K = ${Number(bp.relax_k || 1).toFixed(2)}</div>
-                <div class="reason-sub">aBSREL p = ${Number(bp.absrel_p_value || 1).toFixed(4)} • ω+ = ${Number(bp.omega_plus || 1).toFixed(2)} • ${bp.episodic_site_count || 0} Burst Sites</div>
+                <div class="reason-title">Regime: ${escapeHtml(bp.macro_regime || 'Baseline')} • RELAX K = ${Number(bp.relax_k ?? 1).toFixed(2)}</div>
+                <div class="reason-sub">aBSREL p = ${fmtPVal(bp.absrel_p_value)} • ω+ = ${Number(bp.omega_plus ?? 1).toFixed(2)} • ${bp.episodic_site_count ?? 0} Burst Sites</div>
               </div>
               <div class="row-chevron">→</div>
             </div>`;
@@ -6449,7 +6497,7 @@
         const showDriver = s.key_property_driver && String(s.exchangeability_mode || '').indexOf('Constrained Toggle') !== 0;
         const reasonSub = (role === 'balancing')
           ? `Active: ${escapeHtml(s.toggle_active_set || '—')} (K=${s.toggle_n_aa || 0}) • ω_in = ${s.toggle_omega_in != null ? Number(s.toggle_omega_in).toFixed(2) : '—'} • ω_out = ${s.toggle_omega_out != null ? Number(s.toggle_omega_out).toFixed(3) : '—'} • p_joint = ${fmtPVal(s.toggle_p_joint)}`
-          : `α = ${Number(s.alpha || 0).toFixed(2)} • β = ${Number(s.beta_pervasive || 0).toFixed(2)} • β+ = ${Number(s.beta_plus || 0).toFixed(2)} • Min p = ${minP < 0.0001 ? minP.toExponential(1) : minP.toFixed(4)}`;
+          : `α = ${Number(s.alpha ?? 0).toFixed(2)} • β = ${Number(s.beta_pervasive ?? 0).toFixed(2)} • β+ = ${Number(s.beta_plus ?? 0).toFixed(2)} • Min p = ${minP < 0.0001 ? minP.toExponential(1) : minP.toFixed(4)}`;
         return `
           <div class="seq-row no-checkbox" onclick="openStage3SiteDrawer(${s.site})">
             <div>
@@ -6654,8 +6702,9 @@
       document.getElementById('s3DrawerExplanation').textContent = notes.join(' ');
 
       const chips = [];
+      const pThr = getStage3PThr();
       if (cladeTriggered) {
-        chips.push(`<span class="hero-chip ${s.contrast_fel_p_value <= 0.05 ? 'warn' : ''}">Contrast-FEL p = ${fmtPVal(s.contrast_fel_p_value)}</span>`);
+        chips.push(`<span class="hero-chip ${isFiniteNum(s.contrast_fel_p_value) && s.contrast_fel_p_value <= pThr ? 'warn' : ''}">Contrast-FEL p = ${fmtPVal(s.contrast_fel_p_value)}</span>`);
       }
       if (s.cpg_hypermutable_context) {
         chips.push(`<span class="hero-chip warn">CpG Dinucleotide Hotspot</span>`);
@@ -6785,7 +6834,8 @@
       document.getElementById('s3NextCodonBtn').style.display = 'none';
       document.getElementById('s3DrawerAaSection').style.display = 'none';
 
-      const isEpi = bp.absrel_p_value <= 0.05;
+      const pThr = getStage3PThr();
+      const isEpi = isFiniteNum(bp.absrel_p_value) && bp.absrel_p_value <= pThr;
       const isLof = !!bp.lof_flagged;
       const badgeEl = document.getElementById('s3DrawerBadge');
       badgeEl.className = 'badge ' + (isLof ? 'quarantined' : (isEpi ? 'rescued' : 'admitted'));
@@ -6812,18 +6862,18 @@
           </div>
           <div class="drawer-stat-cell">
             <div class="drawer-stat-lbl">RELAX K</div>
-            <div class="drawer-stat-val">${Number(bp.relax_k || 1).toFixed(2)}</div>
-            <div class="drawer-stat-sub">p = ${Number(bp.relax_p_value || 1).toFixed(3)}</div>
+            <div class="drawer-stat-val">${Number(bp.relax_k ?? 1).toFixed(2)}</div>
+            <div class="drawer-stat-sub">p = ${isFiniteNum(bp.relax_p_value) ? bp.relax_p_value.toFixed(3) : '—'}</div>
           </div>
           <div class="drawer-stat-cell">
-            <div class="drawer-stat-lbl">Episodic ω+ (${(Number(bp.weight_plus || 0) * 100).toFixed(1)}%)</div>
-            <div class="drawer-stat-val">${Number(bp.omega_plus || 1).toFixed(2)}</div>
+            <div class="drawer-stat-lbl">Episodic ω+ (${(Number(bp.weight_plus ?? 0) * 100).toFixed(1)}%)</div>
+            <div class="drawer-stat-val">${Number(bp.omega_plus ?? 1).toFixed(2)}</div>
             <div class="drawer-stat-sub">aBSREL p = ${fmtPVal(bp.absrel_p_value)}</div>
           </div>
           <div class="drawer-stat-cell">
             <div class="drawer-stat-lbl">Burst Sites</div>
-            <div class="drawer-stat-val">${bp.episodic_site_count || 0}</div>
-            <div class="drawer-stat-sub">EBF ≥ 10 • LRT ${Number(bp.absrel_lrt || 0).toFixed(1)}</div>
+            <div class="drawer-stat-val">${bp.episodic_site_count ?? 0}</div>
+            <div class="drawer-stat-sub">EBF ≥ 10 • LRT ${Number(bp.absrel_lrt ?? 0).toFixed(1)}</div>
           </div>`;
       }
 
@@ -6971,10 +7021,11 @@
       if (!stage3Data || !stage3Data.branch_profiles || !stage3Data.branch_profiles.length) return;
       setStage3Tab('lineages');
       const bps = stage3Data.branch_profiles;
+      const pThr = getStage3PThr();
       let bestIdx = 0;
       let bestScore = -1;
       bps.forEach((b, idx) => {
-        const score = (b.lof_flagged ? 1000 : 0) + Number(b.lof_bayes_factor || 0) + (b.absrel_p_value <= 0.05 ? 500 : 0);
+        const score = (b.lof_flagged ? 1000 : 0) + Number(b.lof_bayes_factor ?? 0) + (isFiniteNum(b.absrel_p_value) && b.absrel_p_value <= pThr ? 500 : 0);
         if (score > bestScore) {
           bestScore = score;
           bestIdx = idx;

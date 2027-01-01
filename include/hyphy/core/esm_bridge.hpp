@@ -202,17 +202,17 @@ inline uint64_t det_seq_hash(const std::vector<std::vector<int64_t>>& enc_codons
     return blake2b_64_le(bytes.data(), bytes.size());
 }
 
-inline const std::array<std::string, 61>& tcag_sense_codons() {
-    static const std::array<std::string, 61> cods = []() {
+inline constexpr int64_t TCAG_GAP_INDEX = 64;
+
+inline const std::array<std::string, 64>& tcag_all_codons() {
+    static const std::array<std::string, 64> cods = []() {
         static constexpr char TCAG[4] = {'T', 'C', 'A', 'G'};
-        std::array<std::string, 61> out;
+        std::array<std::string, 64> out;
         size_t idx = 0;
         for (int a = 0; a < 4; ++a) {
             for (int b = 0; b < 4; ++b) {
                 for (int c = 0; c < 4; ++c) {
-                    std::string s{TCAG[a], TCAG[b], TCAG[c]};
-                    if (s == "TAA" || s == "TAG" || s == "TGA") continue;
-                    out[idx++] = std::move(s);
+                    out[idx++] = std::string{TCAG[a], TCAG[b], TCAG[c]};
                 }
             }
         }
@@ -222,11 +222,11 @@ inline const std::array<std::string, 61>& tcag_sense_codons() {
 }
 
 inline std::vector<int64_t> build_gcode_to_tcag61_map(const GeneticCode& gcode) {
-    const auto& tcag = tcag_sense_codons();
+    const auto& tcag = tcag_all_codons();
     std::unordered_map<std::string, int64_t> lut;
-    lut.reserve(61);
-    for (int64_t i = 0; i < 61; ++i) lut[tcag[static_cast<size_t>(i)]] = i;
-    std::vector<int64_t> m(static_cast<size_t>(gcode.num_sense_codons), 61);
+    lut.reserve(64);
+    for (int64_t i = 0; i < 64; ++i) lut[tcag[static_cast<size_t>(i)]] = i;
+    std::vector<int64_t> m(static_cast<size_t>(gcode.num_sense_codons), TCAG_GAP_INDEX);
     for (int s = 0; s < gcode.num_sense_codons; ++s) {
         auto it = lut.find(gcode.sense_codons[static_cast<size_t>(s)]);
         if (it != lut.end()) m[static_cast<size_t>(s)] = it->second;
@@ -235,8 +235,8 @@ inline std::vector<int64_t> build_gcode_to_tcag61_map(const GeneticCode& gcode) 
 }
 
 /**
- * Encode Alignment codons as [L][N] matrix of int64_t TCAG sense indices (0..60),
- * mapping stops/gaps/ambiguous codons to 61 to match hyphaeon_gen.primitives._det_seq_hash.
+ * Encode Alignment codons as [L][N] matrix of int64_t TCAG triplet indices (0..63),
+ * mapping gaps/ambiguous/non-sense codons to 64 (TCAG_GAP_INDEX).
  */
 inline std::vector<std::vector<int64_t>> encode_alignment_tcag_codons(
     const Alignment& aln,
@@ -246,7 +246,7 @@ inline std::vector<std::vector<int64_t>> encode_alignment_tcag_codons(
     const size_t N = aln.sequences.size();
     const auto g2t = build_gcode_to_tcag61_map(gcode);
     const int S = gcode.num_sense_codons;
-    std::vector<std::vector<int64_t>> enc(L, std::vector<int64_t>(N, 61));
+    std::vector<std::vector<int64_t>> enc(L, std::vector<int64_t>(N, TCAG_GAP_INDEX));
     for (size_t t = 0; t < N; ++t) {
         const auto& cods = aln.sequences[t].codons;
         const size_t nc = std::min(L, cods.size());
@@ -338,7 +338,7 @@ inline std::vector<size_t> select_k_dispersed_medoids(
     for (size_t t = 0; t < N; ++t) {
         size_t gaps = 0;
         for (size_t i = 0; i < L; ++i) {
-            if (enc_codons_LxN_tcag[i][t] >= 61) ++gaps;
+            if (enc_codons_LxN_tcag[i][t] >= TCAG_GAP_INDEX) ++gaps;
         }
         double gf = (L > 0) ? static_cast<double>(gaps) / static_cast<double>(L) : 0.0;
         if (gf <= 0.15) eligible.push_back(t);
@@ -961,7 +961,7 @@ public:
                     for (size_t b = a + 1; b < N; ++b) {
                         size_t diff = 0, cnt = 0;
                         for (size_t i = 0; i < L; ++i) {
-                            if (enc_tcag[i][a] < 61 && enc_tcag[i][b] < 61) {
+                            if (enc_tcag[i][a] < hyphaeon_sel::TCAG_GAP_INDEX && enc_tcag[i][b] < hyphaeon_sel::TCAG_GAP_INDEX) {
                                 ++cnt;
                                 if (enc_tcag[i][a] != enc_tcag[i][b]) ++diff;
                             }
@@ -975,7 +975,7 @@ public:
             auto medoids = hyphaeon_sel::select_k_dispersed_medoids(dmat, enc_tcag, 4);
             const size_t K = medoids.size();
             Eigen::MatrixXd sub_d = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(K), static_cast<Eigen::Index>(K));
-            std::vector<std::vector<int64_t>> sub_enc(L, std::vector<int64_t>(K, 61));
+            std::vector<std::vector<int64_t>> sub_enc(L, std::vector<int64_t>(K, hyphaeon_sel::TCAG_GAP_INDEX));
             std::vector<std::vector<uint8_t>> sub_mask(L, std::vector<uint8_t>(K, 0));
             for (size_t a = 0; a < K; ++a) {
                 for (size_t b = 0; b < K; ++b) {
@@ -984,7 +984,7 @@ public:
                 }
                 for (size_t i = 0; i < L; ++i) {
                     sub_enc[i][a] = enc_tcag[i][medoids[a]];
-                    sub_mask[i][a] = (sub_enc[i][a] < 61) ? 1 : 0;
+                    sub_mask[i][a] = (sub_enc[i][a] < hyphaeon_sel::TCAG_GAP_INDEX) ? 1 : 0;
                 }
             }
             auto site_w = hyphaeon_sel::compute_site_acl_tree_weights(sub_d, sub_mask, 0.02, &sub_enc);

@@ -85,7 +85,9 @@ inline Scalar regularized_gamma_q(Scalar a, Scalar z) {
  * Fast exact paths for df = 1 (erfc) and df = 2 (exp), general incomplete gamma otherwise.
  */
 inline Scalar chi2_p_value(Scalar chi2, Scalar df = 1.0) {
-    if (!std::isfinite(chi2) || !std::isfinite(df) || chi2 <= 0.0 || df <= 0.0) return 1.0;
+    if (!std::isfinite(df) || df <= 0.0) return 1.0;
+    if (std::isnan(chi2) || chi2 <= 0.0) return 1.0;
+    if (std::isinf(chi2)) return 0.0;
     if (df == 1.0) {
         return std::clamp(std::erfc(std::sqrt(chi2 / 2.0)), 0.0, 1.0);
     }
@@ -101,7 +103,9 @@ inline Scalar chi2_p_value(Scalar chi2, Scalar df = 1.0) {
  * Default weights correspond to MEME's mixture: (1/3)*chi2_0 + 0.30*chi2_1 + 0.3667*chi2_2.
  */
 inline Scalar mixture_chi2_p_value(Scalar lrt, Scalar w1, Scalar w2) {
-    if (!std::isfinite(lrt) || !std::isfinite(w1) || !std::isfinite(w2) || lrt <= 0.0) return 1.0;
+    if (!std::isfinite(w1) || !std::isfinite(w2)) return 1.0;
+    if (std::isnan(lrt) || lrt <= 0.0) return 1.0;
+    if (std::isinf(lrt)) return 0.0;
     Scalar p1 = std::erfc(std::sqrt(lrt / 2.0));
     Scalar p2 = std::exp(-lrt / 2.0);
     Scalar val = w1 * p1 + w2 * p2;
@@ -126,20 +130,27 @@ inline Scalar compute_aicc(Scalar log_l, size_t k_params, size_t n_obs) {
 
 /**
  * Benjamini-Hochberg False Discovery Rate (FDR) step-up q-values.
+ * Excludes NaN entries from hypothesis multiplicity m and preserves NaN at untested indices.
  * Preserves input ordering and guarantees monotonicity in sorted p-value rank.
  */
 inline std::vector<Scalar> benjamini_hochberg_fdr(const std::vector<Scalar>& p_values) {
-    size_t m = p_values.size();
-    std::vector<Scalar> q_values(m, 1.0);
+    size_t n = p_values.size();
+    std::vector<Scalar> q_values(n, std::numeric_limits<Scalar>::quiet_NaN());
+    if (n == 0) return q_values;
+
+    std::vector<size_t> order;
+    order.reserve(n);
+    std::vector<Scalar> clean_p(n, std::numeric_limits<Scalar>::quiet_NaN());
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(p_values[i])) continue;
+        clean_p[i] = std::isfinite(p_values[i])
+            ? std::clamp(p_values[i], Scalar(0.0), Scalar(1.0))
+            : (p_values[i] < 0.0 ? Scalar(0.0) : Scalar(1.0));
+        order.push_back(i);
+    }
+    const size_t m = order.size();
     if (m == 0) return q_values;
 
-    std::vector<Scalar> clean_p(m);
-    for (size_t i = 0; i < m; ++i) {
-        clean_p[i] = std::isfinite(p_values[i]) ? std::clamp(p_values[i], Scalar(0.0), Scalar(1.0)) : Scalar(1.0);
-    }
-
-    std::vector<size_t> order(m);
-    std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return clean_p[a] < clean_p[b];
     });
@@ -148,7 +159,7 @@ inline std::vector<Scalar> benjamini_hochberg_fdr(const std::vector<Scalar>& p_v
     for (int rank = static_cast<int>(m) - 1; rank >= 0; --rank) {
         size_t idx = order[rank];
         Scalar q = (clean_p[idx] * static_cast<Scalar>(m)) / static_cast<Scalar>(rank + 1);
-        running_min_q = std::clamp(std::min(running_min_q, q), 0.0, 1.0);
+        running_min_q = std::clamp(std::min(running_min_q, q), Scalar(0.0), Scalar(1.0));
         q_values[idx] = running_min_q;
     }
     return q_values;
@@ -156,20 +167,27 @@ inline std::vector<Scalar> benjamini_hochberg_fdr(const std::vector<Scalar>& p_v
 
 /**
  * Holm-Bonferroni step-down family-wise error rate (FWER) adjusted p-values.
+ * Excludes NaN entries from hypothesis multiplicity m and preserves NaN at untested indices.
  * Preserves input ordering and guarantees monotonicity in sorted p-value rank.
  */
 inline std::vector<Scalar> holm_bonferroni(const std::vector<Scalar>& p_values) {
-    size_t m = p_values.size();
-    std::vector<Scalar> adj_p(m, 1.0);
+    size_t n = p_values.size();
+    std::vector<Scalar> adj_p(n, std::numeric_limits<Scalar>::quiet_NaN());
+    if (n == 0) return adj_p;
+
+    std::vector<size_t> order;
+    order.reserve(n);
+    std::vector<Scalar> clean_p(n, std::numeric_limits<Scalar>::quiet_NaN());
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(p_values[i])) continue;
+        clean_p[i] = std::isfinite(p_values[i])
+            ? std::clamp(p_values[i], Scalar(0.0), Scalar(1.0))
+            : (p_values[i] < 0.0 ? Scalar(0.0) : Scalar(1.0));
+        order.push_back(i);
+    }
+    const size_t m = order.size();
     if (m == 0) return adj_p;
 
-    std::vector<Scalar> clean_p(m);
-    for (size_t i = 0; i < m; ++i) {
-        clean_p[i] = std::isfinite(p_values[i]) ? std::clamp(p_values[i], Scalar(0.0), Scalar(1.0)) : Scalar(1.0);
-    }
-
-    std::vector<size_t> order(m);
-    std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return clean_p[a] < clean_p[b];
     });
@@ -178,7 +196,7 @@ inline std::vector<Scalar> holm_bonferroni(const std::vector<Scalar>& p_values) 
     for (size_t rank = 0; rank < m; ++rank) {
         size_t idx = order[rank];
         Scalar p = clean_p[idx] * static_cast<Scalar>(m - rank);
-        running_max = std::clamp(std::max(running_max, p), 0.0, 1.0);
+        running_max = std::clamp(std::max(running_max, p), Scalar(0.0), Scalar(1.0));
         adj_p[idx] = running_max;
     }
     return adj_p;

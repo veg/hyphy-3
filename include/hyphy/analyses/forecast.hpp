@@ -1094,6 +1094,17 @@ public:
                 ? flux_norm.psi_bar(*global_lambdas_opt, codon_prop_diffs, max_bound)
                 : 1.0
         );
+        MG94Parameters mg_base_p;
+        mg_base_p.alpha = 1.0;
+        mg_base_p.beta = global_omega;
+        mg_base_p.theta_AC = gtr_rates.theta_AC;
+        mg_base_p.theta_AT = gtr_rates.theta_AT;
+        mg_base_p.theta_CG = gtr_rates.theta_CG;
+        mg_base_p.theta_CT = gtr_rates.theta_CT;
+        mg_base_p.theta_GT = gtr_rates.theta_GT;
+        MG94Matrix mg_base;
+        mg_base.update(mg_base_p, waln.pos_nuc_frequencies, waln.codon_frequencies_f3x4, code);
+        const Scalar g_conv = (mg_base.scale_factor > 1e-12) ? (3.0 / mg_base.scale_factor) : 1.0;
 
         std::vector<size_t> pattern_rep_site(num_patterns, 0);
         for (size_t p = 0; p < num_patterns; ++p) {
@@ -1141,7 +1152,7 @@ public:
                 exp_lam_inv.assign(num_nodes, Vector::Ones(S));
                 for (size_t i = 0; i < num_nodes; ++i) {
                     if (wtree.nodes[i].id != wtree.root_id && wtree.nodes[i].parent_id != INVALID_INDEX) {
-                        const Scalar bl = 1e-4 * std::max<Scalar>(wtree.nodes[i].branch_length, 0.0);
+                        const Scalar bl = 1e-4 * g_conv * std::max<Scalar>(wtree.nodes[i].branch_length, 0.0);
                         if (bl > 0.0) {
                             exp_lam_inv[i] = (pm_inv.eigenvalues * bl).array().exp().matrix();
                         }
@@ -1151,7 +1162,7 @@ public:
                 P_br_invariant.assign(num_nodes, Matrix::Identity(S, S));
                 for (size_t i = 0; i < num_nodes; ++i) {
                     if (wtree.nodes[i].id != wtree.root_id && wtree.nodes[i].parent_id != INVALID_INDEX) {
-                        pm_inv.transition_matrix_into(1e-4 * wtree.nodes[i].branch_length, P_br_invariant[i]);
+                        pm_inv.transition_matrix_into(1e-4 * g_conv * wtree.nodes[i].branch_length, P_br_invariant[i]);
                     }
                 }
             }
@@ -1223,7 +1234,7 @@ public:
                         if (wtree.nodes[i].id != wtree.root_id && wtree.nodes[i].parent_id != INVALID_INDEX) {
                             const Scalar bl = std::max<Scalar>(
                                 is_inv ? (1e-4 * wtree.nodes[i].branch_length) : wtree.nodes[i].branch_length, 0.0
-                            );
+                            ) * g_conv;
                             const PRIMEMatrix& br_m = (!has_bg || is_test_branch[i]) ? pm_pat : pm_bg_pat;
                             if (use_spectral) {
                                 if (bl > 0.0) {
@@ -1552,8 +1563,8 @@ public:
         out.codon_log_prob_matrix = Matrix::Zero(L, S);
         out.site_results.resize(L);
 
-        const Scalar eps_omega = std::max<Scalar>(settings.omega_prior_weight, 1e-6);
-        const Scalar eps_rate = std::max<Scalar>(settings.rate_prior_weight, 1e-6);
+        const Scalar eps_omega = std::max<Scalar>(settings.omega_prior_weight, 0.0);
+        const Scalar eps_rate = std::max<Scalar>(settings.rate_prior_weight, 0.0);
         const Scalar tau_pseudo = std::max<Scalar>(settings.ancestral_pseudocount, 1e-6);
         const Scalar eta_exp = std::max<Scalar>(settings.ancestral_exponent, 0.0);
         const Scalar h_tau = std::max<Scalar>(horizon_tau, 0.0);
@@ -1770,7 +1781,10 @@ public:
                 fsr.omnibus_p_value = psr.omnibus_p_value;
                 fsr.omnibus_q_value = (site < omnibus_q_vals.size()) ? omnibus_q_vals[site] : 1.0;
 
-                fsr.effective_omega = (beta_flux + eps_omega * global_omega_flux) / (psr.alpha + eps_omega);
+                const Scalar eff_denom = psr.alpha + eps_omega;
+                fsr.effective_omega = (eff_denom > 0.0)
+                    ? ((beta_flux + eps_omega * global_omega_flux) / eff_denom)
+                    : 0.0;
 
                 fsr.lambdas.resize(K, 0.0);
                 for (size_t k = 0; k < K && k < psr.lambdas.size(); ++k) {
@@ -3077,7 +3091,7 @@ private:
                                     pm_test, has_bg ? pm_bg : static_cast<const MG94Matrix&>(pm_test),
                                     V_sq_t, has_bg ? V_sq_b : V_sq_t,
                                     sp_t, has_bg ? sp_b : sp_t,
-                                    s_codon, has_bg, ws
+                                    s_codon * fel_to_prime_scale, has_bg, ws
                                 );
                         }
                     }
@@ -3427,9 +3441,7 @@ private:
                 }
 
                 // Stage 6B: Skeleton Empirical Bayes S-PRIME fit
-                bool used_fel_scale = false;
                 if (beta_fel <= 1e-4) {
-                    used_fel_scale = true;
                     ps.alpha = alpha_fel;
                     ps.beta = beta_fel;
                     ps.beta_bg = beta_bg_fel;
@@ -3484,7 +3496,7 @@ private:
                             pm_pr, has_bg ? mg_pr_bg : static_cast<const MG94Matrix&>(pm_pr),
                             V_sq_pr_t, has_bg ? V_sq_pr_b : V_sq_pr_t,
                             sp_pr_t, has_bg ? sp_pr_b : sp_pr_t,
-                            a_safe * s_codon, has_bg, sk_ws
+                            a_safe * s_codon * fel_to_prime_scale, has_bg, sk_ws
                         );
                     };
 
@@ -3501,7 +3513,7 @@ private:
                     const size_t ls = 2 + (has_bg ? 1 : 0);
                     const size_t alt_dim = ls + K;
                     std::vector<Scalar> lb_alt(alt_dim, -10.0), ub_alt(alt_dim, 10.0);
-                    lb_alt[0] = 1e-4; ub_alt[0] = 100.0;
+                    lb_alt[0] = 1e-4; ub_alt[0] = 1000.0;
                     lb_alt[1] = 1e-4; ub_alt[1] = 1000.0;
                     if (has_bg) {
                         lb_alt[2] = 1e-4; ub_alt[2] = 1000.0;
@@ -3509,9 +3521,9 @@ private:
 
                     std::vector<std::vector<Scalar>> grid_pts;
                     std::vector<Scalar> pt_fel(alt_dim, 0.0);
-                    pt_fel[0] = std::clamp<Scalar>(alpha_fel * fel_to_prime_scale, 1e-4, 100.0);
-                    pt_fel[1] = std::clamp<Scalar>(beta_fel * fel_to_prime_scale, 1e-4, 1000.0);
-                    if (has_bg) pt_fel[2] = std::clamp<Scalar>(beta_bg_fel * fel_to_prime_scale, 1e-4, 1000.0);
+                    pt_fel[0] = std::clamp<Scalar>(alpha_fel, 1e-4, 1000.0);
+                    pt_fel[1] = std::clamp<Scalar>(beta_fel, 1e-4, 1000.0);
+                    if (has_bg) pt_fel[2] = std::clamp<Scalar>(beta_bg_fel, 1e-4, 1000.0);
                     grid_pts.push_back(pt_fel);
 
                     if (global_lambdas.size() == K) {
@@ -3589,7 +3601,7 @@ private:
                 auto& L_in = sk_ws.L_in;
                 auto& M_child = sk_ws.M_child;
 
-                const Scalar edge_scale = (used_fel_scale ? fel_to_prime_scale : 1.0) * s_codon;
+                const Scalar edge_scale = fel_to_prime_scale * s_codon;
                 std::fill(lams_io.begin(), lams_io.end(), 0.0);
                 for (size_t k = 0; k < K && k < ps.lambdas.size(); ++k) lams_io[k] = ps.lambdas[k];
                 const Scalar psi_bar_io = flux_norm.psi_bar(lams_io, codon_prop_diffs, settings.max_bound);
@@ -4115,10 +4127,11 @@ public:
                 MG94Matrix mg_base;
                 mg_base.update(gctx.mg94_params, working_aln.pos_nuc_frequencies, working_aln.codon_frequencies_f3x4, code);
                 gctx.mg94_scale_factor = mg_base.scale_factor;
+                const Scalar mss_conv = (mg_base.scale_factor > 1e-12) ? (3.0 / mg_base.scale_factor) : 1.0;
                 gctx.branch_tau.assign(gctx.tree.num_nodes(), 0.0);
                 for (const auto& node : gctx.tree.nodes) {
                     if (node.id != gctx.tree.root_id) {
-                        gctx.branch_tau[node.id] = node.branch_length;
+                        gctx.branch_tau[node.id] = node.branch_length * mss_conv;
                     }
                 }
                 mss.genes.push_back(std::move(gctx));

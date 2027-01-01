@@ -924,10 +924,28 @@ public:
             opt_param.max_iterations = static_cast<int>(max_iterations);
 
             LBFGSpp::LBFGSBSolver<Scalar> solver(opt_param);
-            Scalar fx = 0.0;
+            Vector grad(n_b);
+            Scalar best_fx = obj(y, grad);
+            Vector best_y = y;
+            auto tracked_obj = [&](const Vector& cur_y, Vector& cur_grad) -> Scalar {
+                Scalar val = obj(cur_y, cur_grad);
+                if (std::isfinite(val) && (!std::isfinite(best_fx) || val < best_fx)) {
+                    best_fx = val;
+                    best_y = cur_y;
+                }
+                return val;
+            };
+            Scalar fx = best_fx;
             try {
-                solver.minimize(obj, y, fx, lb, ub);
-            } catch (...) {}
+                solver.minimize(tracked_obj, y, fx, lb, ub);
+                if (!std::isfinite(fx) || (std::isfinite(best_fx) && best_fx < fx)) {
+                    y = best_y;
+                    fx = best_fx;
+                }
+            } catch (...) {
+                y = best_y;
+                fx = best_fx;
+            }
 
             for (size_t i = 0; i < n_b; ++i) {
                 tree.nodes[branches[i]].branch_length = std::exp(y(static_cast<Eigen::Index>(i)));
@@ -1101,10 +1119,28 @@ public:
         opt_param.max_iterations = static_cast<int>(max_iterations);
 
         LBFGSpp::LBFGSBSolver<Scalar> solver(opt_param);
-        Scalar fx = 0.0;
+        Vector grad(n_b);
+        Scalar best_fx = obj(y, grad);
+        Vector best_y = y;
+        auto tracked_obj = [&](const Vector& cur_y, Vector& cur_grad) -> Scalar {
+            Scalar val = obj(cur_y, cur_grad);
+            if (std::isfinite(val) && (!std::isfinite(best_fx) || val < best_fx)) {
+                best_fx = val;
+                best_y = cur_y;
+            }
+            return val;
+        };
+        Scalar fx = best_fx;
         try {
-            solver.minimize(obj, y, fx, lb, ub);
-        } catch (...) {}
+            solver.minimize(tracked_obj, y, fx, lb, ub);
+            if (!std::isfinite(fx) || (std::isfinite(best_fx) && best_fx < fx)) {
+                y = best_y;
+                fx = best_fx;
+            }
+        } catch (...) {
+            y = best_y;
+            fx = best_fx;
+        }
 
         // Store back optimized branch lengths
         for (size_t i = 0; i < n_b; ++i) {
@@ -2348,7 +2384,7 @@ public:
                 }
                 res += ")";
             }
-            res += node.name;
+            res += Tree::quote_newick_label(node.name);
             if (include_branch_lengths && u != nid) {
                 std::ostringstream ss;
                 ss << ":" << std::setprecision(8) << node.branch_length;
@@ -2459,7 +2495,7 @@ public:
                 }
                 res += ")";
             }
-            res += node.name;
+            res += Tree::quote_newick_label(node.name);
             if (!node.model_tag.empty()) {
                 res += "{" + node.model_tag + "}";
             }
@@ -2533,7 +2569,7 @@ public:
                 std::ostringstream wrapped;
                 wrapped << "(" << sub_nwk << ":" << std::setprecision(8)
                         << std::max<Scalar>(1e-4, tree.nodes[r].branch_length)
-                        << "," << best_anchor << ":" << anchor_bl << ");";
+                        << "," << Tree::quote_newick_label(best_anchor) << ":" << anchor_bl << ");";
                 sub_nwk = wrapped.str();
             }
 

@@ -88,7 +88,9 @@ nlohmann::json ToggleAnalyzer::to_legacy_json(
     nlohmann::json branch_attr = nlohmann::json::object();
     for (const auto& node : tree.nodes) {
         if (node.id != tree.root_id) {
-            Scalar orig_bl = (conversion_factor > 0.0) ? (node.branch_length / conversion_factor) : node.branch_length;
+            const Scalar node_conv = (static_cast<size_t>(node.id) < is_test_branch.size() && !is_test_branch[node.id])
+                ? bg_conversion_factor : conversion_factor;
+            Scalar orig_bl = (node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length;
             branch_attr[node.name]["Global MG94xREV"] = finite_or_null(orig_bl);
             if (has_gtr_fit) {
                 branch_attr[node.name]["Nucleotide GTR"] = finite_or_null(
@@ -149,21 +151,38 @@ nlohmann::json ToggleAnalyzer::to_modern_json(
     j["dataset"] = dataset_block(aln);
     j["phylogeny"] = phylogeny_block(
         tree, tree_string,
-        mg94_branch_lengths_fn(conversion_factor, has_gtr_fit, gtr_branch_lengths),
+        [&](const TreeNode& node) {
+            std::map<std::string, Scalar> lengths;
+            if (node.id != tree.root_id) {
+                const Scalar node_conv = (static_cast<size_t>(node.id) < is_test_branch.size() && !is_test_branch[node.id])
+                    ? bg_conversion_factor : conversion_factor;
+                Scalar orig = (node_conv > 0.0) ? (node.branch_length / node_conv) : node.branch_length;
+                lengths["mg94"] = orig;
+                if (has_gtr_fit) {
+                    auto it = gtr_branch_lengths.find(node.name);
+                    lengths["gtr"] = (it != gtr_branch_lengths.end()) ? it->second : orig;
+                }
+            }
+            return lengths;
+        },
         [&](const TreeNode& node) -> nlohmann::json {
             if (node.id == tree.root_id) return nlohmann::json::object();
             return {{"tested", is_test_branch[node.id]}};
         });
 
+    const int num_branches = (tree.nodes.size() > 0) ? (static_cast<int>(tree.nodes.size()) - 1) : 0;
     if (has_gtr_fit) {
         j["model_fits"]["nucleotide_gtr"] = nucleotide_gtr_fit(
             aln, gtr_rates, gtr_log_l, gtr_aicc,
-            5 + static_cast<int>(tree.nodes.size()) - 1);
+            5 + num_branches);
     }
+    const int k_mg_fitted = (global_mg_params > 0)
+        ? static_cast<int>(global_mg_params)
+        : (5 + ((num_tested > 0 && num_background > 0) ? 2 : 1) + num_branches);
     j["model_fits"]["codon_mg94"] = fit_entry(
         "Muse-Gaut 1994 x GTR codon model with shared global omega",
         global_log_l, global_aicc,
-        6 + static_cast<int>(tree.nodes.size()) - 1);
+        k_mg_fitted);
     j["model_fits"]["codon_mg94"]["global_parameters"] = {
         {"omega", finite_or_null((base_params.alpha > 0.0) ? (base_params.beta / base_params.alpha) : 1.0)},
         {"tree_scale", 1.0}

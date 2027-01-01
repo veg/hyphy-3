@@ -61,7 +61,8 @@ export function gcOutliers(taxa) {
 
 // The axis: every plotted value with 0.02 either side
 export function gcDomain(taxa, marks = []) {
-  const values = [...taxa.flatMap(t => [t.gcCP3, t.gcOverall]), ...marks].filter(v => v != null);
+  const values = [...taxa.flatMap(t => [t.gcCP3, t.gcOverall]), ...marks].filter(v => typeof v === 'number' && Number.isFinite(v));
+  if (!values.length) return [0, 1];
   return [Math.min(...values) - 0.02, Math.max(...values) + 0.02];
 }
 

@@ -15,7 +15,7 @@ import { BranchTree } from '../components/branch-tree.js';
 import { compositionTableMarkup, compositionP, gcStripSVG } from '../components/composition-panel.js';
 import { rootSupportSVG, rootEdgeLabel, rootWeightPercent, rootCredibleCount } from '../components/root-support-bars.js';
 import { PALETTE } from '../data/palette.js';
-import { formatThreshold, formatPValue } from '../core/format.js';
+import { formatThreshold, formatPValue, escapeHtml } from '../core/format.js';
 import { csvQuote, downloadSVG, downloadSVGAsPNG } from '../core/export.js';
 
 // The slider spans 0.001-0.20 in steps of 0.001, so every preset and any run cutoff written
@@ -255,7 +255,7 @@ export function dfelChangesCell(r) {
     shown = `${kept}, …`;
   }
   const syn = subs.synCount ? `<span class="dfel-muted">+${subs.synCount} syn</span>` : '';
-  return `<td class="sub-cell" title="${r.substitutions}"><div class="sub-text-wrapper">${shown}${shown && syn ? ' ' : ''}${syn}</div></td>`;
+  return `<td class="sub-cell" title="${escapeHtml(r.substitutions)}"><div class="sub-text-wrapper">${escapeHtml(shown)}${shown && syn ? ' ' : ''}${syn}</div></td>`;
 }
 
 const dfelCsv = (v) => v ?? '';
@@ -294,7 +294,7 @@ export const DFEL_COLUMNS = [
     id: 'p',
     header: 'p-value',
     width: 90,
-    cell: (r, { threshold }) => `<td class="font-mono pval-cell ${r.pValue <= threshold ? 'pval-sig font-bold' : ''}">${formatPValue(r.pValue)}</td>`,
+    cell: (r, { threshold }) => `<td class="font-mono pval-cell ${typeof r.pValue === 'number' && Number.isFinite(r.pValue) && r.pValue <= threshold ? 'pval-sig font-bold' : ''}">${formatPValue(r.pValue)}</td>`,
     csv: [{ header: 'p-value', value: (r) => r.pValue }],
     sort: (r) => r.pValue
   },
@@ -499,7 +499,7 @@ function dfelChangesSection(r, t, data) {
   }
   const chips = subs.events.map(e => {
     const dir = e.dir ? `<span class="dfel-dir dfel-dir-${e.dir.toLowerCase()}">${e.dir}↑</span>` : '';
-    return `<span class="dfel-chip"><span class="font-mono">${e.from} → ${e.to}</span>${dir}${e.surprising ? '<span class="dfel-flash" title="Surprising change: ≥ 10 bits">⚡</span>' : ''}</span>`;
+    return `<span class="dfel-chip"><span class="font-mono">${escapeHtml(e.from)} → ${escapeHtml(e.to)}</span>${dir}${e.surprising ? '<span class="dfel-flash" title="Surprising change: ≥ 10 bits">⚡</span>' : ''}</span>`;
   }).join('');
   const note = dfelDriftNote(r, t, data.K);
   return `
@@ -778,7 +778,7 @@ export class DirectionalModelCard {
       return;
     }
     const regime = this.data.regime(b.regimeId)?.name ?? DFEL_REGIMES.find(g => g.id === b.regimeId)?.name ?? '—';
-    line.innerHTML = `<strong>${name}</strong> · ${regime} ${dfelWeightsBar(b.weights)} ${dfelWeightsText(b.weights)}`;
+    line.innerHTML = `<strong>${escapeHtml(name)}</strong> · ${escapeHtml(regime)} ${dfelWeightsBar(b.weights)} ${dfelWeightsText(b.weights)}`;
   }
 
   renderRegimes() {
@@ -790,7 +790,7 @@ export class DirectionalModelCard {
     }
     const cell = (v, digits) => (v == null ? '—' : v.toFixed(digits));
     const rows = [...data.regimes].sort((a, b) => a.id - b.id).map(g => `
-              <tr><td>${g.name}</td><td class="font-mono">${cell(g.psi, 3)}</td><td class="font-mono">${cell(g.meanGC, 3)}</td><td class="font-mono">${g.branchCount == null ? '—' : Math.round(g.branchCount)}</td></tr>`).join('');
+              <tr><td>${escapeHtml(g.name)}</td><td class="font-mono">${cell(g.psi, 3)}</td><td class="font-mono">${cell(g.meanGC, 3)}</td><td class="font-mono">${g.branchCount == null ? '—' : Math.round(g.branchCount)}</td></tr>`).join('');
     host.innerHTML = `
           <table class="diag-fits-table dfel-regime-table">
             <thead><tr><th>Regime</th><th><span class="case-literal">ψ</span></th><th>Mean GC</th><th>Branches</th></tr></thead>
@@ -848,24 +848,24 @@ export function dfelDiagnostics(data) {
   const s = data.settings;
   const versions = [data.version.analysis && `analysis ${data.version.analysis}`, data.version.software && `hyphy ${data.version.software}`]
     .filter(Boolean).join(' · ');
-  const file = data.dataset.file && `<span title="${data.dataset.file}">${dfelBasename(data.dataset.file)}</span>`;
+  const file = data.dataset.file && `<span title="${escapeHtml(data.dataset.file)}">${escapeHtml(dfelBasename(data.dataset.file))}</span>`;
   return [
     dfelDiagItem('Analysis Method', 'dFEL (Directional Fixed Effects Likelihood)'),
-    dfelDiagItem('Version', versions),
-    dfelDiagItem('Output format', data.formatLabel),
+    dfelDiagItem('Version', escapeHtml(versions)),
+    dfelDiagItem('Output format', escapeHtml(data.formatLabel)),
     dfelDiagItem('Codon Sites', data.numSites),
     dfelDiagItem('Taxa / Sequences', data.numTaxa),
     dfelDiagItem('Site patterns', data.patterns),
     dfelDiagItem('Alignment', file, 'diag-val-wrap'),
-    dfelDiagItem('Genetic code', data.dataset.geneticCode),
+    dfelDiagItem('Genetic code', escapeHtml(data.dataset.geneticCode)),
     dfelRunItem(data),
     dfelDiagItem('Heterogeneity threshold', s.heterogeneityThreshold),
-    dfelDiagItem('Root strategy', s.rootStrategy),
+    dfelDiagItem('Root strategy', escapeHtml(s.rootStrategy)),
     dfelDiagItem('Regimes fitted (K)', s.numRegimes),
     dfelDiagItem('Tree length', data.treeLength == null ? null : `${data.treeLength.toFixed(4)} (baseline units)`),
-    dfelDiagItem('Created', data.provenance?.createdAt),
-    dfelDiagItem('Method', data.description, 'diag-val-prose', 'diag-item-wide'),
-    dfelDiagItem('Citation', data.citation, 'diag-val-prose', 'diag-item-wide')
+    dfelDiagItem('Created', escapeHtml(data.provenance?.createdAt)),
+    dfelDiagItem('Method', escapeHtml(data.description), 'diag-val-prose', 'diag-item-wide'),
+    dfelDiagItem('Citation', escapeHtml(data.citation), 'diag-val-prose', 'diag-item-wide')
   ].filter(Boolean).join('');
 }
 

@@ -93,6 +93,7 @@ std::string FUBARAnalyzer::to_modern_json(
         };
 
         // Model fits
+        j["model_fits"] = nlohmann::json::object();
         if (res.has_gtr_fit) {
             nlohmann::json gtr_bls = nlohmann::json::object();
             for (const auto& [k, v] : res.gtr_branch_lengths) {

@@ -325,7 +325,7 @@ public:
 
     static Alignment from_fasta(const std::string& filepath, std::shared_ptr<const GeneticCode> gcode = nullptr, bool as_nucleotide = false, bool do_finalize = true) {
         Alignment aln;
-        std::string raw = read_file_or_gzip(filepath);
+        std::string raw = normalize_line_endings(read_file_or_gzip(filepath));
         std::istringstream file(raw);
 
         std::string line;
@@ -346,15 +346,23 @@ public:
                     current_seq.clear();
                 }
                 current_name = line.substr(1);
-                // Strip leading spaces, then take first whitespace-delimited token
+                // Strip leading spaces, then parse quoted taxon name or first whitespace-delimited token
                 auto first_non_ws = current_name.find_first_not_of(" \t");
                 if (first_non_ws == std::string::npos) {
                     current_name = "unnamed";
                 } else {
                     current_name = current_name.substr(first_non_ws);
-                    auto first_space = current_name.find_first_of(" \t");
-                    if (first_space != std::string::npos) {
-                        current_name = current_name.substr(0, first_space);
+                    if (current_name[0] == '\'' || current_name[0] == '"') {
+                        size_t next_pos = 0;
+                        current_name = detail::decode_quoted_token(current_name, 0, next_pos);
+                        if (current_name.empty()) {
+                            current_name = "unnamed";
+                        }
+                    } else {
+                        auto first_space = current_name.find_first_of(" \t");
+                        if (first_space != std::string::npos) {
+                            current_name = current_name.substr(0, first_space);
+                        }
                     }
                 }
             } else if (line[0] == '(') {
@@ -401,7 +409,7 @@ public:
             return load_hierarchical_alignment_dispatch(filepath, nullptr, gcode, as_nucleotide, do_finalize);
         }
         Alignment aln;
-        std::string raw = read_file_or_gzip(filepath);
+        std::string raw = normalize_line_endings(read_file_or_gzip(filepath));
         if (is_hierarchical_hnex_content(raw)) {
             return load_hierarchical_alignment_dispatch(filepath, &raw, gcode, as_nucleotide, do_finalize);
         }
@@ -409,7 +417,7 @@ public:
         // 1. Remove NEXUS comments [ ... ], preserving '[' and ']' inside quoted labels ('...' or "...")
         std::string text = strip_nexus_comments(raw);
 
-        // Case-insensitive search helper
+        // Case-insensitive search helper (used inside individual sub-clauses like DIMENSIONS/FORMAT)
         auto find_case_insensitive = [](const std::string& haystack, const std::string& needle, size_t start_pos = 0) -> size_t {
             auto it = std::search(
                 haystack.begin() + start_pos, haystack.end(),
@@ -419,12 +427,13 @@ public:
             return (it != haystack.end()) ? std::distance(haystack.begin(), it) : std::string::npos;
         };
 
-        // 2. Find MATRIX block
-        size_t mat_pos = find_case_insensitive(text, "MATRIX");
+        // 2. Find MATRIX block (quote-aware, word-boundary)
+        size_t mat_pos = detail::find_nexus_keyword_ci(text, "MATRIX", 0, text.size());
         if (mat_pos == std::string::npos) {
-            if (find_case_insensitive(text, "BEGIN TREES") != std::string::npos ||
-                find_case_insensitive(text, "TREE ") != std::string::npos ||
-                find_case_insensitive(text, "TREE\t") != std::string::npos) {
+            size_t trees_stmt_end = 0;
+            if (detail::find_nexus_begin_trees(text, 0, text.size(), trees_stmt_end) != std::string::npos ||
+                detail::find_nexus_keyword_ci(text, "TREE", 0, text.size()) != std::string::npos ||
+                detail::find_nexus_keyword_ci(text, "UTREE", 0, text.size()) != std::string::npos) {
                 throw std::runtime_error(
                     "NEXUS file contains a TREES block but no sequence MATRIX block. "
                     "Load your sequence alignment first, then supply this tree file separately."
@@ -435,7 +444,7 @@ public:
 
         // Parse optional DIMENSIONS NCHAR=<N> before MATRIX
         size_t expected_nchar = 0;
-        size_t dim_pos = find_case_insensitive(text, "DIMENSIONS");
+        size_t dim_pos = detail::find_nexus_keyword_ci(text, "DIMENSIONS", 0, mat_pos);
         while (dim_pos != std::string::npos && dim_pos < mat_pos) {
             size_t dim_end = text.find(';', dim_pos);
             if (dim_end != std::string::npos && dim_end <= mat_pos) {
@@ -457,12 +466,12 @@ public:
                     }
                 }
             }
-            dim_pos = find_case_insensitive(text, "DIMENSIONS", dim_pos + 10);
+            dim_pos = detail::find_nexus_keyword_ci(text, "DIMENSIONS", dim_pos + 10, mat_pos);
         }
 
         // Parse optional TAXLABELS block and FORMAT NOLABELS / INTERLEAVE before MATRIX
         std::vector<std::string> taxlabels;
-        size_t tl_pos = find_case_insensitive(text, "TAXLABELS");
+        size_t tl_pos = detail::find_nexus_keyword_ci(text, "TAXLABELS", 0, mat_pos);
         if (tl_pos != std::string::npos && tl_pos < mat_pos) {
             size_t tl_end = text.find(';', tl_pos + 9);
             if (tl_end != std::string::npos && tl_end < mat_pos) {
@@ -498,7 +507,7 @@ public:
 
         bool nolabels = false;
         bool is_interleaved = false;
-        size_t fmt_pos = find_case_insensitive(text, "FORMAT");
+        size_t fmt_pos = detail::find_nexus_keyword_ci(text, "FORMAT", 0, mat_pos);
         while (fmt_pos != std::string::npos && fmt_pos < mat_pos) {
             size_t fmt_end = text.find(';', fmt_pos);
             if (fmt_end != std::string::npos && fmt_end <= mat_pos) {
@@ -521,7 +530,7 @@ public:
                     if (!explicitly_no) is_interleaved = true;
                 }
             }
-            fmt_pos = find_case_insensitive(text, "FORMAT", fmt_pos + 6);
+            fmt_pos = detail::find_nexus_keyword_ci(text, "FORMAT", fmt_pos + 6, mat_pos);
         }
 
         mat_pos += 6; // skip "MATRIX"
@@ -694,7 +703,7 @@ public:
 
     static Alignment from_phylip(const std::string& filepath, std::shared_ptr<const GeneticCode> gcode = nullptr, bool as_nucleotide = false, bool do_finalize = true) {
         Alignment aln;
-        std::string raw = read_file_or_gzip(filepath);
+        std::string raw = normalize_line_endings(read_file_or_gzip(filepath));
         std::istringstream file(raw);
         std::string line;
         size_t ntax = 0, nchar = 0;
@@ -813,7 +822,7 @@ public:
         if (is_hierarchical_hdb_filepath(filepath)) {
             return load_hierarchical_alignment_dispatch(filepath, nullptr, gcode, as_nucleotide, do_finalize);
         }
-        std::string raw = read_file_or_gzip(filepath);
+        std::string raw = normalize_line_endings(read_file_or_gzip(filepath));
         if (is_hierarchical_hnex_content(raw)) {
             return load_hierarchical_alignment_dispatch(filepath, &raw, gcode, as_nucleotide, do_finalize);
         }
@@ -893,13 +902,33 @@ public:
         }
         num_taxa = sequences.size();
         num_nucleotides = sequences[0].raw_seq.size();
+        if (num_nucleotides == 0) {
+            throw std::runtime_error("Alignment contains zero sites (0 nt)");
+        }
 
         if (normalize_trailing_branch_tags(sequences, header_branch_tags)) {
             taxon_to_index.clear();
             lower_taxon_to_index.clear();
             taxon_names.clear();
         }
-        if (taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
+        {
+            std::unordered_set<std::string> seen_exact;
+            std::unordered_set<std::string> seen_lower;
+            seen_exact.reserve(num_taxa * 2);
+            seen_lower.reserve(num_taxa * 2);
+            for (const auto& s : sequences) {
+                if (!seen_exact.insert(s.name).second) {
+                    throw std::runtime_error("Duplicate sequence name in alignment: '" + s.name + "'");
+                }
+                std::string lower = s.name;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!seen_lower.insert(lower).second) {
+                    throw std::runtime_error("Duplicate sequence name in alignment (case-insensitive collision): '" + s.name + "'");
+                }
+            }
+        }
+        if (taxon_to_index.size() != num_taxa || lower_taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
             taxon_names.resize(num_taxa);
             taxon_to_index.clear();
             lower_taxon_to_index.clear();
@@ -958,13 +987,33 @@ public:
         }
         num_taxa = sequences.size();
         num_nucleotides = sequences[0].raw_seq.size();
+        if (num_nucleotides == 0) {
+            throw std::runtime_error("Alignment contains zero sites (0 nt)");
+        }
 
         if (normalize_trailing_branch_tags(sequences, header_branch_tags)) {
             taxon_to_index.clear();
             lower_taxon_to_index.clear();
             taxon_names.clear();
         }
-        if (taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
+        {
+            std::unordered_set<std::string> seen_exact;
+            std::unordered_set<std::string> seen_lower;
+            seen_exact.reserve(num_taxa * 2);
+            seen_lower.reserve(num_taxa * 2);
+            for (const auto& s : sequences) {
+                if (!seen_exact.insert(s.name).second) {
+                    throw std::runtime_error("Duplicate sequence name in alignment: '" + s.name + "'");
+                }
+                std::string lower = s.name;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!seen_lower.insert(lower).second) {
+                    throw std::runtime_error("Duplicate sequence name in alignment (case-insensitive collision): '" + s.name + "'");
+                }
+            }
+        }
+        if (taxon_to_index.size() != num_taxa || lower_taxon_to_index.size() != num_taxa || taxon_names.size() != num_taxa) {
             taxon_names.resize(num_taxa);
             taxon_to_index.clear();
             lower_taxon_to_index.clear();

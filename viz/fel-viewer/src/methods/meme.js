@@ -9,7 +9,7 @@ import { KpiBar } from '../components/kpi-bar.js';
 import { closestCalls } from '../components/results-table.js';
 import { evidenceTipRow } from '../components/evidence-plot.js';
 import { PALETTE, withAlpha } from '../data/palette.js';
-import { formatThreshold, formatPValue, formatOmegaInf, formatEBF } from '../core/format.js';
+import { formatThreshold, formatPValue, formatOmegaInf, formatEBF, escapeHtml } from '../core/format.js';
 
 // The bar draws FEL's blank cards until a result loads, then relabels them
 export const MEME_KPI_CARDS = [
@@ -262,14 +262,14 @@ function memeBranchSection(r, { events, rootCodon, rootAA }) {
                   ${supportedBranches.map(([bName, ebf]) => {
                     const ev = events.find(e => e.branch === bName);
                     const subStr = ev
-                      ? `<strong>${ev.parent_codon || rootCodon}</strong> (${ev.parent_aa || rootAA}) → <strong>${ev.child_codon}</strong> (${ev.child_aa})`
+                      ? `<strong>${escapeHtml(ev.parent_codon || rootCodon)}</strong> (${escapeHtml(ev.parent_aa || rootAA)}) → <strong>${escapeHtml(ev.child_codon)}</strong> (${escapeHtml(ev.child_aa)})`
                       : `<span style="color: ${PALETTE.neutral}; font-style: italic;">No discrete mutation reconstructed</span>`;
                     const typeHtml = ev
                       ? `<span class="ev-tag ${ev.is_synonymous ? 'ev-syn' : 'ev-nonsyn'}">${ev.is_synonymous ? 'Synonymous' : 'Non-synonymous'}</span>`
                       : '—';
                     return `
                       <tr>
-                        <td class="font-mono font-bold">${bName}</td>
+                        <td class="font-mono font-bold">${escapeHtml(bName)}</td>
                         <td class="font-mono"><span class="ebf-branch-badge ebf-active">⚡ EBF ${formatEBF(ebf)}</span></td>
                         <td class="font-mono">${subStr}</td>
                         <td>${typeHtml}</td>

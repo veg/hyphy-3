@@ -115,8 +115,8 @@
           "index": { "type": "integer" },
           "name": { "type": "string" },
           "description": { "type": "string" },
-          "mean": { "type": "number" },
-          "std_dev": { "type": "number" }
+          "mean": { "type": ["number", "null"] },
+          "std_dev": { "type": ["number", "null"] }
         }
       }
     },
@@ -136,13 +136,13 @@
         "required": ["log_likelihood", "aicc"],
         "properties": {
           "description": { "type": "string" },
-          "log_likelihood": { "type": "number" },
-          "aicc": { "type": "number" },
-          "alpha": { "type": "number" },
-          "beta": { "type": "number" },
+          "log_likelihood": { "type": ["number", "null"] },
+          "aicc": { "type": ["number", "null"] },
+          "alpha": { "type": ["number", "null"] },
+          "beta": { "type": ["number", "null"] },
           "lambdas": {
             "type": "array",
-            "items": { "type": "number" }
+            "items": { "type": ["number", "null"] }
           }
         }
       }
@@ -165,9 +165,9 @@
           "properties": {
             "method": { "type": "string" },
             "test_statistic": { "type": "string" },
-            "threshold": { "type": "number" },
-            "stage2_threshold": { "type": "number" },
-            "shrinkage_lambda": { "type": "number" },
+            "threshold": { "type": ["number", "null"] },
+            "stage2_threshold": { "type": ["number", "null"] },
+            "shrinkage_lambda": { "type": ["number", "null"] },
             "shrinkage_prior": { "type": "string", "enum": ["zero", "global"] },
             "total_sites": { "type": "integer" },
             "invariant_sites": { "type": "integer" },
@@ -212,19 +212,19 @@
           ],
           "properties": {
             "site": { "type": "array", "items": { "type": "integer" } },
-            "alpha": { "type": "array", "items": { "type": "number" } },
-            "beta": { "type": "array", "items": { "type": "number" } },
-            "fel_alpha": { "type": "array", "items": { "type": "number" } },
-            "fel_beta": { "type": "array", "items": { "type": "number" } },
-            "log_l_prime": { "type": "array", "items": { "type": "number" } },
-            "log_l_fel": { "type": "array", "items": { "type": "number" } },
-            "omnibus_lrt": { "type": "array", "items": { "type": "number" } },
-            "omnibus_p_value": { "type": "array", "items": { "type": "number" } },
-            "omnibus_q_value": { "type": "array", "items": { "type": "number" } },
-            "total_branch_length": { "type": "array", "items": { "type": "number" } },
+            "alpha": { "type": "array", "items": { "type": ["number", "null"] } },
+            "beta": { "type": "array", "items": { "type": ["number", "null"] } },
+            "fel_alpha": { "type": "array", "items": { "type": ["number", "null"] } },
+            "fel_beta": { "type": "array", "items": { "type": ["number", "null"] } },
+            "log_l_prime": { "type": "array", "items": { "type": ["number", "null"] } },
+            "log_l_fel": { "type": "array", "items": { "type": ["number", "null"] } },
+            "omnibus_lrt": { "type": "array", "items": { "type": ["number", "null"] } },
+            "omnibus_p_value": { "type": "array", "items": { "type": ["number", "null"] } },
+            "omnibus_q_value": { "type": "array", "items": { "type": ["number", "null"] } },
+            "total_branch_length": { "type": "array", "items": { "type": ["number", "null"] } },
             "nonsynonymous_substitutions": { "type": "array", "items": { "type": "integer" } },
             "unique_amino_acids": { "type": "array", "items": { "type": "integer" } },
-            "redundancy_ratio": { "type": "array", "items": { "type": "number" } },
+            "redundancy_ratio": { "type": "array", "items": { "type": ["number", "null"] } },
             "homology_posterior": { "type": "array", "items": { "type": ["number", "null"] } },
             "component_column": { "type": "array", "items": { "type": "integer" } },
             "column_scale": { "type": "array", "items": { "type": "string" } },

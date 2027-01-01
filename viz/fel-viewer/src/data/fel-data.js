@@ -24,7 +24,7 @@ function orderedLegacyHeaders(headers) {
 // writes analysis.settings.pvalue_threshold, legacy FEL 'pvalue' and legacy MEME 'p-value'
 export function runPThreshold(settings) {
   const t = settings?.pvalue_threshold ?? settings?.pvalue ?? settings?.['p-value'];
-  return Number.isFinite(t) && t > 0 ? t : null;
+  return Number.isFinite(t) && t >= 0 ? t : null;
 }
 
 export class FELData {

@@ -701,7 +701,15 @@ inline CommonArgParseStatus parse_common_cli_arg(int& i, int argc, char* argv[],
     }
     if (arg == "--esm-beta") {
         if (!require_value()) return CommonArgResult::Error;
-        double v = parse_double_full("--esm-beta", argv[++i]);
+        double v = 0.0;
+        try {
+            v = parse_double_full("--esm-beta", argv[++i]);
+        } catch (const std::exception& e) {
+            opts.has_error = true;
+            opts.error_message = std::string("Error: ") + e.what();
+            std::cerr << Console::danger(opts.error_message) << "\n";
+            return CommonArgParseStatus::Error;
+        }
         if (v < 0.0) {
             opts.has_error = true;
             opts.error_message = "Error: --esm-beta must be >= 0.";

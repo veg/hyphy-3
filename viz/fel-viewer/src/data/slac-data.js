@@ -37,8 +37,8 @@ const SLAC_SAMPLED = ['S', 'N', 'dS', 'dN'];
 // direction passes; diversifying is checked first, as hyphy3 classifies. A site with no
 // inferred substitutions has both p = 1 and is the 'invariant' display state of neutral.
 export function slacSiteClass(r, t) {
-  if (r.pPos <= t) return 'diversifying';
-  if (r.pNeg <= t) return 'purifying';
+  if (typeof r.pPos === 'number' && Number.isFinite(r.pPos) && r.pPos <= t) return 'diversifying';
+  if (typeof r.pNeg === 'number' && Number.isFinite(r.pNeg) && r.pNeg <= t) return 'purifying';
   return r.noSubs ? 'invariant' : 'neutral';
 }
 
@@ -300,8 +300,8 @@ export class SLACData {
       dS: slacNumber(v.dS),
       dN: slacNumber(v.dN),
       dNmdS: slacNumber(v.dNmdS),
-      pPos: v.pPos,
-      pNeg: v.pNeg,
+      pPos: slacNumber(v.pPos),
+      pNeg: slacNumber(v.pNeg),
       tbl: slacNumber(v.tbl),
       sampled: SLAC_SAMPLED.some(k => sampled[k]) ? sampled : null,
       noSubs: S + N === 0,

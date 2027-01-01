@@ -110,10 +110,10 @@ int run_gard(int argc, char* argv[]) {
         } else if ((arg == "--max-breakpoints" || arg == "-b") && i + 1 < argc) {
             max_breakpoints = parse_nonneg_ull("--max-breakpoints", argv[++i]);
         } else if ((arg == "--population-size" || arg == "-p") && i + 1 < argc) {
-            population_size = parse_nonneg_ull("--population-size", argv[++i]);
+            population_size = parse_nonneg_ull("--population-size", argv[++i], std::numeric_limits<long long>::max(), 4);
             population_size_set = true;
         } else if (arg == "--max-stagnant" && i + 1 < argc) {
-            max_stagnant = parse_nonneg_ull("--max-stagnant", argv[++i]);
+            max_stagnant = parse_nonneg_ull("--max-stagnant", argv[++i], std::numeric_limits<long long>::max(), 1);
             max_stagnant_set = true;
         } else if (arg == "--mutation-rate" && i + 1 < argc) {
             mutation_rate = parse_probability("--mutation-rate", argv[++i]);

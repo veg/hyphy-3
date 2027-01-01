@@ -32,6 +32,7 @@ endif()
 option(HYPHY3_FAST_COMPILE "Trade optimization for compile speed (dev builds)" OFF)
 option(HYPHY3_NATIVE_ARCH "Enable host-specific SIMD (-march=native / -mcpu=native)" OFF)
 option(HYPHY3_X86_AVX2 "Enable AVX2+FMA on x86_64 non-Debug builds" ON)
+option(HYPHY3_USE_BLAS "Enable Apple Accelerate / BLAS backend for Eigen GEMM" ON)
 #
 # - HYPHY3_PCH (default ON): precompile the stable part of the shared header
 #   stack once (src/pch.hpp) and reuse it for every target. Set
@@ -139,7 +140,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 # Apple Accelerate (AMX / vDSP) hardware BLAS backend for batched 61xP GEMM Inside-Outside
-if(APPLE AND NOT EMSCRIPTEN)
+if(HYPHY3_USE_BLAS AND APPLE AND NOT EMSCRIPTEN)
     find_library(ACCELERATE_FRAMEWORK Accelerate)
     if(ACCELERATE_FRAMEWORK)
         message(STATUS "Apple Accelerate framework found: ${ACCELERATE_FRAMEWORK}")
@@ -458,6 +459,14 @@ if(HYPHY3_BUILD_TESTS)
     list(APPEND _hyphy3_test_targets hyphy_wave5c_integration_test)
     add_test(NAME Wave5CIntegrationTests COMMAND hyphy_wave5c_integration_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+    add_executable(hyphy_adversarial_inputs_test tests/test_adversarial_inputs.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_adversarial_inputs_test)
+    add_test(NAME AdversarialInputsTest COMMAND hyphy_adversarial_inputs_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(hyphy_metamorphic_test tests/test_metamorphic_reductions.cpp)
+    list(APPEND _hyphy3_test_targets hyphy_metamorphic_test)
+    add_test(NAME MetamorphicReductionsTest COMMAND hyphy_metamorphic_test WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
     foreach(_test_tgt IN LISTS _hyphy3_test_targets)
         target_link_libraries(${_test_tgt} PRIVATE hyphy3_core hyphy3_emitters)
         if(HYPHY3_PCH AND NOT "${_test_tgt}" STREQUAL "hyphy_mss_test")
@@ -501,6 +510,11 @@ if(HYPHY3_BUILD_TESTS)
         add_test(NAME WalrusTrack2WasmRegression
             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_walrus_track2.mjs)
         set_tests_properties(WalrusTrack2WasmRegression PROPERTIES LABELS deep TIMEOUT 1800)
+        add_test(NAME HtmlRenderersTortureTests
+            COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_html_renderers_torture.mjs)
+        set_tests_properties(HtmlRenderersTortureTests PROPERTIES
+            ENVIRONMENT "HYPHY3_BIN=$<TARGET_FILE:hyphy3>"
+        )
     endif()
 endif()
 
@@ -717,6 +731,15 @@ if(Python_FOUND)
                 set_tests_properties(JSONSchemaTest PROPERTIES
                     LABELS deep
                     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;KMP_DUPLICATE_LIB_OK=TRUE"
+                )
+
+                add_test(NAME SemanticInvariantsTest
+                    COMMAND "${Python_EXECUTABLE}" -m pytest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semantic_invariants.py"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                )
+                set_tests_properties(SemanticInvariantsTest PROPERTIES
+                    LABELS deep
+                    ENVIRONMENT "HYPHY3_BIN=$<TARGET_FILE:hyphy3>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python;KMP_DUPLICATE_LIB_OK=TRUE"
                 )
             endif()
         endif()

@@ -1,3 +1,5 @@
+import { ohmicEscapeHtml } from '../data/ohmic-data.js';
+
 /**
  * Slide-over Wheatstone Circuit & Quartet Simplex Inspector Drawer.
  * Renders an interactive 4-terminal Wheatstone diamond circuit diagram SVG,
@@ -79,19 +81,19 @@ export class BridgeDrawer {
         <!-- 4 Terminals: D (Top Hub), A (Left), C (Right), B (Bottom) -->
         <circle cx="170" cy="24" r="11" fill="#1A1A18" />
         <text x="170" y="28" text-anchor="middle" font-family="SF Mono, monospace" font-size="10" font-weight="700" fill="#FFFFFF">D</text>
-        <text x="190" y="27" font-family="SF Mono, monospace" font-size="9.5" fill="#1A1A18">${b.hubNode} (Outgroup)</text>
+        <text x="190" y="27" font-family="SF Mono, monospace" font-size="9.5" fill="#1A1A18">${ohmicEscapeHtml(b.hubNode)} (Outgroup)</text>
 
         <circle cx="64" cy="95" r="12" fill="#1E40AF" />
         <text x="64" y="99" text-anchor="middle" font-family="SF Mono, monospace" font-size="10" font-weight="700" fill="#FFFFFF">A</text>
-        <text x="46" y="98" text-anchor="end" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#1E40AF">${b.children[0]}</text>
+        <text x="46" y="98" text-anchor="end" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#1E40AF">${ohmicEscapeHtml(b.children[0])}</text>
 
         <circle cx="276" cy="95" r="12" fill="#EB5E28" />
         <text x="276" y="99" text-anchor="middle" font-family="SF Mono, monospace" font-size="10" font-weight="700" fill="#FFFFFF">C</text>
-        <text x="294" y="98" text-anchor="start" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#EB5E28">${b.children[2]}</text>
+        <text x="294" y="98" text-anchor="start" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#EB5E28">${ohmicEscapeHtml(b.children[2])}</text>
 
         <circle cx="170" cy="166" r="12" fill="#0D9488" />
         <text x="170" y="170" text-anchor="middle" font-family="SF Mono, monospace" font-size="10" font-weight="700" fill="#FFFFFF">B</text>
-        <text x="190" y="170" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#0D9488">${b.children[1]}</text>
+        <text x="190" y="170" font-family="SF Mono, monospace" font-size="9.5" font-weight="700" fill="#0D9488">${ohmicEscapeHtml(b.children[1])}</text>
       </svg>
     `;
   }
@@ -165,7 +167,7 @@ export class BridgeDrawer {
         <div class="ohmic-drawer-header">
           <div>
             <div class="ohmic-drawer-badge">WHEATSTONE 4-WAY BRIDGE #${b.index + 1}</div>
-            <div class="ohmic-drawer-title">${b.hubNode} → (${b.children.join(' • ')})</div>
+            <div class="ohmic-drawer-title">${ohmicEscapeHtml(b.hubNode)} → (${ohmicEscapeHtml(b.children.join(' • '))})</div>
           </div>
           <button class="ohmic-drawer-close" id="ohmic-drawer-close-btn" title="Close Inspector">✕</button>
         </div>
@@ -226,10 +228,10 @@ export class BridgeDrawer {
                   (rm) => `
                 <div class="ohmic-clade-card">
                   <div class="ohmic-clade-card-hdr" style="border-left: 3px solid ${rm.color};">
-                    <strong>${rm.label}</strong>
+                    <strong>${ohmicEscapeHtml(rm.label)}</strong>
                     <span>${rm.taxa.length} taxa</span>
                   </div>
-                  <div class="ohmic-clade-taxa">${rm.taxa.join(', ') || '—'}</div>
+                  <div class="ohmic-clade-taxa">${ohmicEscapeHtml(rm.taxa.join(', ')) || '—'}</div>
                 </div>
               `
                 )

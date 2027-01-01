@@ -1344,31 +1344,52 @@ public:
         size_t num_nodes = tree.num_nodes();
         size_t K = regimes.size();
 
-        // Check if invariant
+        // Check if invariant via tree-mapped 64-bit sense-codon bitmask intersection
+        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+        uint64_t common_mask = all_sense;
+        bool any_valid = false;
         int8_t first_state = -1;
-        bool is_invariant = true;
+        bool all_single_same = true;
         for (size_t nid = 0; nid < num_nodes; ++nid) {
-            if (tree.nodes[nid].is_leaf) {
-                size_t t_idx = leaf_to_taxon[nid];
-                if (t_idx != static_cast<size_t>(-1)) {
-                    int8_t st = pattern.states[t_idx];
-                    if (st >= 0 && st < S) {
-                        if (first_state == -1) first_state = st;
-                        else if (first_state != st) { is_invariant = false; break; }
-                    }
-                }
+            if (!tree.nodes[nid].is_leaf) continue;
+            size_t t_idx = leaf_to_taxon[nid];
+            if (t_idx == static_cast<size_t>(-1) || t_idx >= pattern.states.size()) continue;
+            uint64_t tip_mask = 0;
+            int8_t st = pattern.states[t_idx];
+            if (st >= 0 && st < S) {
+                tip_mask = (uint64_t(1) << st);
+            } else if (t_idx < pattern.ambiguous_masks.size()) {
+                tip_mask = pattern.ambiguous_masks[t_idx] & all_sense;
+            }
+            if (tip_mask == 0 || tip_mask == all_sense) continue;
+            any_valid = true;
+            common_mask &= tip_mask;
+            if (st >= 0 && st < S) {
+                if (first_state == -1) first_state = st;
+                else if (first_state != st) all_single_same = false;
+            } else {
+                all_single_same = false;
             }
         }
+        const bool is_invariant = !any_valid || (common_mask != 0 && all_single_same && first_state >= 0);
 
-        if (is_invariant && first_state >= 0) {
+        if (is_invariant) {
+            Scalar const_ll = 0.0;
+            if (any_valid && first_state >= 0) {
+                if (first_state < root_frequencies.size()) {
+                    const_ll = std::log(std::max<Scalar>(root_frequencies(first_state), 1e-300));
+                } else if (first_state < aln.codon_frequencies_f3x4.size()) {
+                    const_ll = std::log(std::max<Scalar>(aln.codon_frequencies_f3x4(first_state), 1e-300));
+                }
+            }
             res.alpha = 0.0;
             res.beta = 0.0;
             res.alpha_null = 0.0;
             res.lrt = 0.0;
             res.p_value = 1.0;
             res.total_branch_length = 0.0;
-            res.log_l_alt = 0.0;
-            res.log_l_null = 0.0;
+            res.log_l_alt = const_ll;
+            res.log_l_null = const_ll;
             return res;
         }
 

@@ -19,7 +19,7 @@ import { ResultsTable } from '../components/results-table.js';
 import { Drawer } from '../components/drawer.js';
 import { GardTreePair, GardTreeCard, gardSegmentLabel } from '../components/gard-trees.js';
 import { PALETTE } from '../data/palette.js';
-import { formatThreshold } from '../core/format.js';
+import { formatThreshold, escapeHtml } from '../core/format.js';
 import { escapeSvgText } from '../core/export.js';
 
 // The family-wise alpha for the topology tests, on a log slider
@@ -623,7 +623,7 @@ function gardDiagItem(label, value, valueClass = '', itemClass = '') {
 
 // The file's name, never its path
 function gardBasename(path) {
-  return path ? escapeSvgText(String(path).split(/[\\/]/).pop()) : null;
+  return path ? escapeHtml(String(path).split(/[\\/]/).pop()) : null;
 }
 
 function gardSeconds(s) {
@@ -640,14 +640,14 @@ function gardRateVariation(rv) {
 
 function gardTreeEngine(engine) {
   if (!engine) return null;
-  return `${engine.method === 'ohmic_spectral' ? 'Ohmic spectral' : 'Neighbor joining'} (${engine.complexity})`;
+  return `${engine.method === 'ohmic_spectral' ? 'Ohmic spectral' : 'Neighbor joining'} (${escapeHtml(engine.complexity)})`;
 }
 
 function gardTestRun(data) {
   const t = data.topology;
   if (!t?.testType) return null;
   const replicates = t.replicates == null ? '' : `, ${t.replicates} replicates`;
-  return `${t.testType.toUpperCase()}${replicates}`;
+  return `${escapeHtml(t.testType.toUpperCase())}${replicates}`;
 }
 
 function gardVersion(data) {
@@ -658,8 +658,8 @@ function gardVersion(data) {
 export function gardDiagnostics(data) {
   return [
     gardDiagItem('Analysis Method', 'GARD (Genetic Algorithm for Recombination Detection)'),
-    gardDiagItem('Version', gardVersion(data)),
-    gardDiagItem('Output format', data.formatLabel),
+    gardDiagItem('Version', escapeHtml(gardVersion(data))),
+    gardDiagItem('Output format', escapeHtml(data.formatLabel)),
     gardDiagItem('Sites', data.numSites),
     gardDiagItem('Taxa / Sequences', data.numTaxa),
     gardDiagItem('Alignment', gardBasename(data.dataset.file ?? data.provenance.alignmentFile), 'diag-val-wrap'),
@@ -669,9 +669,9 @@ export function gardDiagnostics(data) {
     gardDiagItem('Topology test', gardTestRun(data)),
     gardDiagItem('Models evaluated', data.modelsEvaluated?.toLocaleString()),
     gardDiagItem('Run time', gardSeconds(data.timeElapsed)),
-    gardDiagItem('Alignment SHA-256', data.provenance.alignmentSha256, 'diag-val-wrap font-mono'),
-    gardDiagItem('Method', data.description, 'diag-val-prose', 'diag-item-wide'),
-    gardDiagItem('Citation', data.citation, 'diag-val-prose', 'diag-item-wide')
+    gardDiagItem('Alignment SHA-256', escapeHtml(data.provenance.alignmentSha256), 'diag-val-wrap font-mono'),
+    gardDiagItem('Method', escapeHtml(data.description), 'diag-val-prose', 'diag-item-wide'),
+    gardDiagItem('Citation', escapeHtml(data.citation), 'diag-val-prose', 'diag-item-wide')
   ].filter(Boolean).join('');
 }
 

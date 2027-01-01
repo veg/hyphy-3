@@ -88,12 +88,13 @@ test('the threshold comes from the caller, else the run, else the controller see
   assert.equal(effectiveThreshold(null, null, null), null);
 });
 
-test('a threshold attribute is explicit only when it is a positive number', () => {
+test('a threshold attribute is explicit only when it is a non-negative finite number', () => {
   assert.equal(thresholdAttribute('0.05'), 0.05);
   assert.equal(thresholdAttribute(null), null);
   assert.equal(thresholdAttribute(''), null);
   assert.equal(thresholdAttribute('abc'), null);
-  assert.equal(thresholdAttribute('0'), null);
+  assert.equal(thresholdAttribute('0'), 0);
+  assert.equal(thresholdAttribute('-0.1'), null);
 });
 
 test('FEL and MEME files expose the cutoff the run used, v3 or legacy', () => {

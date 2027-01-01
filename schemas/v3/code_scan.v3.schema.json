@@ -81,12 +81,12 @@
         "properties": {
           "name": { "type": "string" },
           "description": { "type": "string" },
-          "log_l": { "type": "number" },
+          "log_l": { "type": ["number", "null"] },
           "parameters": { "type": "integer", "minimum": 1 },
-          "aicc": { "type": "number" },
-          "delta_ll_vs_m1": { "type": "number" },
-          "delta_ll_vs_m0": { "type": "number" },
-          "db_max_error": { "type": "number" }
+          "aicc": { "type": ["number", "null"] },
+          "delta_ll_vs_m1": { "type": ["number", "null"] },
+          "delta_ll_vs_m0": { "type": ["number", "null"] },
+          "db_max_error": { "type": ["number", "null"] }
         }
       }
     },

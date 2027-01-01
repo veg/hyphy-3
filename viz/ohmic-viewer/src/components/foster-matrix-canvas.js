@@ -1,3 +1,5 @@
+import { ohmicEscapeHtml } from '../data/ohmic-data.js';
+
 /**
  * Interactive Pairwise Electrical Network Heatmap Canvas (N x N).
  * Supports Foster Edge Probability (P_ij = c_ij * Omega_ij), Effective Resistance (Omega_ij),
@@ -339,7 +341,7 @@ export class FosterMatrixCanvas {
       this.tooltip.style.left = `${Math.min(mx + 14, this.canvas.clientWidth - 230)}px`;
       this.tooltip.style.top = `${Math.max(10, my - 16)}px`;
       this.tooltip.innerHTML = `
-        <div class="ohmic-tt-title">${taxa[i]} ↔ ${taxa[j]}</div>
+        <div class="ohmic-tt-title">${ohmicEscapeHtml(taxa[i])} ↔ ${ohmicEscapeHtml(taxa[j])}</div>
         <div class="ohmic-tt-row"><span>Foster P_ij (c_ij Ω_ij):</span><strong>${Number(fVal).toFixed(4)}</strong></div>
         <div class="ohmic-tt-row"><span>Effective Resistance Ω_ij:</span><strong>${Number(oVal).toFixed(4)}</strong></div>
         <div class="ohmic-tt-row"><span>Conductance c_ij:</span><strong>${Number(cVal).toFixed(3)}</strong></div>

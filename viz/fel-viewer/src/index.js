@@ -33,7 +33,7 @@ export class HyPhyViewerElement extends HTMLElement {
     if (!this.viewer) {
       const theme = this.getAttribute('theme') || 'light';
       const threshold = thresholdAttribute(this.getAttribute('threshold'));
-      const filter = this.getAttribute('filter') || 'diversifying';
+      const filter = this.getAttribute('filter') || null;
 
       this.viewer = this.createViewer({
         theme,

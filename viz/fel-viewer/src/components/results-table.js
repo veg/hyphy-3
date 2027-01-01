@@ -35,6 +35,7 @@
 //   title, placeholder (the subtitle before data), exportName (the CSV file stem)
 
 import { downloadCSV } from '../core/export.js';
+import { escapeHtml } from '../core/format.js';
 
 // The n rows with the smallest value: the 'Closest calls' when nothing passes
 export function closestCalls(rows, value, n = 5) {
@@ -65,7 +66,7 @@ export function resultsHeaderMarkup(columns, indent, mark = () => '') {
 export function resultsRowMarkup(row, columns, view, rowKey, selected) {
   const cells = columns.filter(c => c.cell).map(c => `\n            ${c.cell(row, view)}`);
   return `
-          <tr data-${rowKey}="${row[rowKey]}" class="${selected ? 'row-selected' : ''}">${cells.join('')}
+          <tr data-${rowKey}="${escapeHtml(row[rowKey])}" class="${selected ? 'row-selected' : ''}">${cells.join('')}
           </tr>
         `;
 }
@@ -136,7 +137,9 @@ export class ResultsTable {
     this.rowHeight = 32;
     this.filters = this.options.filters;
     this.blankFilters = this.options.blank?.filters || this.filters;
-    this.defaultFilter = this.options.defaultFilter || this.filters[0].id;
+    this.defaultFilter = this.filters.some(f => f.id === this.options.defaultFilter)
+      ? this.options.defaultFilter
+      : (this.filters[0]?.id ?? null);
     this.defaultSort = this.options.defaultSort;
     this.sort = null; // the column the viewer sorted by, over the default order
     this.threshold = this.options.threshold;
@@ -218,6 +221,7 @@ ${search ? resultsSearchMarkup(search) : ''}
       const tr = e.target.closest(`tr[data-${this.rowKey}]`);
       if (!tr) return;
       const row = this.rowsByKey.get(tr.getAttribute(`data-${this.rowKey}`));
+      if (!row) return;
       this.selectedKey = row[this.rowKey];
       this.highlightRows(false);
 

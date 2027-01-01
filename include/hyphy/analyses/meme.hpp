@@ -61,6 +61,7 @@ public:
     Scalar conversion_factor = 1.0;
     Scalar global_log_l = 0.0;
     Scalar global_aicc = 0.0;
+    size_t global_mg_params = 0;
     std::vector<MEMESiteResult> site_results;
 
     bool has_gtr_fit = false;
@@ -91,12 +92,16 @@ public:
 
     void select_test_branches(const std::string& spec) {
         test_branches = spec;
-        auto sel = tree.select_branches(spec, "", {}, false);
-        is_test_branch = std::move(sel.is_selected);
+        auto sel = tree.select_branches(spec, "", {}, /*auto_detect_test_tags_when_all=*/true);
+        is_test_branch = sel.is_selected;
         num_tested = sel.num_selected;
         num_background = sel.num_unselected;
         fel_analyzer.settings.test_branches = spec;
-        fel_analyzer.partition_branches();
+        fel_analyzer.is_test_branch = is_test_branch;
+        fel_analyzer.test_branch_names = sel.selected_names;
+        fel_analyzer.bg_branch_names = sel.unselected_names;
+        fel_analyzer.num_tested = num_tested;
+        fel_analyzer.num_background = num_background;
     }
 
     static MEMEAnalyzer create_and_fit(
@@ -108,7 +113,7 @@ public:
         std::string branches_spec = "All"
     ) {
         // Validate branch selection upfront before fitting GTR/MG94
-        input_tree.select_branches(branches_spec, "", {}, false);
+        input_tree.select_branches(branches_spec, "", {}, /*auto_detect_test_tags_when_all=*/true);
 
         if (progress_cb) progress_cb("Phase 1: Fitting Nucleotide GTR Model", 0.1);
         GTRFitter gtr_fitter(input_tree, aln);
@@ -140,6 +145,7 @@ public:
         analyzer.global_log_l = mg_res.log_likelihood;
         size_t K_mg = 5 + ((sel.num_selected > 0 && sel.num_unselected > 0) ? 2 : 1) + (mg_res.tree.num_nodes() - 1);
         size_t N_codons = analyzer.aln.num_codons;
+        analyzer.global_mg_params = K_mg;
         analyzer.global_aicc = hyphy::core::stats::compute_aicc(mg_res.log_likelihood, K_mg, N_codons);
 
         analyzer.has_gtr_fit = true;
@@ -264,21 +270,40 @@ public:
         res.site_index = p_idx;
         res.branch_ebf.assign(num_nodes, 1.0);
 
-        // Invariant pattern check before invoking FEL
+        // Invariant pattern check via tree-mapped 64-bit sense-codon bitmask intersection
+        const uint64_t all_sense = (S >= 64) ? ~uint64_t(0) : ((uint64_t(1) << S) - 1);
+        uint64_t common_mask = all_sense;
+        bool any_valid = false;
         int8_t first_state = -1;
-        bool is_invariant = true;
-        for (int8_t s : pattern.states) {
-            if (s >= 0) {
-                if (first_state == -1) {
-                    first_state = s;
-                } else if (s != first_state) {
-                    is_invariant = false;
-                    break;
-                }
+        bool all_single_same = true;
+        for (const auto& node : tree.nodes) {
+            if (!node.is_leaf) continue;
+            size_t t_idx = leaf_to_taxon[node.id];
+            if (t_idx == static_cast<size_t>(-1) || t_idx >= pattern.states.size()) continue;
+            uint64_t tip_mask = 0;
+            int8_t s = pattern.states[t_idx];
+            if (s >= 0 && s < S) {
+                tip_mask = (uint64_t(1) << s);
+            } else if (t_idx < pattern.ambiguous_masks.size()) {
+                tip_mask = pattern.ambiguous_masks[t_idx] & all_sense;
+            }
+            if (tip_mask == 0 || tip_mask == all_sense) continue;
+            any_valid = true;
+            common_mask &= tip_mask;
+            if (s >= 0 && s < S) {
+                if (first_state == -1) first_state = s;
+                else if (first_state != s) all_single_same = false;
+            } else {
+                all_single_same = false;
             }
         }
+        const bool is_invariant = !any_valid || (common_mask != 0 && all_single_same && first_state >= 0);
 
         if (is_invariant) {
+            Scalar const_ll = 0.0;
+            if (any_valid && first_state >= 0 && first_state < aln.codon_frequencies_f3x4.size()) {
+                const_ll = std::log(std::max<Scalar>(aln.codon_frequencies_f3x4(first_state), 1e-300));
+            }
             res.alpha = 0.0;
             res.beta1 = 0.0;
             res.p1 = 1.0;
@@ -287,8 +312,8 @@ public:
             res.lrt = 0.0;
             res.p_value = 1.0;
             res.branches_under_selection = 0;
-            res.log_l_meme = 0.0;
-            res.log_l_fel = 0.0;
+            res.log_l_meme = const_ll;
+            res.log_l_fel = const_ll;
             res.p_value_meme_vs_fel = 1.0;
             res.total_branch_length = 0.0;
             return res;
@@ -427,6 +452,10 @@ public:
 
         Scalar w1_0 = std::clamp(beta_fel / std::max(alpha_fel, 1e-4), 0.0, 1.0);
 
+        // Seed with exact nested 1-class FEL MLE first so log_l_meme >= fel.log_l_alt
+        const Scalar fel_nested_p1 = (beta_fel > alpha_fel) ? Scalar(1e-6) : Scalar(1.0 - 1e-6);
+        start_grid.push_back({alpha_fel, w1_0, fel_nested_p1, beta_fel});
+
         if (alpha_fel >= beta_fel) {
             // Conserved Site Regime: targeted grid points + episodic beta_plus > alpha probes (F-040)
             start_grid.push_back({alpha_fel, w1_0, 0.75, beta_fel});
@@ -493,6 +522,18 @@ public:
             res.beta1 = res.alpha * omega1;
             res.p_plus = 1.0 - res.p1;
             res.log_l_meme = -opt_alt.f;
+        }
+
+        // Guarantee nestedness: MEME alt log-L >= FEL alt log-L
+        if (std::isfinite(res.log_l_fel) && res.log_l_meme < res.log_l_fel) {
+            res.alpha = alpha_fel;
+            omega1 = w1_0;
+            res.p1 = fel_nested_p1;
+            res.beta_plus = beta_fel;
+            res.beta_bg = has_bg ? beta_bg_0 : 0.0;
+            res.beta1 = res.alpha * omega1;
+            res.p_plus = 1.0 - res.p1;
+            res.log_l_meme = res.log_l_fel;
         }
 
         // Hypothesis Testing: Alternative vs. Null (beta_plus == alpha)
@@ -615,7 +656,7 @@ public:
                 res.lrt = 0.0;
                 res.p_value = 2.0 / 3.0;
                 res.branches_under_selection = 0;
-            } else if (std::abs(res.log_l_meme - log_l_null) <= 1e-12) {
+            } else if (std::abs(res.log_l_meme - log_l_null) <= 1e-12 || res.beta_plus <= res.alpha) {
                 res.lrt = 0.0;
                 res.p_value = 2.0 / 3.0;
                 res.branches_under_selection = 0;
@@ -809,12 +850,7 @@ public:
     }
 
     std::vector<MEMESiteResult> run(bool show_progress = false, bool force_progress = false) {
-        std::vector<size_t> leaf_to_taxon(tree.num_nodes(), static_cast<size_t>(-1));
-        for (const auto& node : tree.nodes) {
-            if (node.is_leaf) {
-                leaf_to_taxon[node.id] = LikelihoodEngine::find_taxon_index(aln, node.name);
-            }
-        }
+        std::vector<size_t> leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
 
         const auto& gcode = *(aln.code ? aln.code : GeneticCode::universal());
         const int S = gcode.num_sense_codons;
@@ -870,10 +906,13 @@ public:
                 const Scalar ws = LikelihoodEngine::effective_site_weight(aln, s, true);
                 if (ws < 1.0) {
                     site_results[s].lrt *= ws;
-                    site_results[s].p_value = (site_results[s].lrt > 0.0)
+                    const Scalar zero_lrt_p = (site_results[s].alpha == 0.0 && site_results[s].beta1 == 0.0 && site_results[s].beta_plus == 0.0)
+                        ? Scalar(1.0)
+                        : Scalar(2.0 / 3.0);
+                    site_results[s].p_value = (site_results[s].lrt > 0.0 && site_results[s].beta_plus > site_results[s].alpha)
                         ? ((2.0 / 3.0) * (0.45 * std::erfc(std::sqrt(site_results[s].lrt / 2.0)) +
                                           0.55 * std::exp(-site_results[s].lrt / 2.0)))
-                        : (2.0 / 3.0);
+                        : zero_lrt_p;
                 }
             }
         }

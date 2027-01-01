@@ -87,26 +87,46 @@ int run_fubar(int argc, char* argv[]) {
             settings.method = string_to_fubar_method(argv[++i]);
         } else if (arg == "--concentration" && i + 1 < argc) {
             settings.concentration = parse_double_full("--concentration", argv[++i]);
+            if (settings.concentration <= 0.0) {
+                std::cerr << Console::danger("Error: --concentration must be > 0.\n");
+                return 1;
+            }
         } else if (arg == "--non-zero") {
             settings.non_zero = true;
         } else if (arg == "--tree-scaling" && i + 1 < argc) {
             settings.tree_scaling = argv[++i];
+            if (settings.tree_scaling != "grid" && settings.tree_scaling != "mg94") {
+                std::cerr << Console::danger("Error: invalid --tree-scaling '") << settings.tree_scaling
+                          << "'. Expected 'grid' or 'mg94'.\n";
+                return 1;
+            }
         } else if (arg == "--chains" && i + 1 < argc) {
             settings.mcmc_chains = static_cast<int>(parse_nonneg_ull("--chains", argv[++i], std::numeric_limits<int>::max(), 1));
         } else if (arg == "--chain-length" && i + 1 < argc) {
-            settings.mcmc_chain_length = parse_nonneg_ull("--chain-length", argv[++i]);
+            settings.mcmc_chain_length = parse_nonneg_ull("--chain-length", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--burn-in" && i + 1 < argc) {
             settings.mcmc_burn_in = parse_nonneg_ull("--burn-in", argv[++i]);
         } else if (arg == "--samples" && i + 1 < argc) {
-            settings.mcmc_samples = parse_nonneg_ull("--samples", argv[++i]);
+            settings.mcmc_samples = parse_nonneg_ull("--samples", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "--grid" || arg == "-g" || arg == "--method" || arg == "-m" ||
+                   arg == "--concentration" || arg == "--tree-scaling" || arg == "--chains" ||
+                   arg == "--chain-length" || arg == "--burn-in" || arg == "--samples" ||
+                   arg == "--posterior" || arg == "-p") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (settings.mcmc_chain_length <= settings.mcmc_burn_in) {
+        std::cerr << Console::danger("Error: --chain-length must be greater than --burn-in.\n");
+        return 1;
     }
 
     if (cli.alignment_file.empty()) {

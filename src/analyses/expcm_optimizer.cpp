@@ -130,7 +130,7 @@ double ExpCMOptimizer::line_search_strong_wolfe_with_eval(
     const int max_evals = 30;
     out_has_eval = false;
 
-    double step_size = 0.5;
+    double step_size = 1.0;
     const double upper_bounds[3] = {bounds_.beta_max, bounds_.omega_max, bounds_.kappa_max};
     const double lower_bounds[3] = {bounds_.beta_min, bounds_.omega_min, bounds_.kappa_min};
 
@@ -147,33 +147,128 @@ double ExpCMOptimizer::line_search_strong_wolfe_with_eval(
         }
     }
 
-    step_size = std::min(step_size, max_step);
     const double dphi0 = grad0.dot(direction);
-
-    for (int i = 0; i < max_evals; ++i) {
-        Eigen::Vector3d new_params = current_log_params_ + step_size * direction;
-        enforce_bounds(new_params);
-
-        Scalar f_new = evaluate_objective(new_params);
-
-        if (f_new <= f0 + c1 * step_size * dphi0) {
-            auto [f_joint, grad_new] = evaluate_objective_and_gradient(new_params);
-
-            if (std::fabs(grad_new.dot(direction)) <= c2 * std::fabs(dphi0)) {
-                out_params = new_params;
-                out_f = f_joint;
-                out_grad = grad_new;
-                out_has_eval = true;
-                return step_size;
-            }
-        }
-
-        step_size *= 0.5;
-
-        if (step_size < 1e-10) break;
+    if (!(dphi0 < 0.0) || !(max_step > 1e-12)) {
+        return 0.0;
     }
 
-    return step_size;
+    step_size = std::min(step_size, max_step);
+
+    Eigen::Vector3d best_params = current_log_params_;
+    Scalar best_f = f0;
+    Eigen::Vector3d best_grad = grad0;
+    double best_step = 0.0;
+    bool has_best = false;
+    int evals = 0;
+
+    auto record_if_better = [&](double a, const Eigen::Vector3d& p, Scalar f, const Eigen::Vector3d& g) {
+        if (std::isfinite(f) && f <= f0 + c1 * a * dphi0 && f < best_f) {
+            best_step = a;
+            best_params = p;
+            best_f = f;
+            best_grad = g;
+            has_best = true;
+        }
+    };
+
+    auto zoom = [&](double alpha_lo, Scalar f_lo, double dphi_lo,
+                    double alpha_hi, Scalar f_hi) -> double {
+        (void)dphi_lo;
+        (void)f_hi;
+        for (int zi = 0; zi < 20 && evals < max_evals; ++zi) {
+            if (std::fabs(alpha_hi - alpha_lo) <= 1e-12 * std::max(1.0, std::fabs(alpha_hi))) {
+                break;
+            }
+            double alpha_j = 0.5 * (alpha_lo + alpha_hi);
+            Eigen::Vector3d x_j = current_log_params_ + alpha_j * direction;
+            enforce_bounds(x_j);
+            auto [f_j, g_j] = evaluate_objective_and_gradient(x_j);
+            ++evals;
+            record_if_better(alpha_j, x_j, f_j, g_j);
+
+            if (!std::isfinite(f_j) || f_j > f0 + c1 * alpha_j * dphi0 || f_j >= f_lo) {
+                alpha_hi = alpha_j;
+                f_hi = f_j;
+            } else {
+                double dphi_j = g_j.dot(direction);
+                if (std::fabs(dphi_j) <= c2 * std::fabs(dphi0)) {
+                    out_params = x_j;
+                    out_f = f_j;
+                    out_grad = g_j;
+                    out_has_eval = true;
+                    return alpha_j;
+                }
+                if (dphi_j * (alpha_hi - alpha_lo) >= 0.0) {
+                    alpha_hi = alpha_lo;
+                    f_hi = f_lo;
+                }
+                alpha_lo = alpha_j;
+                f_lo = f_j;
+                dphi_lo = dphi_j;
+            }
+        }
+        if (has_best) {
+            out_params = best_params;
+            out_f = best_f;
+            out_grad = best_grad;
+            out_has_eval = true;
+            return best_step;
+        }
+        return 0.0;
+    };
+
+    // Nocedal-Wright Algorithm 3.5 bracketing phase
+    double alpha_prev = 0.0;
+    Scalar f_prev = f0;
+    double dphi_prev = dphi0;
+
+    for (int i = 0; i < max_evals && evals < max_evals; ++i) {
+        Eigen::Vector3d new_params = current_log_params_ + step_size * direction;
+        enforce_bounds(new_params);
+        if ((new_params - current_log_params_).cwiseAbs().maxCoeff() == 0.0) {
+            break;
+        }
+
+        auto [f_new, grad_new] = evaluate_objective_and_gradient(new_params);
+        ++evals;
+        record_if_better(step_size, new_params, f_new, grad_new);
+
+        if (!std::isfinite(f_new) || f_new > f0 + c1 * step_size * dphi0 || (i > 0 && f_new >= f_prev)) {
+            return zoom(alpha_prev, f_prev, dphi_prev, step_size, f_new);
+        }
+
+        double dphi_new = grad_new.dot(direction);
+        if (std::fabs(dphi_new) <= c2 * std::fabs(dphi0)) {
+            out_params = new_params;
+            out_f = f_new;
+            out_grad = grad_new;
+            out_has_eval = true;
+            return step_size;
+        }
+
+        if (dphi_new >= 0.0) {
+            return zoom(step_size, f_new, dphi_new, alpha_prev, f_prev);
+        }
+
+        if (step_size >= max_step - 1e-12) {
+            break;
+        }
+
+        alpha_prev = step_size;
+        f_prev = f_new;
+        dphi_prev = dphi_new;
+        step_size = std::min(2.0 * step_size, max_step);
+    }
+
+    if (has_best) {
+        out_params = best_params;
+        out_f = best_f;
+        out_grad = best_grad;
+        out_has_eval = true;
+        return best_step;
+    }
+
+    return 0.0;
 }
 
 void ExpCMOptimizer::update_lbfgs_state(
@@ -240,17 +335,28 @@ ExpCMOptimizer::Result ExpCMOptimizer::optimize(
             ls_params, ls_f, ls_grad, ls_has_eval
         );
 
-        Eigen::Vector3d new_log_params = current_log_params_ + step_size * direction;
-        enforce_bounds(new_log_params);
-
-        Scalar new_likelihood = 0.0;
-        Eigen::Vector3d new_gradient;
-        if (ls_has_eval && (ls_params - new_log_params).cwiseAbs().maxCoeff() == 0.0) {
-            new_likelihood = ls_f;
-            new_gradient = ls_grad;
-        } else {
-            std::tie(new_likelihood, new_gradient) = evaluate_objective_and_gradient(new_log_params);
+        // If L-BFGS direction failed to yield a decreasing step, reset history and try steepest descent once.
+        if ((step_size <= 0.0 || !ls_has_eval) && !past_steps_.empty()) {
+            past_steps_.clear();
+            past_gradients_.clear();
+            rho_.clear();
+            direction = -current_gradient_;
+            step_size = line_search_strong_wolfe_with_eval(
+                direction, current_likelihood_, current_gradient_,
+                ls_params, ls_f, ls_grad, ls_has_eval
+            );
         }
+
+        if (step_size <= 0.0 || !ls_has_eval || !std::isfinite(ls_f) || ls_f >= current_likelihood_) {
+            result.convergence_reason = "Line search could not find a decreasing step";
+            result.iterations = iteration + 1;
+            std::cout << "\n✓ Converged: " << result.convergence_reason << "\n";
+            break;
+        }
+
+        Eigen::Vector3d new_log_params = ls_params;
+        Scalar new_likelihood = ls_f;
+        Eigen::Vector3d new_gradient = ls_grad;
 
         Eigen::Vector3d s = new_log_params - current_log_params_;
         Eigen::Vector3d y = new_gradient - current_gradient_;

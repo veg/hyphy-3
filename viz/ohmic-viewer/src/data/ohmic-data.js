@@ -3,82 +3,116 @@
  * Includes Newick parser with Wheatstone bridge hub/node mapping.
  */
 
+export function ohmicEscapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const OHMIC_NEWICK_LABEL_END = new Set([',', '(', ')', ';']);
+
+function ohmicNewickNode(id, parent, isLeaf) {
+  return {
+    id,
+    name: '',
+    branchLength: 0,
+    parent,
+    children: [],
+    isLeaf,
+    depth: parent ? parent.depth + 1 : 0,
+    x: 0,
+    y: 0
+  };
+}
+
+// Reads name, {tag}, [comment], and :length in any order, stopping at a Newick delimiter.
+function readOhmicNewickLabel(s, i, node) {
+  let name = '';
+  let length = null;
+  while (i < s.length && !OHMIC_NEWICK_LABEL_END.has(s[i])) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      i++;
+      while (i < s.length) {
+        if (s[i] === ch && s[i + 1] === ch) {
+          name += ch;
+          i += 2;
+        } else if (s[i] === ch) {
+          i++;
+          break;
+        } else {
+          name += s[i++];
+        }
+      }
+    } else if (ch === '{' || ch === '[') {
+      const close = s.indexOf(ch === '{' ? '}' : ']', i);
+      const end = close < 0 ? s.length : close;
+      i = end + 1;
+    } else if (ch === ':') {
+      let j = i + 1;
+      while (j < s.length && !OHMIC_NEWICK_LABEL_END.has(s[j]) && s[j] !== '{' && s[j] !== '[') j++;
+      length = s.slice(i + 1, j).trim();
+      i = j;
+    } else {
+      name += ch;
+      i++;
+    }
+  }
+
+  const trimmed = name.trim();
+  node.name = trimmed || (node.isLeaf ? `Taxon_${node.id}` : `Node_${node.id}`);
+  const val = length ? Number(length) : NaN;
+  node.branchLength = Number.isFinite(val) ? Math.max(0, val) : 0;
+  return i;
+}
+
 export function parseNewick(newickStr) {
   if (!newickStr || typeof newickStr !== 'string') {
     return { root: null, nodes: [], leaves: [], nodeByName: new Map() };
   }
-  const s = newickStr.trim().replace(/;$/, '');
-  let pos = 0;
+  const s = newickStr;
+  let i = 0;
   let nextId = 0;
   const nodes = [];
   const leaves = [];
   const nodeByName = new Map();
+  const top = { children: [] };
+  const stack = [top];
 
-  function parseSubtree(parent = null) {
-    const node = {
-      id: nextId++,
-      name: '',
-      branchLength: 0,
-      parent,
-      children: [],
-      isLeaf: false,
-      depth: parent ? parent.depth + 1 : 0,
-      x: 0,
-      y: 0
-    };
-    nodes.push(node);
-
-    if (s[pos] === '(') {
-      pos++; // consume '('
-      while (pos < s.length) {
-        const child = parseSubtree(node);
-        node.children.push(child);
-        while (pos < s.length && /\s/.test(s[pos])) pos++;
-        if (s[pos] === ',') {
-          pos++;
-        } else if (s[pos] === ')') {
-          pos++;
-          break;
-        } else {
-          break;
-        }
-      }
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === ';') break;
+    if (ch === '[') {
+      const close = s.indexOf(']', i);
+      i = close < 0 ? s.length : close + 1;
+    } else if (ch === '(') {
+      const parent = stack.length > 1 ? stack[stack.length - 1] : null;
+      const node = ohmicNewickNode(nextId++, parent, false);
+      nodes.push(node);
+      stack[stack.length - 1].children.push(node);
+      stack.push(node);
+      i++;
+    } else if (ch === ')') {
+      const node = stack.length > 1 ? stack.pop() : ohmicNewickNode(nextId++, null, false);
+      i = readOhmicNewickLabel(s, i + 1, node);
+      if (node.name) nodeByName.set(node.name, node);
+    } else if (ch === ',' || /\s/.test(ch)) {
+      i++;
     } else {
-      node.isLeaf = true;
+      const parent = stack.length > 1 ? stack[stack.length - 1] : null;
+      const leaf = ohmicNewickNode(nextId++, parent, true);
+      i = readOhmicNewickLabel(s, i, leaf);
+      nodes.push(leaf);
+      leaves.push(leaf);
+      stack[stack.length - 1].children.push(leaf);
+      if (leaf.name) nodeByName.set(leaf.name, leaf);
     }
-
-    // Parse node name and optional :branchLength
-    let label = '';
-    while (pos < s.length && !/[,():;]/.test(s[pos])) {
-      label += s[pos++];
-    }
-    label = label.trim();
-    if (label) {
-      node.name = label;
-    } else {
-      node.name = node.isLeaf ? `Taxon_${node.id}` : `Node_${node.id}`;
-    }
-
-    if (s[pos] === ':') {
-      pos++;
-      let lenStr = '';
-      while (pos < s.length && !/[,();]/.test(s[pos])) {
-        lenStr += s[pos++];
-      }
-      const val = parseFloat(lenStr.trim());
-      node.branchLength = Number.isFinite(val) ? Math.max(0, val) : 0;
-    }
-
-    if (node.isLeaf) {
-      leaves.push(node);
-    }
-    if (node.name) {
-      nodeByName.set(node.name, node);
-    }
-    return node;
   }
 
-  const root = parseSubtree(null);
+  const root = top.children[0] || null;
 
   // Assign leaf clade sets for each node
   function collectLeaves(n) {

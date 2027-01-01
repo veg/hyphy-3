@@ -1,4 +1,4 @@
-import { bridgePassesTau } from '../data/ohmic-data.js';
+import { bridgePassesTau, ohmicEscapeHtml } from '../data/ohmic-data.js';
 
 /**
  * Sortable Industrial Table of 4-Way Wheatstone Bridges.
@@ -92,10 +92,20 @@ export class BridgesTable {
       .sort((a, b) => {
         const va = a[this.sortKey];
         const vb = b[this.sortKey];
-        if (typeof va === 'string') {
+        const aMiss = va === null || va === undefined || (typeof va === 'number' && Number.isNaN(va));
+        const bMiss = vb === null || vb === undefined || (typeof vb === 'number' && Number.isNaN(vb));
+        if (aMiss !== bMiss) return aMiss ? 1 : -1;
+        if (aMiss) return 0;
+        if (typeof va === 'string' && typeof vb === 'string') {
           return this.sortDesc ? vb.localeCompare(va) : va.localeCompare(vb);
         }
-        return this.sortDesc ? vb - va : va - vb;
+        if (typeof va === 'number' && typeof vb === 'number') {
+          if (va === vb) return 0;
+          return this.sortDesc ? vb - va : va - vb;
+        }
+        return this.sortDesc
+          ? String(vb).localeCompare(String(va))
+          : String(va).localeCompare(String(vb));
       });
 
     if (filtered.length === 0) {
@@ -119,11 +129,11 @@ export class BridgesTable {
         return `
           <tr class="${isSelected ? 'selected' : ''}" data-bridge-idx="${b.index}">
             <td class="ohmic-mono"><strong>B${b.index + 1}</strong></td>
-            <td class="ohmic-mono">${b.hubNode} <span class="ohmic-muted">/ ${b.bridgeNode}</span></td>
+            <td class="ohmic-mono">${ohmicEscapeHtml(b.hubNode)} <span class="ohmic-muted">/ ${ohmicEscapeHtml(b.bridgeNode)}</span></td>
             <td class="ohmic-mono">
-              <span class="ohmic-pill ohmic-pill-a" title="Clade A: ${cA.join(', ')}">A: ${b.children[0]} (${cA.length})</span>
-              <span class="ohmic-pill ohmic-pill-b" title="Clade B: ${cB.join(', ')}">B: ${b.children[1]} (${cB.length})</span>
-              <span class="ohmic-pill ohmic-pill-c" title="Clade C: ${cC.join(', ')}">C: ${b.children[2]} (${cC.length})</span>
+              <span class="ohmic-pill ohmic-pill-a" title="Clade A: ${ohmicEscapeHtml(cA.join(', '))}">A: ${ohmicEscapeHtml(b.children[0])} (${cA.length})</span>
+              <span class="ohmic-pill ohmic-pill-b" title="Clade B: ${ohmicEscapeHtml(cB.join(', '))}">B: ${ohmicEscapeHtml(b.children[1])} (${cB.length})</span>
+              <span class="ohmic-pill ohmic-pill-c" title="Clade C: ${ohmicEscapeHtml(cC.join(', '))}">C: ${ohmicEscapeHtml(b.children[2])} (${cC.length})</span>
             </td>
             <td>
               <div class="ohmic-bar-cell">
@@ -192,7 +202,11 @@ export class BridgesTable {
       b.fittedBranchLengths[0].toFixed(6),
       b.fittedBranchLengths[1].toFixed(6)
     ]);
-    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csvCell = (v) => {
+      const s = String(v ?? '');
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = [headers.map(csvCell).join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

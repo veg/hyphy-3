@@ -845,13 +845,31 @@ public:
         lb(0) = 1e-4;
         ub(0) = 100.0;
 
-        Scalar fx = 0.0;
+        Vector grad(1);
+        Scalar best_fx = obj(x, grad);
+        Vector best_x = x;
+        auto tracked_obj = [&](const Vector& cur_x, Vector& cur_grad) -> Scalar {
+            Scalar val = obj(cur_x, cur_grad);
+            if (std::isfinite(val) && (!std::isfinite(best_fx) || val < best_fx)) {
+                best_fx = val;
+                best_x = cur_x;
+            }
+            return val;
+        };
+
+        Scalar fx = best_fx;
         int niter = 0;
         bool conv = false;
         try {
-            niter = solver.minimize(obj, x, fx, lb, ub);
+            niter = solver.minimize(tracked_obj, x, fx, lb, ub);
+            if (!std::isfinite(fx) || (std::isfinite(best_fx) && best_fx < fx)) {
+                x = best_x;
+                fx = best_fx;
+            }
             conv = true;
         } catch (const std::exception& e) {
+            x = best_x;
+            fx = best_fx;
             std::cerr << "L-BFGS-B warning: " << e.what() << "\n";
         }
 

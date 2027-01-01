@@ -218,7 +218,7 @@ TEST_CASE("HyphAeon-Gen Gate 3: blake2b_64_le, K=4 MaxMin Medoids, ACL Weights &
         }
 
         Eigen::MatrixXd sub_d = Eigen::MatrixXd::Zero(4, 4);
-        std::vector<std::vector<int64_t>> sub_enc(bundle.L, std::vector<int64_t>(4, 61));
+        std::vector<std::vector<int64_t>> sub_enc(bundle.L, std::vector<int64_t>(4, hyphaeon_sel::TCAG_GAP_INDEX));
         for (size_t a = 0; a < 4; ++a) {
             for (size_t b = 0; b < 4; ++b) {
                 sub_d(static_cast<Eigen::Index>(a), static_cast<Eigen::Index>(b)) =

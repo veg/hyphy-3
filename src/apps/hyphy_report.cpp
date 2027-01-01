@@ -58,7 +58,17 @@ int run_report(int argc, char* argv[]) {
         } else if (arg == "--version" || arg == "-v") {
             std::cout << "HyPhy 3 v" HYPHY3_VERSION " (commit: " HYPHY3_GIT_COMMIT ", build: " HYPHY3_BUILD_TYPE ")\n";
             return 0;
-        } else if ((arg == "--html" || arg == "--output" || arg == "-o") && i + 1 < argc) {
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                html_file = argv[++i];
+            } else {
+                html_file.clear(); // default to <result>.html
+            }
+        } else if (arg == "--output" || arg == "-o") {
+            if (i + 1 >= argc) {
+                std::cerr << Console::danger("Error: ") << arg << " requires a value.\n\n";
+                return 1;
+            }
             html_file = argv[++i];
         } else if (!arg.empty() && arg[0] != '-' && json_file.empty()) {
             json_file = arg;

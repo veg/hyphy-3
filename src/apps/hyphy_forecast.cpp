@@ -83,6 +83,10 @@ int run_forecast(int argc, char* argv[]) {
             settings.custom_property_file = argv[++i];
         } else if (arg == "--shrinkage" && i + 1 < argc) {
             settings.shrinkage_lambda = parse_double_full("--shrinkage", argv[++i]);
+            if (settings.shrinkage_lambda < 0.0) {
+                std::cerr << Console::danger("Error: --shrinkage must be >= 0.\n");
+                return 1;
+            }
         } else if ((arg == "--prior" || arg == "--shrinkage-prior") && i + 1 < argc) {
             settings.shrinkage_prior = argv[++i];
             std::string lp = settings.shrinkage_prior;
@@ -96,6 +100,10 @@ int run_forecast(int argc, char* argv[]) {
             settings.syn_model = argv[++i];
         } else if (arg == "--syn-shrinkage" && i + 1 < argc) {
             settings.syn_shrinkage = parse_double_full("--syn-shrinkage", argv[++i]);
+            if (settings.syn_shrinkage < 0.0) {
+                std::cerr << Console::danger("Error: --syn-shrinkage must be >= 0.\n");
+                return 1;
+            }
         } else if (arg == "--ancestral-weighting" && i + 1 < argc) {
             settings.ancestral_weighting = ForecastAnalyzer::normalize_ancestral_weighting(argv[++i]);
         } else if ((arg == "--ancestral-exponent" || arg == "--anc-exp") && i + 1 < argc) {
@@ -123,6 +131,15 @@ int run_forecast(int argc, char* argv[]) {
         } else if (arg == "--help" || arg == "-h") {
             print_forecast_usage(argv[0]);
             return 0;
+        } else if (arg == "--property-set" || arg == "--properties" || arg == "--property-file" ||
+                   arg == "--shrinkage" || arg == "--prior" || arg == "--shrinkage-prior" ||
+                   arg == "--syn-model" || arg == "--mss" || arg == "--syn-shrinkage" ||
+                   arg == "--ancestral-weighting" || arg == "--ancestral-exponent" || arg == "--anc-exp" ||
+                   arg == "--ancestral-pseudocount" || arg == "--mode" || arg == "--horizon" ||
+                   arg == "--reference" || arg == "--ref" || arg == "--dms-tsv" || arg == "--codon-tsv" ||
+                   arg == "--test-branches") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n";
             print_forecast_usage(argv[0]);

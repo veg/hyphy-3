@@ -114,11 +114,20 @@ int run_dfel(int argc, char* argv[]) {
             root_strategy = argv[++i];
         } else if ((arg == "--regimes" || arg == "-k") && i + 1 < argc) {
             regimes_opt = argv[++i];
+            if (regimes_opt != "auto" && regimes_opt != "1" && regimes_opt != "3") {
+                std::cerr << Console::danger("Error: invalid --regimes '") << regimes_opt
+                          << "'. Expected 'auto', '1', or '3'.\n";
+                return 1;
+            }
         } else if ((arg == "--heterogeneity" || arg == "--heterogeneity-threshold") && i + 1 < argc) {
             het_threshold = parse_probability("--heterogeneity", argv[++i]);
         } else if (arg == "--help" || arg == "-h") {
             print_dfel_usage(argv[0]);
             return 0;
+        } else if (arg == "--root" || arg == "-r" || arg == "--regimes" || arg == "-k" ||
+                   arg == "--heterogeneity" || arg == "--heterogeneity-threshold") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument: ") << arg << "\n\n";
             print_dfel_usage(argv[0]);

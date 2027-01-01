@@ -2,11 +2,32 @@
 
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
 namespace hyphy::core {
+
+/// Normalizes CRLF (`\r\n`) and standalone CR (`\r`) line endings to LF (`\n`).
+inline std::string normalize_line_endings(std::string_view raw) {
+    if (raw.find('\r') == std::string_view::npos) {
+        return std::string(raw);
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            out.push_back('\n');
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                ++i;
+            }
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
 
 /// Strips NEXUS `[ ... ]` comments (supporting nested brackets) outside single- and
 /// double-quoted strings while preserving line breaks and doubled `''` apostrophes.
@@ -42,12 +63,17 @@ inline std::string strip_nexus_comments(std::string_view raw) {
         }
         if (c == '[') {
             comment_depth++;
+        } else if (c == ']') {
+            throw std::runtime_error("Invalid NEXUS syntax: unmatched ']' outside comment");
         } else {
             if (c == '\'' || c == '"') {
                 active_quote = c;
             }
             text += c;
         }
+    }
+    if (comment_depth != 0) {
+        throw std::runtime_error("Invalid NEXUS syntax: unclosed '[' comment");
     }
     return text;
 }
@@ -386,11 +412,39 @@ inline std::string extract_nexus_tree_newick(std::string_view clean_text, size_t
         return "";
     }
 
-    size_t eq_pos = clean_text.find('=', tree_pos);
+    auto find_char_unquoted = [&](char target, size_t from) -> size_t {
+        char q = '\0';
+        for (size_t k = from; k < scope_end; ++k) {
+            char c = clean_text[k];
+            if (q != '\0') {
+                if (c == q) {
+                    if (q == '\'' && k + 1 < scope_end && clean_text[k + 1] == '\'') {
+                        ++k;
+                    } else {
+                        q = '\0';
+                    }
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                q = c;
+                continue;
+            }
+            if (c == target) {
+                return k;
+            }
+            if (c == ';') {
+                return std::string::npos;
+            }
+        }
+        return std::string::npos;
+    };
+
+    size_t eq_pos = find_char_unquoted('=', tree_pos);
     if (eq_pos == std::string::npos || eq_pos >= scope_end) {
         return "";
     }
-    size_t lparen = clean_text.find('(', eq_pos);
+    size_t lparen = find_char_unquoted('(', eq_pos + 1);
     if (lparen == std::string::npos || lparen >= scope_end) {
         return "";
     }

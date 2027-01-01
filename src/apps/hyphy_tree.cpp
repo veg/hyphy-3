@@ -138,6 +138,7 @@ int run_tree(int argc, char* argv[]) {
     bool label_requested = false;
     std::string output_nwk_path;
     std::string output_json_path;
+    std::string html_file;
     std::string model_str = "gtr";
     bool allow_polytomies = true;
     bool enable_dnc = true;
@@ -195,14 +196,25 @@ int run_tree(int argc, char* argv[]) {
             internal_nodes_mode = "None";
         } else if (arg == "--clear-tags") {
             clear_tags = true;
+        } else if (arg == "--html") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                html_file = argv[++i];
+            } else {
+                html_file = "__auto__";
+            }
         } else if (arg == "--no-html") {
-            // HTML is not emitted by tree utility; accepted for CLI parity.
+            html_file.clear();
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             output_nwk_path = argv[++i];
         } else if (arg == "--json" && i + 1 < argc) {
             output_json_path = argv[++i];
         } else if ((arg == "--model" || arg == "-m") && i + 1 < argc) {
             model_str = argv[++i];
+            if (model_str != "gtr" && model_str != "GTR" && model_str != "mg94" && model_str != "MG94") {
+                std::cerr << Console::danger("Error: invalid --model '") << model_str
+                          << "'. Expected 'gtr' or 'mg94'.\n";
+                return 1;
+            }
         } else if (arg == "--dnc" && i + 1 < argc) {
             std::string val = argv[++i];
             if (val == "yes" || val == "true" || val == "1") {
@@ -215,9 +227,9 @@ int run_tree(int argc, char* argv[]) {
                 return 1;
             }
         } else if (arg == "--dnc-min-taxa" && i + 1 < argc) {
-            dnc_min_taxa = parse_nonneg_ull("--dnc-min-taxa", argv[++i]);
+            dnc_min_taxa = parse_nonneg_ull("--dnc-min-taxa", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--dnc-island-size" && i + 1 < argc) {
-            dnc_island_size = parse_nonneg_ull("--dnc-island-size", argv[++i]);
+            dnc_island_size = parse_nonneg_ull("--dnc-island-size", argv[++i], std::numeric_limits<long long>::max(), 1);
         } else if (arg == "--spr-rounds" && i + 1 < argc) {
             spr_max_rounds = parse_nonneg_ull("--spr-rounds", argv[++i]);
         } else if (arg == "--spr-candidates" && i + 1 < argc) {
@@ -239,10 +251,31 @@ int run_tree(int argc, char* argv[]) {
                 parse_nonneg_ull("--threads", argv[++i], std::numeric_limits<int>::max()));
         } else if (arg == "--quiet" || arg == "-q") {
             quiet = true;
+        } else if (arg == "--alignment" || arg == "-a" || arg == "--tree" || arg == "-t" ||
+                   arg == "--keep-tips" || arg == "--keep" || arg == "--trim-tips" ||
+                   arg == "--remove-tips" || arg == "--trim" || arg == "--labels" ||
+                   arg == "--label-map" || arg == "--branch-labels" || arg == "--groups" ||
+                   arg == "--label" || arg == "--label-branches" || arg == "--list" ||
+                   arg == "--branches" || arg == "-b" || arg == "--internal-nodes" ||
+                   arg == "--label-mode" || arg == "--output" || arg == "-o" ||
+                   arg == "--json" || arg == "--model" || arg == "-m" || arg == "--dnc" ||
+                   arg == "--dnc-min-taxa" || arg == "--dnc-island-size" ||
+                   arg == "--spr-rounds" || arg == "--spr-candidates" || arg == "--polytomies" ||
+                   arg == "--threads" || arg == "-T") {
+            std::cerr << Console::danger("Error: ") << arg << " requires a value.\n";
+            return 1;
         } else {
             std::cerr << Console::danger("Error: Unknown argument '") << arg << "'. Use --help for usage.\n";
             return 1;
         }
+    }
+
+    if (!html_file.empty() && output_json_path.empty()) {
+        std::cerr << Console::danger("Error: --html requires --json <file>.\n");
+        return 1;
+    }
+    if (html_file == "__auto__" && !output_json_path.empty()) {
+        html_file = output_json_path + ".html";
     }
 
     // Native Tree Utility Mode (label-tree / trim-tree / trim-label-tree) when --tree <in.nwk> is provided
@@ -432,6 +465,22 @@ int run_tree(int argc, char* argv[]) {
             }
             if (!quiet) {
                 std::cout << Console::success("Saved analysis JSON to: ") << output_json_path << "\n";
+            }
+            if (!html_file.empty()) {
+#ifdef HYPHY3_HAS_HTML_REPORT
+                try {
+                    hyphy::report::write_html_report(output_json_path, html_file);
+                    if (!quiet) {
+                        std::cout << Console::success("Saved HTML report to: ") << html_file << "\n";
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << Console::danger("Error writing HTML report: ") << e.what() << "\n";
+                    return 1;
+                }
+#else
+                std::cerr << Console::danger("Error: HTML report generation is not available in this build.\n");
+                return 1;
+#endif
             }
         }
 

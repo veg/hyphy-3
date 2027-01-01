@@ -2,7 +2,7 @@
  * Dieter Rams / Braun Industrial KPI Header Bar for HyPhy OHMIC Viewer.
  */
 
-import { countActiveBridges, bridgeCountText } from '../data/ohmic-data.js';
+import { countActiveBridges, bridgeCountText, ohmicEscapeHtml } from '../data/ohmic-data.js';
 
 export class OhmicKpiBar {
   constructor(container, options = {}) {
@@ -32,11 +32,11 @@ export class OhmicKpiBar {
 
     const hyphaeonBadge = model.usedHyphaeon
       ? `<span class="ohmic-badge ohmic-badge-accent" title="384-D HyphAeon phylogenetic transformer embeddings fused with TN93 conductances">HYPHAEON ${model.embeddingDim}D</span>`
-      : `<span class="ohmic-badge" title="${model.solver}">${solverShort}</span>`;
+      : `<span class="ohmic-badge" title="${ohmicEscapeHtml(model.solver)}">${ohmicEscapeHtml(solverShort)}</span>`;
 
     const omegaText = model.mg94Params && Number.isFinite(model.mg94Params.omega_ratio)
       ? `ω = ${Number(model.mg94Params.omega_ratio).toFixed(3)}`
-      : model.datatype.toUpperCase();
+      : ohmicEscapeHtml(model.datatype.toUpperCase());
 
     this.container.innerHTML = `
       <div class="ohmic-kpi-grid">

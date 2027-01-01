@@ -175,15 +175,19 @@ nlohmann::json MEMEAnalyzer::to_modern_json(const Provenance& prov) const {
             });
 
         // Model fits
+        const int num_branches = (tree.nodes.size() > 0) ? (static_cast<int>(tree.nodes.size()) - 1) : 0;
         if (has_gtr_fit) {
             j["model_fits"]["nucleotide_gtr"] = nucleotide_gtr_fit(
                 aln, gtr_rates, gtr_log_l, gtr_aicc,
-                5 + static_cast<int>(tree.nodes.size()) - 1);
+                5 + num_branches);
         }
+        const int k_mg_fitted = (global_mg_params > 0)
+            ? static_cast<int>(global_mg_params)
+            : (5 + ((num_tested > 0 && num_background > 0) ? 2 : 1) + num_branches);
         j["model_fits"]["codon_mg94"] = fit_entry(
             "Muse-Gaut 1994 x GTR codon model with shared global omega",
             global_log_l, global_aicc,
-            6 + static_cast<int>(tree.nodes.size()) - 1);
+            k_mg_fitted);
         j["model_fits"]["codon_mg94"]["global_parameters"] = {
             {"omega", finite_or_null((base_params.alpha > 0.0) ? (base_params.beta / base_params.alpha) : 1.0)},
             {"tree_scale", 1.0}
@@ -192,7 +196,7 @@ nlohmann::json MEMEAnalyzer::to_modern_json(const Provenance& prov) const {
         // Statistical tests
         int diversifying_sites = 0;
         for (const auto& r : site_results) {
-            if (r.p_value <= p_value_threshold) diversifying_sites++;
+            if (r.p_value <= p_value_threshold && r.beta_plus > r.alpha) diversifying_sites++;
         }
         j["statistical_tests"]["site_level_summary"] = {
             {"method", "Mixed Effects Model of Evolution (MEME)"},
@@ -238,7 +242,7 @@ nlohmann::json MEMEAnalyzer::to_modern_json(const Provenance& prov) const {
             col_tbl.push_back(r.total_branch_length);
             col_ll_meme.push_back(r.log_l_meme);
             col_ll_fel.push_back(r.log_l_fel);
-            col_class.push_back((r.p_value <= p_value_threshold) ? "diversifying" : "neutral");
+            col_class.push_back((r.p_value <= p_value_threshold && r.beta_plus > r.alpha) ? "diversifying" : "neutral");
 
             col_history.push_back(r.subs.summary_string);
             col_surprise.push_back(r.subs.mean_surprise_bits);

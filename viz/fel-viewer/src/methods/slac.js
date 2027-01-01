@@ -16,7 +16,7 @@ import { roundedDomain, roundedTicks } from '../components/posterior-plot.js';
 import { ResultsTable, closestCalls } from '../components/results-table.js';
 import { Drawer } from '../components/drawer.js';
 import { BranchTree } from '../components/branch-tree.js';
-import { formatThreshold, formatSigned } from '../core/format.js';
+import { formatThreshold, formatSigned, escapeHtml } from '../core/format.js';
 
 // The slider runs on round stops (0.005, 0.010, ... 0.200), so every preset and the
 // maximum are reachable and the cutoff applied is the one the label prints
@@ -49,6 +49,7 @@ export function slacCount(n) {
 // A p-value as the method reports it: four decimals, exponential below 1e-3. An exact 0
 // is the degenerate P_S = 0 case, not underflow.
 export function slacP(p) {
+  if (typeof p !== 'number' || !Number.isFinite(p)) return '—';
   if (p === 0) return '0';
   return p < 0.001 ? p.toExponential(2) : p.toFixed(4);
 }
@@ -106,6 +107,7 @@ export const SLAC_KPI_CARDS = [
 // the scaled dN − dS effect bars
 
 export function slacNegLog10(p) {
+  if (typeof p !== 'number' || !Number.isFinite(p)) return 0;
   return -Math.log10(Math.max(p, 1e-15));
 }
 
@@ -312,7 +314,7 @@ export const SLAC_COLUMNS = [
       { header: 'Selection', value: (r, { threshold }) => slacCall(r, threshold).label },
       { header: 'dS undefined', value: (r) => (r.dSUndefined ? 'yes' : '') }
     ],
-    sort: (r) => Math.min(r.pPos, r.pNeg)
+    sort: (r) => Math.min(r.pPos ?? 1, r.pNeg ?? 1)
   },
   {
     id: 'aa',
@@ -445,7 +447,7 @@ export const SLAC_FILTERS = [
     label: 'All Significant',
     unit: 'site',
     statistic: 'p',
-    p: (r) => Math.min(r.pPos, r.pNeg),
+    p: (r) => Math.min(r.pPos ?? 1, r.pNeg ?? 1),
     sort: { column: 'class', dir: 'asc' },
     count: (stats) => stats.significant,
     test: (r, t) => ['diversifying', 'purifying'].includes(slacSiteClass(r, t)),
@@ -526,7 +528,7 @@ export function slacCountingSentence(r, t) {
   const expectedN = 1 - slacExpectedSyn(r);
   const leansN = r.N / total > expectedN;
   const [p, label, hue] = leansN ? [r.pPos, SLAC_P_POS, 'text-orange'] : [r.pNeg, SLAC_P_NEG, 'text-blue'];
-  const shown = p <= t ? `<strong class="${hue}">${slacP(p)}</strong>` : `<strong>${slacP(p)}</strong>`;
+  const shown = typeof p === 'number' && Number.isFinite(p) && p <= t ? `<strong class="${hue}">${slacP(p)}</strong>` : `<strong>${slacP(p)}</strong>`;
   return leansN
     ? `Of ${slacCount(total)} inferred substitutions, ${slacCount(r.N)} are non-synonymous (${slacPercent(r.N / total)}); ${slacPercent(expectedN)} would be expected if neutral → ${label} = ${shown}.`
     : `Of ${slacCount(total)} inferred substitutions, ${slacCount(r.S)} are synonymous (${slacPercent(r.S / total)}); ${slacPercent(1 - expectedN)} would be expected if neutral → ${label} = ${shown}.`;
@@ -651,7 +653,7 @@ function slacResiduesSection(r, data) {
   if (!counts.size) return '';
   const chips = [...counts.values()].sort((a, b) => b.n - a.n || a.codon.localeCompare(b.codon)).map(c => `
             <div class="extant-chip">
-              <span class="extant-codon font-mono">${c.codon} ${c.aa}</span>
+              <span class="extant-codon font-mono">${escapeHtml(c.codon)} ${escapeHtml(c.aa)}</span>
               <span class="extant-count font-mono">×${c.n}</span>
             </div>`).join('');
   return `
@@ -732,7 +734,7 @@ function slacTestedItem(data) {
   const { tested, background, testedLength } = data.testing;
   if (tested == null) return null;
   const parts = [`${tested} tested · ${background} background`];
-  if (data.settings.testBranches) parts.unshift(data.settings.testBranches);
+  if (data.settings.testBranches) parts.unshift(escapeHtml(data.settings.testBranches));
   if (testedLength != null) parts.push(`tested tree length ${testedLength.toFixed(4)}`);
   return parts.join(' · ');
 }
@@ -755,21 +757,21 @@ export function slacDiagnostics(data) {
   const citation = data.citation && (data.citation.doi ? `${data.citation.text} doi:${data.citation.doi}` : data.citation.text);
   return [
     slacDiagItem('Analysis Method', 'SLAC (Single-Likelihood Ancestor Counting)'),
-    slacDiagItem('Version', versions),
-    slacDiagItem('Output format', data.formatLabel),
+    slacDiagItem('Version', escapeHtml(versions)),
+    slacDiagItem('Output format', escapeHtml(data.formatLabel)),
     slacDiagItem('Codon Sites', data.numSites),
     slacDiagItem('Taxa / Sequences', data.numTaxa),
     slacDiagItem(`Global dN/dS (${slacLiteral('ω')})`, data.globalOmega == null ? null : data.globalOmega.toFixed(3)),
     slacDiagItem('Branches', slacTestedItem(data)),
     slacDiagItem('Ancestor samples', data.settings.samples),
-    slacDiagItem('Genetic code', data.settings.geneticCode),
+    slacDiagItem('Genetic code', escapeHtml(data.settings.geneticCode)),
     slacDiagItem('Ambiguities', 'Per-site values use resolved ambiguities (as hyphy3 v3 does)'),
     slacRunItem(data),
     slacDiagItem('Run time', slacSeconds(data.provenance.wallSeconds)),
-    slacDiagItem('Command', data.provenance.command, 'diag-val-wrap'),
-    slacDiagItem('Alignment SHA-256', data.provenance.alignmentSha256, 'diag-val-wrap font-mono'),
-    slacDiagItem('Method', data.description, 'diag-val-prose', 'diag-item-wide'),
-    slacDiagItem('Citation', citation, 'diag-val-prose', 'diag-item-wide')
+    slacDiagItem('Command', escapeHtml(data.provenance.command), 'diag-val-wrap'),
+    slacDiagItem('Alignment SHA-256', escapeHtml(data.provenance.alignmentSha256), 'diag-val-wrap font-mono'),
+    slacDiagItem('Method', escapeHtml(data.description), 'diag-val-prose', 'diag-item-wide'),
+    slacDiagItem('Citation', escapeHtml(citation), 'diag-val-prose', 'diag-item-wide')
   ].filter(Boolean).join('');
 }
 
@@ -783,10 +785,10 @@ export function slacNewickText(newick) {
 export function slacFitsTable(fits, formatLabel) {
   const cell = (v, digits) => (v == null ? '—' : (digits == null ? String(v) : v.toFixed(digits)));
   const rows = fits.map(f => `
-              <tr><td>${f.name}</td><td class="font-mono">${cell(f.logL, 3)}</td><td class="font-mono">${cell(f.params)}</td><td class="font-mono">${cell(f.aicc, 2)}</td></tr>`).join('');
+              <tr><td>${escapeHtml(f.name)}</td><td class="font-mono">${cell(f.logL, 3)}</td><td class="font-mono">${cell(f.params)}</td><td class="font-mono">${cell(f.aicc, 2)}</td></tr>`).join('');
   return `
         <div class="diag-item">
-          <span class="diag-lbl">Model fits (${slacLiteral(formatLabel)})</span>
+          <span class="diag-lbl">Model fits (${slacLiteral(escapeHtml(formatLabel))})</span>
           <table class="diag-fits-table">
             <thead><tr><th>Model</th><th>log L</th><th>Parameters</th><th>${slacLiteral('AICc')}</th></tr></thead>
             <tbody>${rows}

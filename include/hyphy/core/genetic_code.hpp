@@ -478,6 +478,11 @@ private:
             {48, 9},   // TAA => Tyr
             {56, 18}   // TGA => Trp
         }, {"cephalodiscidae_mtdna", "cephalodiscidae", "transl_table=33", "33"});
+
+        // 23. Bacterial, Archaeal and Plant Plastid (NCBI transl_table=11)
+        register_code("Bacterial", 22, {}, {
+            "11", "transl_table=11", "bacterial-plastid", "bacterial_plastid", "plant-plastid", "archaeal"
+        });
     }
 };
 

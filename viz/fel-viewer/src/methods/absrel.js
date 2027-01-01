@@ -633,7 +633,7 @@ export const ABSREL_CONFIG = {
     rows: data => data.allBranches,
     columns: absrelColumns,
     filters: ABSREL_FILTERS,
-    defaultFilter: hooks.filterType || 'positive',
+    defaultFilter: 'positive',
     defaultSort: { column: 'corrected_p_value', dir: 'asc' },
     search: {
       placeholder: 'Search branch name...',

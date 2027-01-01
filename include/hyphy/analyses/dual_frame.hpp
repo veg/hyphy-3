@@ -446,6 +446,7 @@ public:
         Vec64 eigenvalues = Vec64::Zero();
         Mat64 U_pi = Mat64::Zero();
         Mat64 V_pi = Mat64::Zero();
+        Vec64 pi = Vec64::Zero();
         double db_max_error = 0.0;
         double max_sym_scale = 1.0;
 
@@ -586,6 +587,7 @@ public:
         const Mat64& V = es.eigenvectors();
         out.U_pi = inv_sqrt_pi.asDiagonal() * V;
         out.V_pi = V.transpose() * sqrt_pi.asDiagonal();
+        out.pi = pi;
         out.max_sym_scale = sqrt_pi.maxCoeff() * inv_sqrt_pi.maxCoeff();
         return out;
     }
@@ -881,6 +883,7 @@ public:
                         if (!is_rev) {
                             n0 = char_to_nuc(raw[j_nt]); n1 = char_to_nuc(raw[j_nt + 1]); n2 = char_to_nuc(raw[j_nt + 2]);
                         } else {
+                            if (j_nt >= raw.size()) continue;
                             size_t r0 = raw.size() - 1 - j_nt;
                             if (r0 < 2) continue;
                             n0 = rc_nuc(raw[r0]); n1 = rc_nuc(raw[r0 - 1]); n2 = rc_nuc(raw[r0 - 2]);
@@ -898,8 +901,21 @@ public:
                     if (len >= settings.min_orf_codons && c > run_s) {
                         size_t ws = run_s, we = c - 1;
                         if (is_rev) {
-                            ws = (C - 1) - (c - 1);
+                            const size_t c_end = c - 1;
+                            ws = (C - 1) - c_end;
                             we = (C - 1) - run_s;
+                            // Trim ws rightward if the shifted antisense triplet at c_end crosses 3*ws
+                            if (off > 0 && ws < we) {
+                                const size_t j_end = 3 * c_end + static_cast<size_t>(off);
+                                if (3 * C > j_end + 3) {
+                                    const size_t r0_lo = (3 * C - 1 - j_end) - 2;
+                                    if (r0_lo < 3 * ws) {
+                                        ws += 1;
+                                    }
+                                } else {
+                                    ws += 1;
+                                }
+                            }
                         }
                         bool overlaps = false;
                         for (const auto& [ea, eb, esrc] : cand_windows) {
@@ -1080,7 +1096,18 @@ public:
                                 else { ls += -1e12; }
                             }
                         }
-                        double sm = root_pi0.dot(msg[work_tree.root_id]);
+                        FlankCtx c_root = mask_flank_for_frame(fid, get_ctx(static_cast<size_t>(work_tree.root_id), i));
+                        Vec64 root_pi_f = Vec64::Zero();
+                        double z_root = 0.0;
+                        for (int u = 0; u < 64; ++u) {
+                            double hu = (base_tbl[u] == 10) ? eps0 : 1.0;
+                            if (eps_f < 1.0 && alt_has_stop(fid, u, c_root, base_tbl)) hu *= eps_f;
+                            root_pi_f(u) = hu * aln.pi_f3x4[u];
+                            z_root += root_pi_f(u);
+                        }
+                        if (z_root > 0.0) root_pi_f /= z_root;
+                        else root_pi_f = root_pi0;
+                        double sm = root_pi_f.dot(msg[work_tree.root_id]);
                         terms[cl] = std::log(om_w[cl]) + ((sm > 0.0) ? (std::log(sm) + ls) : -1e12);
                         mx = std::max(mx, terms[cl]);
                     }

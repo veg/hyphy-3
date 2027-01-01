@@ -661,22 +661,7 @@ public:
     }
 
     void init_leaf_mapping() {
-        leaf_to_taxon.assign(tree.num_nodes(), static_cast<size_t>(-1));
-        for (const auto& node : tree.nodes) {
-            if (node.is_leaf) {
-                auto it = aln.taxon_to_index.find(node.name);
-                if (it != aln.taxon_to_index.end()) {
-                    leaf_to_taxon[node.id] = it->second;
-                } else {
-                    std::string lower = node.name;
-                    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-                    auto it_lower = aln.lower_taxon_to_index.find(lower);
-                    if (it_lower != aln.lower_taxon_to_index.end()) {
-                        leaf_to_taxon[node.id] = it_lower->second;
-                    }
-                }
-            }
-        }
+        leaf_to_taxon = LikelihoodEngine::build_leaf_to_taxon_map(tree, aln);
     }
 
     void partition_branches() {
@@ -745,10 +730,9 @@ public:
 
             if (node.is_leaf) {
                 size_t t_idx = leaf_to_taxon[node_id];
-                int8_t st = (t_idx != static_cast<size_t>(-1)) ? pattern.states[t_idx] : -1;
-                if (st >= 0 && st < S) {
-                    std::fill(M_node, M_node + S, 0.0);
-                    M_node[st] = 1.0;
+                if (t_idx != static_cast<size_t>(-1)) {
+                    Eigen::Map<Vector> M_view(M_node, S);
+                    LikelihoodEngine::init_leaf_likelihood(pattern, t_idx, S, M_view);
                 } else {
                     std::fill(M_node, M_node + S, 1.0);
                 }
@@ -869,7 +853,7 @@ public:
         res.gtr_aicc = gtr_aicc;
         res.gtr_rates = gtr_rates;
         res.mg94_params = base_params;
-        res.global_omega = base_params.beta;
+        res.global_omega = (base_params.alpha > 0.0) ? (base_params.beta / base_params.alpha) : base_params.beta;
         res.total_tested_tree_length = total_tested_length;
         res.num_tested_branches = num_tested;
         res.num_background_branches = num_background;
@@ -1766,39 +1750,57 @@ public:
                                         s_acc_avg[u][2] += ops;
                                         s_acc_avg[u][3] += opn;
                                     } else {
-                                        Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
-                                        uint64_t tmp = full_mask;
-                                        while (tmp) {
-                                            int c = slac_ctz64(tmp);
-                                            tmp &= (tmp - 1);
-                                            eps_avg += metric.EPS(parent_st, c);
-                                            epn_avg += metric.EPN(parent_st, c);
-                                            ops_avg += metric.OPS(parent_st, c);
-                                            opn_avg += metric.OPN(parent_st, c);
-                                        }
-                                        Scalar inv_k = 1.0 / static_cast<Scalar>(pc);
-                                        s_acc_avg[u][0] += (eps_avg * inv_k) * rel_bl;
-                                        s_acc_avg[u][1] += (epn_avg * inv_k) * rel_bl;
-                                        s_acc_avg[u][2] += ops_avg * inv_k;
-                                        s_acc_avg[u][3] += opn_avg * inv_k;
+                                        int8_t sampled_st = p_states[node_id];
+                                        if (sampled_st >= 0 && sampled_st < S) {
+                                            Scalar eps = metric.EPS(parent_st, sampled_st);
+                                            Scalar epn = metric.EPN(parent_st, sampled_st);
+                                            Scalar ops = metric.OPS(parent_st, sampled_st);
+                                            Scalar opn = metric.OPN(parent_st, sampled_st);
 
-                                        uint64_t res_mask = slac_pat_res_masks[u * num_taxa + t_idx];
-                                        int kr = slac_popcount64(res_mask);
-                                        Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
-                                        tmp = res_mask;
-                                        while (tmp) {
-                                            int c = slac_ctz64(tmp);
-                                            tmp &= (tmp - 1);
-                                            eps_res += metric.EPS(parent_st, c);
-                                            epn_res += metric.EPN(parent_st, c);
-                                            ops_res += metric.OPS(parent_st, c);
-                                            opn_res += metric.OPN(parent_st, c);
+                                            s_acc_res[u][0] += eps * rel_bl;
+                                            s_acc_res[u][1] += epn * rel_bl;
+                                            s_acc_res[u][2] += ops;
+                                            s_acc_res[u][3] += opn;
+
+                                            s_acc_avg[u][0] += eps * rel_bl;
+                                            s_acc_avg[u][1] += epn * rel_bl;
+                                            s_acc_avg[u][2] += ops;
+                                            s_acc_avg[u][3] += opn;
+                                        } else {
+                                            Scalar eps_avg = 0.0, epn_avg = 0.0, ops_avg = 0.0, opn_avg = 0.0;
+                                            uint64_t tmp = full_mask;
+                                            while (tmp) {
+                                                int c = slac_ctz64(tmp);
+                                                tmp &= (tmp - 1);
+                                                eps_avg += metric.EPS(parent_st, c);
+                                                epn_avg += metric.EPN(parent_st, c);
+                                                ops_avg += metric.OPS(parent_st, c);
+                                                opn_avg += metric.OPN(parent_st, c);
+                                            }
+                                            Scalar inv_k = 1.0 / static_cast<Scalar>(pc);
+                                            s_acc_avg[u][0] += (eps_avg * inv_k) * rel_bl;
+                                            s_acc_avg[u][1] += (epn_avg * inv_k) * rel_bl;
+                                            s_acc_avg[u][2] += ops_avg * inv_k;
+                                            s_acc_avg[u][3] += opn_avg * inv_k;
+
+                                            uint64_t res_mask = slac_pat_res_masks[u * num_taxa + t_idx];
+                                            int kr = slac_popcount64(res_mask);
+                                            Scalar eps_res = 0.0, epn_res = 0.0, ops_res = 0.0, opn_res = 0.0;
+                                            tmp = res_mask;
+                                            while (tmp) {
+                                                int c = slac_ctz64(tmp);
+                                                tmp &= (tmp - 1);
+                                                eps_res += metric.EPS(parent_st, c);
+                                                epn_res += metric.EPN(parent_st, c);
+                                                ops_res += metric.OPS(parent_st, c);
+                                                opn_res += metric.OPN(parent_st, c);
+                                            }
+                                            Scalar inv_kr = 1.0 / static_cast<Scalar>(kr);
+                                            s_acc_res[u][0] += (eps_res * inv_kr) * rel_bl;
+                                            s_acc_res[u][1] += (epn_res * inv_kr) * rel_bl;
+                                            s_acc_res[u][2] += ops_res * inv_kr;
+                                            s_acc_res[u][3] += opn_res * inv_kr;
                                         }
-                                        Scalar inv_kr = 1.0 / static_cast<Scalar>(kr);
-                                        s_acc_res[u][0] += (eps_res * inv_kr) * rel_bl;
-                                        s_acc_res[u][1] += (epn_res * inv_kr) * rel_bl;
-                                        s_acc_res[u][2] += ops_res * inv_kr;
-                                        s_acc_res[u][3] += opn_res * inv_kr;
                                     }
                                 } else {
                                     size_t rep_s = slac_pat_sites[u][0];

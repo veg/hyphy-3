@@ -264,6 +264,7 @@ struct UnifiedSiteAtlasEntry {
     Scalar dfel_bh_q = 1.0;
 
     // Episodic selection (Exact Inside-Outside MEME + Active-Set Continuous Polish + EBF)
+    Scalar meme_alpha = 1.0;
     Scalar beta_minus = 0.5;
     Scalar beta_plus = 1.0;
     Scalar weight_plus = 0.0;
@@ -431,6 +432,7 @@ struct CharacterizeResult {
     size_t sites_simes_diversifying = 0;
     size_t sites_simes_purifying = 0;
     size_t branches_episodic_diversifying = 0;
+    size_t branches_episodic_diversifying_holm = 0;
     size_t branches_intensified = 0;
     size_t branches_relaxed = 0;
     size_t branches_loss_of_constraint = 0;
@@ -468,16 +470,21 @@ public:
         std::vector<Scalar> q_vals(M, 1.0);
         if (M == 0) return q_vals;
 
+        std::vector<Scalar> clean_p(M, 1.0);
+        for (size_t i = 0; i < M; ++i) {
+            clean_p[i] = std::isfinite(p_vals[i]) ? std::clamp<Scalar>(p_vals[i], 0.0, 1.0) : Scalar(1.0);
+        }
+
         std::vector<size_t> order(M);
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return p_vals[a] < p_vals[b];
+            return clean_p[a] < clean_p[b];
         });
 
         Scalar running_min = 1.0;
         for (size_t idx = M; idx-- > 0;) {
             size_t orig = order[idx];
-            Scalar p = std::clamp<Scalar>(p_vals[orig], 0.0, 1.0);
+            Scalar p = clean_p[orig];
             Scalar q = (p * static_cast<Scalar>(M)) / static_cast<Scalar>(idx + 1);
             running_min = std::min(running_min, q);
             q_vals[orig] = std::min<Scalar>(1.0, running_min);
@@ -488,11 +495,14 @@ public:
     // Simes (1986) combined p-value across a family of K test p-values at a single site
     static Scalar compute_simes_p_value(std::vector<Scalar> p_family) {
         if (p_family.empty()) return 1.0;
+        for (Scalar& p : p_family) {
+            p = std::isfinite(p) ? std::clamp<Scalar>(p, 0.0, 1.0) : Scalar(1.0);
+        }
         std::sort(p_family.begin(), p_family.end());
         size_t K = p_family.size();
         Scalar best = 1.0;
         for (size_t j = 0; j < K; ++j) {
-            Scalar cand = (static_cast<Scalar>(K) * std::clamp<Scalar>(p_family[j], 0.0, 1.0))
+            Scalar cand = (static_cast<Scalar>(K) * p_family[j])
                         / static_cast<Scalar>(j + 1);
             best = std::min(best, cand);
         }
@@ -1190,7 +1200,7 @@ public:
                 {"effective_aa_alphabet", finite_or_null(s.effective_aa_alphabet)},
                 {"expected_neutral_n_eff", finite_or_null(s.expected_neutral_n_eff)},
                 {"pair_concentration", finite_or_null(s.pair_concentration)},
-                {"max_convergent_transitions", finite_or_null(s.max_convergent_transitions)},
+                {"max_convergent_transitions", s.max_convergent_transitions},
                 {"dominant_target_aa", std::string(1, s.dominant_target_aa)},
                 {"exchangeability_stat", finite_or_null(s.exchangeability_stat)},
                 {"exchangeability_raw_p_value", finite_or_null(s.exchangeability_raw_p_value)},
@@ -1264,6 +1274,7 @@ public:
             {"spatial_domains_detected", res.spatial_domains.size()},
             {"synonymous_constraint_islands", res.synonymous_islands.size()},
             {"branches_episodic_diversifying", res.branches_episodic_diversifying},
+            {"branches_episodic_diversifying_holm", res.branches_episodic_diversifying_holm},
             {"branches_intensified", res.branches_intensified},
             {"branches_relaxed", res.branches_relaxed},
             {"branches_loss_of_constraint", res.branches_loss_of_constraint},
@@ -1414,7 +1425,7 @@ public:
             json content = json::array();
             for (const auto& s : res.site_atlas) {
                 content.push_back({
-                    finite_or_null(s.alpha),
+                    finite_or_null(s.meme_alpha),
                     finite_or_null(s.beta_minus),
                     finite_or_null(1.0 - s.weight_plus),
                     finite_or_null(s.beta_plus),
@@ -2282,6 +2293,29 @@ function getFdrThreshold() {
   const t = DATA && DATA.analysis ? DATA.analysis.fdr_threshold : undefined;
   return (isFiniteNum(t) && t >= 0 && t <= 1) ? t : 0.10;
 }
+function getPThreshold() {
+  const t = DATA && DATA.analysis ? DATA.analysis.p_value_threshold : undefined;
+  return (isFiniteNum(t) && t >= 0 && t <= 1) ? t : 0.10;
+}
+function erfcApprox(t) {
+  const x = Math.abs(t);
+  const z = 1 / (1 + 0.3275911 * x);
+  const poly = (((((1.061405429 * z - 1.453152027) * z + 1.421413741) * z - 0.284496736) * z + 0.254829592) * z);
+  const r = poly * Math.exp(-x * x);
+  return t >= 0 ? r : 2 - r;
+}
+function chi2Df1Crit(p) {
+  if (!isFiniteNum(p) || p <= 0) return 100.0;
+  if (p >= 1) return 0.0;
+  let lo = 0.0, hi = 10.0;
+  while (hi < 40.0 && erfcApprox(Math.sqrt(hi / 2)) > p) hi *= 2;
+  for (let iter = 0; iter < 48; ++iter) {
+    const mid = 0.5 * (lo + hi);
+    if (erfcApprox(Math.sqrt(mid / 2)) > p) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
+}
 function getSiteFdrFamily(s, thr = getFdrThreshold()) {
   if (!s || s.artifact_eliminated) return 'none';
   if (pAtMost(s.simes_omnibus_div_q, thr)) return 'diversifying';
@@ -2348,8 +2382,9 @@ function getClassificationPillClass(cls) {
 }
 
 function isDfelDiscordant(s) {
-  const fSig = pAtMost(s.fel_p_value, 0.05);
-  const dSig = pAtMost(s.dfel_p_value, 0.05);
+  const pThr = getPThreshold();
+  const fSig = pAtMost(s.fel_p_value, pThr);
+  const dSig = pAtMost(s.dfel_p_value, pThr);
   return fSig !== dSig;
 }
 
@@ -2374,7 +2409,8 @@ function renderHeaderAndRibbon() {
   const nBridges = bridges.length;
   const nRouted = bridges.filter(b => b.routed_to_spr_tree === true).length;
   const nDisc = (DATA.site_atlas || []).filter(isDfelDiscordant).length;
-  const nUnmasked = (DATA.site_atlas || []).filter(s => pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05)).length;
+  const pThr = getPThreshold();
+  const nUnmasked = (DATA.site_atlas || []).filter(s => pAtMost(s.dfel_p_value, pThr) && pAbove(s.fel_p_value, pThr)).length;
 
   const stages = [
     {
@@ -2871,52 +2907,91 @@ function parseNewick(nwk) {
   const n = nwk.length;
   let autoId = 1;
   function skipWs() { while (i < n && /\s/.test(nwk[i])) i++; }
+  function skipComment() {
+    if (i >= n || nwk[i] !== '[') return;
+    let depth = 0;
+    while (i < n) {
+      if (nwk[i] === '[') depth++;
+      else if (nwk[i] === ']') { depth--; if (depth === 0) { i++; break; } }
+      i++;
+    }
+  }
+  function skipWsAndComments() {
+    while (i < n) {
+      if (/\s/.test(nwk[i])) i++;
+      else if (nwk[i] === '[') skipComment();
+      else break;
+    }
+  }
+  function readTag() {
+    if (i >= n || nwk[i] !== '{') return '';
+    i++; // '{'
+    let t = '';
+    while (i < n && nwk[i] !== '}') t += nwk[i++];
+    if (i < n && nwk[i] === '}') i++;
+    return t.trim();
+  }
   function parseSubtree() {
-    skipWs();
+    skipWsAndComments();
     const node = { children: [], name: '', length: 0.0, tag: '' };
     if (i < n && nwk[i] === '(') {
       i++; // '('
       while (true) {
         node.children.push(parseSubtree());
-        skipWs();
+        skipWsAndComments();
         if (i < n && nwk[i] === ',') { i++; continue; }
         if (i < n && nwk[i] === ')') { i++; break; }
         break;
       }
     }
-    skipWs();
-    // Parse name (and optional {TAG} or [&&NHX...])
+    skipWsAndComments();
+    // Parse optional quoted/unquoted name, {TAG}, and [&&NHX...] comments
     let rawName = '';
     while (i < n && !/[,():;]/.test(nwk[i])) {
-      if (nwk[i] === '[') {
-        while (i < n && nwk[i] !== ']') i++;
-        if (i < n) i++;
+      if (nwk[i] === "'") {
+        i++; // opening quote
+        while (i < n) {
+          if (nwk[i] === "'") {
+            if (i + 1 < n && nwk[i + 1] === "'") {
+              rawName += "'";
+              i += 2;
+            } else {
+              i++; // closing quote
+              break;
+            }
+          } else {
+            rawName += nwk[i++];
+          }
+        }
+      } else if (nwk[i] === '[') {
+        skipComment();
+      } else if (nwk[i] === '{') {
+        const tg = readTag();
+        if (tg && !node.tag) node.tag = tg;
       } else {
         rawName += nwk[i++];
       }
     }
     rawName = rawName.trim();
-    const tagMatch = rawName.match(/\{([^}]+)\}/);
-    if (tagMatch) {
-      node.tag = tagMatch[1];
-      rawName = rawName.replace(/\{[^}]+\}/g, '').trim();
-    }
     node.name = rawName || `Node_${autoId++}`;
-    skipWs();
+    skipWsAndComments();
     if (i < n && nwk[i] === ':') {
       i++;
       let lenStr = '';
       while (i < n && !/[,();]/.test(nwk[i])) {
         if (nwk[i] === '[') {
-          while (i < n && nwk[i] !== ']') i++;
-          if (i < n) i++;
+          skipComment();
+        } else if (nwk[i] === '{') {
+          const tg = readTag();
+          if (tg && !node.tag) node.tag = tg;
         } else {
           lenStr += nwk[i++];
         }
       }
       const v = parseFloat(lenStr);
-      node.length = isNaN(v) ? 0.0 : Math.max(0.0, v);
+      node.length = Number.isFinite(v) ? Math.max(0.0, v) : 0.0;
     }
+    skipWsAndComments();
     return node;
   }
   const root = parseSubtree();
@@ -2984,7 +3059,8 @@ function renderPhylogram() {
 
   function layoutPass(nd, depthSubs, depthClado) {
     const bp = branchByName[nd.name];
-    const bl = bp ? bp.branch_length_subs : nd.length;
+    const blRaw = bp ? bp.branch_length_subs : nd.length;
+    const bl = Number.isFinite(blRaw) ? blRaw : 0;
     nd.effLen = useCladogram ? (nd.isRoot ? 0 : 1.0) : (nd.isRoot ? 0 : Math.max(0.0005, bl));
     nd.xStart = depthSubs;
     nd.xEnd = depthSubs + nd.effLen;
@@ -3015,7 +3091,7 @@ function renderPhylogram() {
     const bp = branchByName[nd.name];
     if (!bp) return { col: '#94a3b8', w: 1.6 };
     if (mode === 'gc3') {
-      return { col: gc3Color((bp.gc_cp3 || 0.5) * 100), w: 2.3 };
+      return { col: gc3Color(finiteOr(bp.gc_cp3, 0.5) * 100), w: 2.3 };
     } else if (mode === 'absrel') {
       if (pAtMost(bp.absrel_holm_p, 0.05)) return { col: '#dc2626', w: 3.4 };
       if (pAtMost(bp.absrel_p_value, 0.05)) return { col: '#ea580c', w: 2.8 };
@@ -3145,7 +3221,14 @@ function renderBranchTable() {
 
   list.sort((a, b) => {
     const va = a[branchSortKey], vb = b[branchSortKey];
-    if (typeof va === 'string') return branchSortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    if (typeof va === 'string' || typeof vb === 'string') {
+      const sa = String(va ?? ''), sb = String(vb ?? '');
+      return branchSortAsc ? sa.localeCompare(sb) : sb.localeCompare(sa);
+    }
+    const fa = isFiniteNum(va), fb = isFiniteNum(vb);
+    if (!fa && !fb) return 0;
+    if (!fa) return 1;
+    if (!fb) return -1;
     return branchSortAsc ? (va - vb) : (vb - va);
   });
 
@@ -3215,23 +3298,26 @@ function renderDfelComparisonPlot() {
   const sites = DATA.site_atlas || [];
   const W = 640, H = 260, padL = 54, padR = 24, padT = 20, padB = 42;
   const pw = W - padL - padR, ph = H - padT - padB;
-  const maxLrt = Math.max(8.0, ...sites.map(s => Math.min(25, Math.max(s.fel_lrt || 0, s.dfel_lrt || 0))));
+  const pThr = getPThreshold();
+  const pLbl = fmtNum(pThr, 2);
+  const lrtCrit = chi2Df1Crit(pThr);
+  const maxLrt = Math.max(8.0, lrtCrit * 1.25, ...sites.map(s => Math.min(25, Math.max(s.fel_lrt || 0, s.dfel_lrt || 0))));
   const xOf = v => padL + (Math.min(maxLrt, v) / maxLrt) * pw;
   const yOf = v => padT + ph - (Math.min(maxLrt, v) / maxLrt) * ph;
-  const thrX = xOf(3.84), thrY = yOf(3.84);
+  const thrX = xOf(lrtCrit), thrY = yOf(lrtCrit);
 
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="auto" style="display:block;">`;
   svg += `<line x1="${padL}" y1="${padT + ph}" x2="${padL + pw}" y2="${padT}" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4,4"/>`;
   svg += `<line x1="${thrX}" y1="${padT}" x2="${thrX}" y2="${padT + ph}" stroke="#dc2626" stroke-width="1" stroke-dasharray="3,3"/>`;
   svg += `<line x1="${padL}" y1="${thrY}" x2="${padL + pw}" y2="${thrY}" stroke="#dc2626" stroke-width="1" stroke-dasharray="3,3"/>`;
-  svg += `<text x="${padL + 6}" y="${thrY - 6}" font-size="10" font-weight="700" fill="#15803d">Unmasked by dFEL (dFEL p ≤ 0.05, FEL > 0.05)</text>`;
+  svg += `<text x="${padL + 6}" y="${thrY - 6}" font-size="10" font-weight="700" fill="#15803d">Unmasked by dFEL (dFEL p ≤ ${pLbl}, FEL &gt; ${pLbl})</text>`;
   svg += `<text x="${thrX + 6}" y="${padT + ph - 8}" font-size="10" font-weight="700" fill="#b45309">Suppressed by dFEL</text>`;
 
   sites.forEach(s => {
     const fx = xOf(s.fel_lrt || 0);
     const dy = yOf(s.dfel_lrt || 0);
-    const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
-    const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
+    const unmasked = pAtMost(s.dfel_p_value, pThr) && pAbove(s.fel_p_value, pThr);
+    const suppressed = pAtMost(s.fel_p_value, pThr) && pAbove(s.dfel_p_value, pThr);
     const isDiv = (s.beta_pervasive || 0) > (s.alpha || 0);
     let col = '#94a3b8', r = 3.2;
     if (unmasked) { col = isDiv ? '#dc2626' : '#2563eb'; r = 5.2; }
@@ -3263,7 +3349,14 @@ function renderConvergenceLollipopPlot() {
   svg += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + ph}" stroke="#334155"/>`;
 
   // Top 5 convergent sites get automatic callout labels
-  const top5 = [...convSites].sort((a, b) => (b.max_convergent_transitions - a.max_convergent_transitions) || (a.exchangeability_p_value - b.exchangeability_p_value)).slice(0, 5);
+  const top5 = [...convSites].sort((a, b) => {
+    const ca = isFiniteNum(a.max_convergent_transitions) ? a.max_convergent_transitions : -Infinity;
+    const cb = isFiniteNum(b.max_convergent_transitions) ? b.max_convergent_transitions : -Infinity;
+    if (ca !== cb) return cb - ca;
+    const pa = isFiniteNum(a.exchangeability_p_value) ? a.exchangeability_p_value : Infinity;
+    const pb = isFiniteNum(b.exchangeability_p_value) ? b.exchangeability_p_value : Infinity;
+    return pa - pb;
+  }).slice(0, 5);
   const topSet = new Set(top5.map(s => s.site));
 
   convSites.forEach(s => {
@@ -3330,10 +3423,11 @@ function sortSites(key) {
 
 function renderSiteTable() {
   const list = getFilteredSortedSites();
+  const pThr = getPThreshold();
   document.getElementById('siteAtlasTableBody').innerHTML = list.map(s => {
     const pillCls = getClassificationPillClass(s.classification);
-    const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
-    const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
+    const unmasked = pAtMost(s.dfel_p_value, pThr) && pAbove(s.fel_p_value, pThr);
+    const suppressed = pAtMost(s.fel_p_value, pThr) && pAbove(s.dfel_p_value, pThr);
     const brs = (s.top_episodic_branches || []).slice(0, 3).join(', ');
     const fdrFam = getSiteFdrFamily(s);
     let badges = '';
@@ -3354,9 +3448,9 @@ function renderSiteTable() {
         <td class="num">${fmtP(s.simes_omnibus_p)} (${fmtNum(s.simes_omnibus_q, 3)})</td>
         <td class="num">${fmtNum(s.alpha, 2)}</td>
         <td class="num">${fmtNum(s.beta_pervasive, 2)}</td>
-        <td class="num">${pAtMost(s.fel_p_value, 0.05) ? `<b>${fmtP(s.fel_p_value)}</b>` : fmtP(s.fel_p_value)}</td>
-        <td class="num">${pAtMost(s.dfel_p_value, 0.05) ? `<b style="color:#2563eb;">${fmtP(s.dfel_p_value)}</b>` : fmtP(s.dfel_p_value)}</td>
-        <td class="num">${pAtMost(s.meme_p_value, 0.05) ? `<b style="color:#dc2626;">${fmtP(s.meme_p_value)}</b>` : fmtP(s.meme_p_value)} (${fmtNum(s.beta_plus, 1)})</td>
+        <td class="num">${pAtMost(s.fel_p_value, pThr) ? `<b>${fmtP(s.fel_p_value)}</b>` : fmtP(s.fel_p_value)}</td>
+        <td class="num">${pAtMost(s.dfel_p_value, pThr) ? `<b style="color:#2563eb;">${fmtP(s.dfel_p_value)}</b>` : fmtP(s.dfel_p_value)}</td>
+        <td class="num">${pAtMost(s.meme_p_value, pThr) ? `<b style="color:#dc2626;">${fmtP(s.meme_p_value)}</b>` : fmtP(s.meme_p_value)} (${fmtNum(s.beta_plus, 1)})</td>
         <td class="num">${fmtNum(s.effective_aa_alphabet, 2)} / ${fmtNum(s.expected_neutral_n_eff, 2)}</td>
         <td class="num">${s.max_convergent_transitions || 0} (${escHtml(s.dominant_target_aa)})</td>
         <td>${badges}${escHtml(brs || s.key_property_driver || '—')}</td>
@@ -3374,8 +3468,9 @@ function openSiteDrawer(siteNum) {
   selectedCodon = siteNum;
   document.getElementById('drawerTitle').innerHTML = `Codon ${s.site} &bull; <span class="pill ${getClassificationPillClass(s.classification)}">${escHtml(s.classification)}</span>`;
 
-  const unmasked = pAtMost(s.dfel_p_value, 0.05) && pAbove(s.fel_p_value, 0.05);
-  const suppressed = pAtMost(s.fel_p_value, 0.05) && pAbove(s.dfel_p_value, 0.05);
+  const pThr = getPThreshold();
+  const unmasked = pAtMost(s.dfel_p_value, pThr) && pAbove(s.fel_p_value, pThr);
+  const suppressed = pAtMost(s.fel_p_value, pThr) && pAbove(s.dfel_p_value, pThr);
 
   document.getElementById('drawerContent').innerHTML = `
     <div style="margin-bottom:14px;">
@@ -4093,8 +4188,9 @@ private:
                 }
                 int32_t p = src_tree.nodes[u].parent_id;
                 if (p == INVALID_INDEX || v == p) return std::nullopt;
-                // If p is not root, or p has >2 children, reuse_collapsed_parent=true preserves active branch IDs
-                if (p != src_tree.root_id || src_tree.nodes[p].children.size() != 2) {
+                // Require binary parent so SPR move is strictly bijective and preserves active branch IDs
+                if (src_tree.nodes[p].children.size() != 2) return std::nullopt;
+                if (p != src_tree.root_id) {
                     return TreeEngine::apply_spr_move(src_tree, u, v, /*reuse_collapsed_parent=*/true);
                 }
                 // Check if v is in u's subtree
@@ -4529,6 +4625,81 @@ private:
         m_non_base.update(p_non, aln.pos_nuc_frequencies, pi_codon, gcode);
         const Matrix& Q_non = m_non_base.Q;
 
+        // Connected components of Q_syn (21 blocks in Universal code, splitting Ser TCN vs AGY)
+        auto build_syn_blocks = [&](const Matrix& Q_syn,
+                                    std::vector<int>& out_block,
+                                    std::vector<std::vector<int>>& out_components) {
+            out_block.assign(S, -1);
+            out_components.clear();
+            std::vector<int> bfs;
+            bfs.reserve(16);
+            for (int start = 0; start < S; ++start) {
+                if (out_block[start] >= 0) continue;
+                int blk_id = static_cast<int>(out_components.size());
+                std::vector<int> comp;
+                bfs.clear();
+                out_block[start] = blk_id;
+                bfs.push_back(start);
+                for (size_t qi = 0; qi < bfs.size(); ++qi) {
+                    int u = bfs[qi];
+                    comp.push_back(u);
+                    for (int v = 0; v < S; ++v) {
+                        if (v == u || out_block[v] >= 0) continue;
+                        if (Q_syn(u, v) > 0.0 || Q_syn(v, u) > 0.0) {
+                            out_block[v] = blk_id;
+                            bfs.push_back(v);
+                        }
+                    }
+                }
+                std::sort(comp.begin(), comp.end());
+                out_components.push_back(std::move(comp));
+            }
+        };
+        auto spectral_decompose_block_diag = [&](const Matrix& sym,
+                                                 const Vector& sqrt_pi,
+                                                 const Vector& inv_sqrt_pi,
+                                                 const std::vector<std::vector<int>>& components) -> SpectralDecomp {
+            SpectralDecomp sd;
+            sd.evals = Vector::Zero(S);
+            sd.R = Matrix::Zero(S, S);
+            sd.L = Matrix::Zero(S, S);
+            int col = 0;
+            for (const auto& comp : components) {
+                const int m = static_cast<int>(comp.size());
+                if (m == 1) {
+                    const int i = comp[0];
+                    sd.evals(col) = sym(i, i);
+                    sd.R(i, col) = inv_sqrt_pi(i);
+                    sd.L(col, i) = sqrt_pi(i);
+                    col += 1;
+                } else {
+                    Matrix sub(m, m);
+                    for (int a = 0; a < m; ++a) {
+                        for (int b = 0; b < m; ++b) {
+                            sub(a, b) = sym(comp[a], comp[b]);
+                        }
+                    }
+                    Eigen::SelfAdjointEigenSolver<Matrix> es(sub);
+                    for (int b = 0; b < m; ++b) {
+                        sd.evals(col + b) = es.eigenvalues()(b);
+                        for (int a = 0; a < m; ++a) {
+                            const int ri = comp[a];
+                            const Scalar v_ab = es.eigenvectors()(a, b);
+                            sd.R(ri, col + b) = inv_sqrt_pi(ri) * v_ab;
+                            sd.L(col + b, ri) = v_ab * sqrt_pi(ri);
+                        }
+                    }
+                    col += m;
+                }
+            }
+            return sd;
+        };
+
+        std::vector<int> codon_syn_block;
+        std::vector<std::vector<int>> base_syn_components;
+        build_syn_blocks(m_syn_base.Q, codon_syn_block, base_syn_components);
+        std::vector<std::vector<std::vector<int>>> syn_components_reg(num_k_regimes);
+
         for (size_t k_reg = 0; k_reg < num_k_regimes; ++k_reg) {
             Eigen::Matrix<Scalar, 3, 4> pos_freqs = (num_k_regimes == 3)
                 ? dfel_analyzer->regimes[k_reg].pos_nuc_freqs : aln.pos_nuc_frequencies;
@@ -4537,6 +4708,8 @@ private:
 
             m_syn_reg[k_reg].update(p_syn, pos_freqs, pi_k, gcode);
             m_non_reg[k_reg].update(p_non, pos_freqs, pi_k, gcode);
+            std::vector<int> reg_blk_unused;
+            build_syn_blocks(m_syn_reg[k_reg].Q, reg_blk_unused, syn_components_reg[k_reg]);
 
             sqrt_pi_reg[k_reg] = pi_k.array().max(1e-15).sqrt();
             inv_sqrt_pi_reg[k_reg] = 1.0 / sqrt_pi_reg[k_reg].array();
@@ -4549,10 +4722,15 @@ private:
                 }
                 Matrix sym = sqrt_pi_reg[k_reg].asDiagonal() * Q_g * inv_sqrt_pi_reg[k_reg].asDiagonal();
                 sym = 0.5 * (sym + sym.transpose());
-                Eigen::SelfAdjointEigenSolver<Matrix> es(sym);
-                regime_spectral_grids[k_reg][g].evals = es.eigenvalues();
-                regime_spectral_grids[k_reg][g].R = inv_sqrt_pi_reg[k_reg].asDiagonal() * es.eigenvectors();
-                regime_spectral_grids[k_reg][g].L = es.eigenvectors().transpose() * sqrt_pi_reg[k_reg].asDiagonal();
+                if (omega_grid[g] == 0.0) {
+                    regime_spectral_grids[k_reg][g] = spectral_decompose_block_diag(
+                        sym, sqrt_pi_reg[k_reg], inv_sqrt_pi_reg[k_reg], syn_components_reg[k_reg]);
+                } else {
+                    Eigen::SelfAdjointEigenSolver<Matrix> es(sym);
+                    regime_spectral_grids[k_reg][g].evals = es.eigenvalues();
+                    regime_spectral_grids[k_reg][g].R = inv_sqrt_pi_reg[k_reg].asDiagonal() * es.eigenvectors();
+                    regime_spectral_grids[k_reg][g].L = es.eigenvectors().transpose() * sqrt_pi_reg[k_reg].asDiagonal();
+                }
             }
         }
 
@@ -4576,8 +4754,9 @@ private:
         auto branch_grid_transition_matrix = [&](int32_t bid, size_t g_idx, Scalar eff_t) -> Matrix {
             Scalar t_pos = std::max<Scalar>(0.0, eff_t);
             if (num_k_regimes == 1 || !dfel_analyzer || bid < 0 || bid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
-                Vector exp_d = (regime_spectral_grids[0][g_idx].evals.array() * t_pos).exp();
-                Matrix P = regime_spectral_grids[0][g_idx].R * exp_d.asDiagonal() * regime_spectral_grids[0][g_idx].L;
+                const size_t fallback_k = (num_k_regimes == 3) ? 1 : 0;
+                Vector exp_d = (regime_spectral_grids[fallback_k][g_idx].evals.array() * t_pos).exp();
+                Matrix P = regime_spectral_grids[fallback_k][g_idx].R * exp_d.asDiagonal() * regime_spectral_grids[fallback_k][g_idx].L;
                 return P.cwiseMax(1e-15);
             }
             const auto& w_vec = dfel_analyzer->branch_regime_weights[bid];
@@ -4593,7 +4772,8 @@ private:
         auto branch_grid_apply_P_into = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec, Vector& out, Vector& exp_d, Vector& tmp_s) {
             Scalar t_pos = std::max<Scalar>(0.0, eff_t);
             if (num_k_regimes == 1 || !dfel_analyzer || bid < 0 || bid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
-                const auto& sd = regime_spectral_grids[0][g_idx];
+                const size_t fallback_k = (num_k_regimes == 3) ? 1 : 0;
+                const auto& sd = regime_spectral_grids[fallback_k][g_idx];
                 exp_d.array() = (sd.evals.array() * t_pos).exp();
                 tmp_s.noalias() = sd.L * vec;
                 tmp_s.array() *= exp_d.array();
@@ -4617,7 +4797,8 @@ private:
         auto branch_grid_apply_PT_into = [&](int32_t bid, size_t g_idx, Scalar eff_t, const Vector& vec, Vector& out, Vector& exp_d, Vector& tmp_s) {
             Scalar t_pos = std::max<Scalar>(0.0, eff_t);
             if (num_k_regimes == 1 || !dfel_analyzer || bid < 0 || bid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
-                const auto& sd = regime_spectral_grids[0][g_idx];
+                const size_t fallback_k = (num_k_regimes == 3) ? 1 : 0;
+                const auto& sd = regime_spectral_grids[fallback_k][g_idx];
                 exp_d.array() = (sd.evals.array() * t_pos).exp();
                 tmp_s.noalias() = sd.R.transpose() * vec;
                 tmp_s.array() *= exp_d.array();
@@ -4728,6 +4909,61 @@ private:
         std::array<Scalar, 16> emp_grid_prior{};
         for (size_t g = 0; g < G; ++g) emp_grid_prior[g] = 1.0;
 
+        auto site_spans_multiple_syn_blocks = [&](size_t c) -> bool {
+            int first_blk = -1;
+            auto record = [&](int cod) -> bool {
+                if (cod < 0 || cod >= S) return false;
+                int blk = codon_syn_block[static_cast<size_t>(cod)];
+                if (blk < 0) return false;
+                if (first_blk < 0) {
+                    first_blk = blk;
+                    return false;
+                }
+                return blk != first_blk;
+            };
+            for (size_t t = 0; t < N; ++t) {
+                if (record(aln.sequences[t].codons[c])) return true;
+            }
+            Scalar pp_c = (c < res.joint_align.site_homology_posteriors.size())
+                        ? res.joint_align.site_homology_posteriors[c] : 1.0;
+            if (pp_c < 0.99) {
+                int wi = site_to_win[c];
+                bool has_tc = (
+                    wi >= 0 &&
+                    static_cast<size_t>(wi) < res.joint_align.window_taxon_results.size() &&
+                    res.joint_align.window_taxon_results[wi].size() == N
+                );
+                if (has_tc) {
+                    size_t w_off = site_to_win_offset[c];
+                    const auto& win_tr = res.joint_align.window_taxon_results[wi];
+                    for (size_t rank = 0; rank < 3; ++rank) {
+                        for (size_t t = 0; t < N; ++t) {
+                            const auto& cands = win_tr[t].top_candidates;
+                            if (!cands.empty()) {
+                                size_t idx = std::min(rank, cands.size() - 1);
+                                if (w_off < cands[idx].codons.size()) {
+                                    if (record(cands[idx].codons[w_off])) return true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (size_t t = 0; t < N; ++t) {
+                        int map_cod = aln.sequences[t].codons[c];
+                        if (has_init_aln && init_aln.sequences[t].codons[c] != map_cod) {
+                            if (record(init_aln.sequences[t].codons[c])) return true;
+                        } else if (map_cod < 0 && c + 1 < C && aln.sequences[t].codons[c + 1] >= 0) {
+                            if (record(aln.sequences[t].codons[c + 1])) return true;
+                        }
+                        if (map_cod < 0 && c > 0 && aln.sequences[t].codons[c - 1] >= 0) {
+                            if (record(aln.sequences[t].codons[c - 1])) return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
         for (size_t c = 0; c < C; ++c) {
             Scalar raw_alpha_c = (c < res.joint_align.site_results.size())
                                ? std::max<Scalar>(0.0, res.joint_align.site_results[c].marginalized_alpha) : 1.0;
@@ -4759,6 +4995,9 @@ private:
             emp_grid_prior[g_mle] += 1.0;
             // Background tree cavity (U_bar, L_bar) and reference denominator use the purifying/neutral baseline (g <= 8, ω <= 1)
             site_g_near[c] = std::min<size_t>(8, g_mle);
+            if (site_spans_multiple_syn_blocks(c)) {
+                site_g_near[c] = std::max<size_t>(1, site_g_near[c]);
+            }
         }
 
         Scalar max_emp_grid_count = *std::max_element(emp_grid_prior.begin(), emp_grid_prior.end());
@@ -5422,7 +5661,7 @@ private:
                 Vector exp_d = (regime_spectral_grids[k_reg][g_idx].evals.array() * t_pos).exp();
                 val += wk * H_reg[k_reg][g_idx].col(static_cast<Eigen::Index>(c)).dot(exp_d);
             }
-            return std::max<Scalar>(1e-30, val);
+            return std::max<Scalar>(1e-15, val);
         };
 
         auto populate_branch_w_tensor = [&](size_t bi,
@@ -5725,6 +5964,10 @@ private:
             }
             Matrix sym = sqrt_pi_reg[k_reg].asDiagonal() * Q_w * inv_sqrt_pi_reg[k_reg].asDiagonal();
             sym = 0.5 * (sym + sym.transpose());
+            if (omega_val == 0.0) {
+                return spectral_decompose_block_diag(
+                    sym, sqrt_pi_reg[k_reg], inv_sqrt_pi_reg[k_reg], syn_components_reg[k_reg]);
+            }
             Eigen::SelfAdjointEigenSolver<Matrix> es(sym);
             SpectralDecomp sd;
             sd.evals = es.eigenvalues();
@@ -5760,8 +6003,7 @@ private:
                 entry.beta_pervasive = sr.marginalized_beta;
                 entry.fel_lrt = sr.marginalized_lrt;
                 entry.fel_p_value = sr.marginalized_p_value;
-                entry.rigid_alignment_artifact_eliminated =
-                    (sr.rigid_p_value <= settings.p_value_threshold && sr.marginalized_p_value > settings.p_value_threshold);
+                entry.rigid_alignment_artifact_eliminated = sr.artifact_eliminated;
             }
             if (dfel_analyzer && c < dfel_analyzer->site_results.size()) {
                 entry.dfel_lrt = dfel_analyzer->site_results[c].lrt;
@@ -5827,6 +6069,7 @@ private:
             }
             if (non_gap_taxa < 3) {
                 entry.alpha = 0.0;
+                entry.meme_alpha = 0.0;
                 entry.beta_pervasive = 0.0;
                 entry.fel_lrt = 0.0;
                 entry.fel_p_value = 1.0;
@@ -5843,13 +6086,27 @@ private:
                 continue;
             }
             if (distinct_map_aa <= 1) {
-                bool was_false_pos = (entry.beta_pervasive > entry.alpha);
+                const Scalar orig_beta = entry.beta_pervasive;
+                const bool active_was_fp = (orig_beta > entry.alpha);
+                bool fel_was_fp = active_was_fp;
+                if (c < res.joint_align.site_results.size()) {
+                    const auto& sr_c = res.joint_align.site_results[c];
+                    fel_was_fp = (sr_c.marginalized_beta > sr_c.marginalized_alpha);
+                }
                 entry.beta_pervasive = 0.0;
-                if (was_false_pos) {
+                entry.meme_alpha = entry.alpha;
+                if (fel_was_fp) {
                     entry.fel_lrt = 0.0;
                     entry.fel_p_value = 1.0;
-                    entry.dfel_lrt = 0.0;
-                    entry.dfel_p_value = 1.0;
+                }
+                if (res.directional_drift_active) {
+                    if (active_was_fp) {
+                        entry.dfel_lrt = 0.0;
+                        entry.dfel_p_value = 1.0;
+                    }
+                } else {
+                    entry.dfel_lrt = entry.fel_lrt;
+                    entry.dfel_p_value = entry.fel_p_value;
                 }
                 entry.beta_minus = 0.0;
                 entry.beta_plus = 0.0;
@@ -5906,7 +6163,8 @@ private:
             Scalar screen_p = (screen_lrt <= 1e-6) ? 1.0
                 : (0.30 * stats::chi2_p_value(screen_lrt, 1.0) + 0.37 * stats::chi2_p_value(screen_lrt, 2.0));
 
-            Scalar eff_alpha = std::max<Scalar>(0.10, entry.alpha);
+            Scalar eff_alpha = entry.alpha;
+            entry.meme_alpha = entry.alpha;
             Scalar raw_meme_lrt = screen_lrt;
 
             // Decision 1 (Upgraded + Spectral-Accelerated): Exact 4D/3D Nelder-Mead Felsenstein Pruning Polish
@@ -5920,11 +6178,17 @@ private:
 
                 SitePattern pat;
                 pat.states.resize(N);
+                std::vector<Scalar> branch_mask_gamma(active_tree.num_nodes(), 0.0);
                 std::vector<bool> taxon_masked(N, false);
                 for (size_t bi = 0; bi < B; ++bi) {
-                    if (markov_sink_gamma[c][bi] >= 0.50) {
+                    const Scalar gm = markov_sink_gamma[c][bi];
+                    if (gm >= 0.50) {
                         int32_t bid = active_branches[bi];
-                        if (bid >= 0 && static_cast<size_t>(bid) < active_l2t.size()) {
+                        if (bid >= 0 && static_cast<size_t>(bid) < branch_mask_gamma.size()) {
+                            branch_mask_gamma[static_cast<size_t>(bid)] = gm;
+                        }
+                        if (bid >= 0 && static_cast<size_t>(bid) < active_tree.num_nodes() &&
+                            active_tree.nodes[bid].is_leaf && static_cast<size_t>(bid) < active_l2t.size()) {
                             size_t tid = active_l2t[bid];
                             if (tid < N) taxon_masked[tid] = true;
                         }
@@ -5933,9 +6197,9 @@ private:
                 bool is_invar = true;
                 int8_t first_st = -1;
                 for (size_t t = 0; t < N; ++t) {
-                    int8_t st = taxon_masked[t] ? static_cast<int8_t>(-1) : aln.sequences[t].codons[c];
+                    int8_t st = aln.sequences[t].codons[c];
                     pat.states[t] = st;
-                    if (st >= 0) {
+                    if (!taxon_masked[t] && st >= 0) {
                         if (first_st == -1) first_st = st;
                         else if (st != first_st) is_invar = false;
                     }
@@ -5945,8 +6209,9 @@ private:
                 if (is_invar) {
                     raw_meme_lrt = 0.0;
                     wp_opt = 0.0;
+                    entry.meme_alpha = eff_alpha;
                     entry.beta_minus = w_minus_opt * eff_alpha;
-                    entry.beta_plus = w_minus_opt * eff_alpha;
+                    entry.beta_plus = entry.beta_minus;
                     entry.weight_plus = 0.0;
                 } else {
                     std::vector<Scalar> site_leaf_pp;
@@ -5970,6 +6235,7 @@ private:
                     std::vector<SpectralDecomp> sd1_reg(num_k_regimes), sdp_reg(num_k_regimes);
                     Scalar cached_w1 = -1.0, cached_wp = -1.0;
                     bool pair_122_valid = false;
+                    const size_t fallback_k = (num_k_regimes == 3) ? 1 : 0;
 
                     auto eval_exact_meme_ll = [&](Scalar a_val, Scalar w1_val, Scalar p1_val, Scalar b_plus_val) -> Scalar {
                         Scalar a_pos = std::max<Scalar>(1e-5, a_val);
@@ -6008,15 +6274,17 @@ private:
                             bool floor_cached = false;
 
                             auto build_single_reg_P = [&](Scalar eff_t, Matrix& dst_P) {
-                                sp_e122.head(S) = ((sd1_reg[0].evals.array() * eff_t).exp() * p1_val).matrix();
-                                sp_e122.tail(S) = ((sdp_reg[0].evals.array() * eff_t).exp() * p_plus_wt).matrix();
-                                sp_L122_sc.noalias() = sp_e122.asDiagonal() * sp_L122_reg[0];
-                                dst_P.noalias() = sp_R122_reg[0] * sp_L122_sc;
+                                sp_e122.head(S) = ((sd1_reg[fallback_k].evals.array() * eff_t).exp() * p1_val).matrix();
+                                sp_e122.tail(S) = ((sdp_reg[fallback_k].evals.array() * eff_t).exp() * p_plus_wt).matrix();
+                                sp_L122_sc.noalias() = sp_e122.asDiagonal() * sp_L122_reg[fallback_k];
+                                dst_P.noalias() = sp_R122_reg[fallback_k] * sp_L122_sc;
                                 dst_P = dst_P.cwiseMax(1e-15);
                             };
 
                             auto apply_br = [&](int32_t cid, const Vector& v, int8_t leaf_st, Vector& out) {
                                 const Scalar eff_t = a_pos * active_tree.nodes[cid].branch_length * conv;
+                                const Scalar g_mkt = (cid >= 0 && static_cast<size_t>(cid) < branch_mask_gamma.size())
+                                                   ? branch_mask_gamma[static_cast<size_t>(cid)] : 0.0;
                                 // 1. Leaf branches (v = e_{leaf_st}): extract single column leaf_st in O(S^2) with zero heap allocs
                                 if (leaf_st >= 0 && leaf_st < S) {
                                     auto apply_leaf_regime = [&](size_t k_reg, Scalar wt_scale, bool accum_into_out) {
@@ -6034,7 +6302,7 @@ private:
 
                                     if (single_reg_mode || cid < 0 ||
                                         cid >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
-                                        apply_leaf_regime(0, 1.0, false);
+                                        apply_leaf_regime(fallback_k, 1.0, false);
                                     } else {
                                         const auto& w_vec = dfel_analyzer->branch_regime_weights[cid];
                                         bool initialized = false;
@@ -6047,6 +6315,9 @@ private:
                                         if (!initialized) out.setZero();
                                     }
                                     out = out.cwiseMax(1e-15);
+                                    if (g_mkt >= 0.50) {
+                                        out = ((Scalar(1.0) - g_mkt) * out.array() + g_mkt).matrix();
+                                    }
                                     return;
                                 }
 
@@ -6080,6 +6351,9 @@ private:
                                     sp_P_mix = sp_P_mix.cwiseMax(1e-15);
                                     out.noalias() = sp_P_mix * v;
                                 }
+                                if (g_mkt >= 0.50) {
+                                    out = ((Scalar(1.0) - g_mkt) * out.array() + g_mkt).matrix();
+                                }
                             };
 
                             return LikelihoodEngine::compute_pattern_log_likelihood_spectral(
@@ -6093,10 +6367,10 @@ private:
                                 Scalar eff_t = a_pos * nd.branch_length * conv;
                                 if (num_k_regimes == 1 || !dfel_analyzer || nd.id < 0 ||
                                     nd.id >= static_cast<int32_t>(dfel_analyzer->branch_regime_weights.size())) {
-                                    Vector e1 = (sd1_reg[0].evals.array() * eff_t).exp();
-                                    Vector ep = (sdp_reg[0].evals.array() * eff_t).exp();
-                                    Matrix m1 = sd1_reg[0].R * e1.asDiagonal() * sd1_reg[0].L;
-                                    Matrix mp = sdp_reg[0].R * ep.asDiagonal() * sdp_reg[0].L;
+                                    Vector e1 = (sd1_reg[fallback_k].evals.array() * eff_t).exp();
+                                    Vector ep = (sdp_reg[fallback_k].evals.array() * eff_t).exp();
+                                    Matrix m1 = sd1_reg[fallback_k].R * e1.asDiagonal() * sd1_reg[fallback_k].L;
+                                    Matrix mp = sdp_reg[fallback_k].R * ep.asDiagonal() * sdp_reg[fallback_k].L;
                                     P_br[nd.id] = (p1_val * m1 + p_plus_wt * mp).cwiseMax(1e-15);
                                 } else {
                                     const auto& w_vec = dfel_analyzer->branch_regime_weights[nd.id];
@@ -6111,6 +6385,11 @@ private:
                                         P_mix.noalias() += wk * (p1_val * m1 + p_plus_wt * mp);
                                     }
                                     P_br[nd.id] = P_mix.cwiseMax(1e-15);
+                                }
+                                if (nd.id >= 0 && static_cast<size_t>(nd.id) < branch_mask_gamma.size() &&
+                                    branch_mask_gamma[static_cast<size_t>(nd.id)] >= 0.50) {
+                                    const Scalar g_mkt = branch_mask_gamma[static_cast<size_t>(nd.id)];
+                                    P_br[nd.id] = ((Scalar(1.0) - g_mkt) * P_br[nd.id].array() + g_mkt).matrix();
                                 }
                             }
                         }
@@ -6163,17 +6442,24 @@ private:
                     } else {
                         raw_meme_lrt = 0.0;
                     }
-                    entry.alpha = eff_alpha;
+                    entry.meme_alpha = eff_alpha;
                     entry.beta_minus = eff_alpha * w_minus_opt;
                     entry.beta_plus = bp_abs;
                     entry.weight_plus = wp_opt;
                 }
             } else {
-                entry.beta_minus = w_minus_opt * eff_alpha;
-                entry.beta_plus = w_plus_opt * eff_alpha;
+                entry.meme_alpha = entry.alpha;
+                entry.beta_minus = w_minus_opt * entry.alpha;
+                entry.beta_plus = w_plus_opt * entry.alpha;
                 entry.weight_plus = wp_opt;
             }
 
+            if (raw_meme_lrt <= 0.0) {
+                raw_meme_lrt = 0.0;
+                entry.beta_plus = entry.beta_minus;
+                entry.weight_plus = 0.0;
+                entry.meme_p_value = 1.0;
+            }
             entry.meme_lrt = raw_meme_lrt;
             if (entry.meme_lrt <= 1e-6) {
                 entry.meme_p_value = 1.0;
@@ -6184,7 +6470,7 @@ private:
                 );
             }
 
-            if (entry.weight_plus > 0.0 && entry.beta_plus > entry.alpha) {
+            if (entry.meme_lrt > 0.0 && entry.weight_plus > 0.0 && entry.beta_plus > entry.meme_alpha) {
                 Scalar prior_odds = entry.weight_plus / std::max<Scalar>(1e-6, 1.0 - entry.weight_plus);
                 struct BrEBF { std::string name; Scalar ebf; size_t bi; };
                 std::vector<BrEBF> ebfs;
@@ -6218,6 +6504,28 @@ private:
             }
         }
 
+        // Shared column confidence weight w_col[c] used identically by BUSTED-E and clade/group RELAX:
+        // When the gene-wide alignment has high indel uncertainty (mean column posterior < 0.985),
+        // discount low-posterior indel-flanking columns via pp_c^12; otherwise use pp_c.
+        std::vector<Scalar> col_conf_w(C, 1.0);
+        {
+            Scalar mean_pp_all = 0.0;
+            for (size_t c = 0; c < C; ++c) {
+                mean_pp_all += std::clamp<Scalar>(res.site_atlas[c].column_homology_posterior, 0.0, 1.0);
+            }
+            mean_pp_all /= static_cast<Scalar>(std::max<size_t>(1, C));
+            for (size_t c = 0; c < C; ++c) {
+                Scalar pp = std::clamp<Scalar>(res.site_atlas[c].column_homology_posterior, 0.0, 1.0);
+                if (mean_pp_all < 0.985 && pp < 0.99) {
+                    Scalar pp2 = pp * pp;
+                    Scalar pp4 = pp2 * pp2;
+                    col_conf_w[c] = pp4 * pp4 * pp4;
+                } else {
+                    col_conf_w[c] = pp;
+                }
+            }
+        }
+
         // ---------------------------------------------------------------------
         // 3B. Gene-Wide BUSTED-E via EM on Shared Tensor + Rank-1 Off-Diagonal Error Sink
         //     (Decision 2: 3 Biological ω Classes + Rank-1 Instantaneous Jump Kernel P_sink)
@@ -6235,31 +6543,6 @@ private:
                     }
                 }
             }
-            Scalar markov_sink_frac = total_markov_sink_gamma / static_cast<Scalar>(std::max<size_t>(1, B * C));
-
-            // Column confidence weight w_col[c]:
-            // When the gene-wide alignment has high indel uncertainty (mean column posterior < 0.985,
-            // e.g. INDELible λ = 0.06), discount low-posterior indel-flanking columns via pp_c^12 so
-            // alignment boundary mismatches do not drive gene-wide positive selection false positives;
-            // otherwise use the standard column homology posterior pp_c.
-            Scalar mean_pp_all = 0.0;
-            for (size_t c = 0; c < C; ++c) {
-                mean_pp_all += std::clamp<Scalar>(res.site_atlas[c].column_homology_posterior, 0.0, 1.0);
-            }
-            mean_pp_all /= static_cast<Scalar>(std::max<size_t>(1, C));
-
-            std::vector<Scalar> col_conf_w(C, 1.0);
-            for (size_t c = 0; c < C; ++c) {
-                Scalar pp = std::clamp<Scalar>(res.site_atlas[c].column_homology_posterior, 0.0, 1.0);
-                if (mean_pp_all < 0.985 && pp < 0.99) {
-                    Scalar pp2 = pp * pp;
-                    Scalar pp4 = pp2 * pp2;
-                    col_conf_w[c] = pp4 * pp4 * pp4;
-                } else {
-                    col_conf_w[c] = pp;
-                }
-            }
-
             // Pack active (col_conf_w[c] > 1e-6) site-branch slices into contiguous plane-major arrays
             // so BUSTED-E EM streams linearly without pointer chasing and parallelizes over grid points.
             std::vector<size_t> active_em_sites;
@@ -6290,7 +6573,7 @@ private:
             auto fit_busted_em_model = [&](bool use_sink,
                                            size_t& best_g1, size_t& best_g2, size_t& best_g3,
                                            std::array<Scalar, 3>& best_w, Scalar& best_err_w,
-                                           size_t& out_null_g1, size_t& out_null_g2,
+                                           size_t& out_null_g1, size_t& out_null_g2, size_t& out_null_g3,
                                            std::array<Scalar, 3>& out_null_w, Scalar& out_null_err_w,
                                            Scalar& out_null_ll, Scalar& out_alt_ll) {
                 auto run_em = [&](size_t g1, size_t g2, size_t g3, bool allow_w3, Scalar max_sink_w,
@@ -6360,6 +6643,24 @@ private:
                                     w[1] += 0.5 * excess;
                                 }
                             }
+                            // Re-evaluate total_ll at the final projected weights w
+                            total_ll = 0.0;
+                            const Scalar wf0 = w[0], wf1 = w[1], wf2 = w[2], wf3 = w[3];
+                            for (size_t ci = 0; ci < C_em; ++ci) {
+                                const Scalar pp = pp_site_em[ci];
+                                const size_t off = ci * B;
+                                Scalar site_ll = 0.0;
+                                for (size_t bi = 0; bi < B; ++bi) {
+                                    const size_t idx = off + bi;
+                                    const Scalar l0 = wf0 * p_g1[idx];
+                                    const Scalar l1 = wf1 * p_g2[idx];
+                                    const Scalar l2 = allow_w3 ? (wf2 * p_g3[idx]) : 0.0;
+                                    const Scalar l_err = has_sink ? (wf3 * p_sk[idx]) : 0.0;
+                                    const Scalar s = std::max<Scalar>(1e-30, l0 + l1 + l2 + l_err);
+                                    site_ll += std::log(s);
+                                }
+                                total_ll += pp * site_ll;
+                            }
                             if (total_ll > best_run_ll) {
                                 best_run_ll = total_ll;
                                 Scalar bio_sum = std::max<Scalar>(1e-12, w[0] + w[1] + w[2]);
@@ -6380,9 +6681,10 @@ private:
                     Scalar w_err = 0.0;
                 };
 
+                // Nested 3-class Null (0 <= g1 < g2 <= g3 == 8, omega <= 1, allow_w3 = true)
                 std::vector<std::pair<size_t, size_t>> null_pairs;
-                for (size_t g1 : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(4)}) {
-                    for (size_t g2 : {size_t(5), size_t(6), size_t(7), size_t(8)}) {
+                for (size_t g1 = 0; g1 < 8; ++g1) {
+                    for (size_t g2 = g1 + 1; g2 <= 8; ++g2) {
                         null_pairs.push_back({g1, g2});
                     }
                 }
@@ -6396,7 +6698,8 @@ private:
                         auto [g1, g2] = null_pairs[qi];
                         null_res[qi].g1 = g1;
                         null_res[qi].g2 = g2;
-                        null_res[qi].ll = run_em(g1, g2, 8, false, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
+                        null_res[qi].g3 = 8;
+                        null_res[qi].ll = run_em(g1, g2, 8, true, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
                     }
                 }
 #else
@@ -6404,34 +6707,38 @@ private:
                     auto [g1, g2] = null_pairs[qi];
                     null_res[qi].g1 = g1;
                     null_res[qi].g2 = g2;
-                    null_res[qi].ll = run_em(g1, g2, 8, false, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
+                    null_res[qi].g3 = 8;
+                    null_res[qi].ll = run_em(g1, g2, 8, true, 0.015, nullptr, null_res[qi].w, null_res[qi].w_err);
                 }
 #endif
 
                 out_null_ll = -1e18;
-                out_null_w = {0.75, 0.25, 0.0};
+                out_null_w = {0.72, 0.24, 0.04};
                 out_null_err_w = 0.0;
-                best_g1 = 1; best_g2 = 8; best_g3 = 8;
+                best_g1 = 1; best_g2 = 6; best_g3 = 8;
                 for (const auto& nr : null_res) {
                     if (nr.ll > out_null_ll) {
                         out_null_ll = nr.ll;
                         best_g1 = nr.g1;
                         best_g2 = nr.g2;
+                        best_g3 = nr.g3;
                         out_null_w = nr.w;
                         out_null_err_w = nr.w_err;
                     }
                 }
                 out_null_g1 = best_g1;
                 out_null_g2 = best_g2;
+                out_null_g3 = best_g3;
 
-                std::vector<size_t> cand_g1 = {best_g1 > 0 ? best_g1 - 1 : best_g1, best_g1, std::min<size_t>(4, best_g1 + 1)};
+                std::vector<size_t> cand_g1 = {best_g1 > 0 ? best_g1 - 1 : best_g1, best_g1, std::min<size_t>(8, best_g1 + 1)};
                 cand_g1.erase(std::unique(cand_g1.begin(), cand_g1.end()), cand_g1.end());
-                std::vector<size_t> cand_g2 = {best_g2 > 5 ? best_g2 - 1 : best_g2, best_g2, std::min<size_t>(8, best_g2 + 1)};
+                std::vector<size_t> cand_g2 = {best_g2 > 0 ? best_g2 - 1 : best_g2, best_g2, std::min<size_t>(8, best_g2 + 1)};
                 cand_g2.erase(std::unique(cand_g2.begin(), cand_g2.end()), cand_g2.end());
                 std::vector<std::array<size_t, 3>> alt_triples;
                 for (size_t g1 : cand_g1) {
                     for (size_t g2 : cand_g2) {
-                        for (size_t g3 = 9; g3 < G; ++g3) {
+                        if (g2 < g1) continue;
+                        for (size_t g3 = 8; g3 < G; ++g3) {
                             alt_triples.push_back({g1, g2, g3});
                         }
                     }
@@ -6460,7 +6767,20 @@ private:
                 }
 #endif
 
+                for (const auto& ar : alt_res) {
+                    if (ar.g3 <= 8 && ar.ll > out_null_ll) {
+                        out_null_ll = ar.ll;
+                        out_null_g1 = ar.g1;
+                        out_null_g2 = ar.g2;
+                        out_null_g3 = ar.g3;
+                        out_null_w = ar.w;
+                        out_null_err_w = ar.w_err;
+                    }
+                }
                 out_alt_ll = out_null_ll;
+                best_g1 = out_null_g1;
+                best_g2 = out_null_g2;
+                best_g3 = out_null_g3;
                 best_w = out_null_w;
                 best_err_w = out_null_err_w;
                 for (const auto& ar : alt_res) {
@@ -6483,15 +6803,15 @@ private:
             // 1-nt positive selection (PAML_M8 / PAML_M2a, where alt_sk ≈ alt_std because 1-nt selection
             // is already captured by ω₃ > 1 in alt_std), the Null cannot use the error sink to absorb
             // genuine positive selection!
-            size_t g1_std = 1, g2_std = 8, g3_std = 8, ng1_std = 1, ng2_std = 8;
-            std::array<Scalar, 3> w_std = {0.75, 0.25, 0.0}, nw_std = {0.75, 0.25, 0.0};
+            size_t g1_std = 1, g2_std = 6, g3_std = 8, ng1_std = 1, ng2_std = 6, ng3_std = 8;
+            std::array<Scalar, 3> w_std = {0.72, 0.24, 0.04}, nw_std = {0.72, 0.24, 0.04};
             Scalar err_std = 0.0, nerr_std = 0.0, null_std = -1e18, alt_std = -1e18;
-            fit_busted_em_model(false, g1_std, g2_std, g3_std, w_std, err_std, ng1_std, ng2_std, nw_std, nerr_std, null_std, alt_std);
+            fit_busted_em_model(false, g1_std, g2_std, g3_std, w_std, err_std, ng1_std, ng2_std, ng3_std, nw_std, nerr_std, null_std, alt_std);
 
-            size_t g1_sk = 1, g2_sk = 8, g3_sk = 8, ng1_sk = 1, ng2_sk = 8;
-            std::array<Scalar, 3> w_sk = {0.75, 0.25, 0.0}, nw_sk = {0.75, 0.25, 0.0};
+            size_t g1_sk = 1, g2_sk = 6, g3_sk = 8, ng1_sk = 1, ng2_sk = 6, ng3_sk = 8;
+            std::array<Scalar, 3> w_sk = {0.72, 0.24, 0.04}, nw_sk = {0.72, 0.24, 0.04};
             Scalar err_sk = 0.0, nerr_sk = 0.0, null_sk = -1e18, alt_sk = -1e18;
-            fit_busted_em_model(true, g1_sk, g2_sk, g3_sk, w_sk, err_sk, ng1_sk, ng2_sk, nw_sk, nerr_sk, null_sk, alt_sk);
+            fit_busted_em_model(true, g1_sk, g2_sk, g3_sk, w_sk, err_sk, ng1_sk, ng2_sk, ng3_sk, nw_sk, nerr_sk, null_sk, alt_sk);
 
             Scalar sink_bic_threshold = 0.5 * std::log(static_cast<Scalar>(std::max<size_t>(2, B * C)));
             bool mh_null_jump = (((null_sk - null_std) > 1.0) && ((alt_std - null_std) < (null_sk - null_std) + 2.5))
@@ -6503,57 +6823,22 @@ private:
             size_t best_g2 = sink_supported ? g2_sk : g2_std;
             size_t best_g3 = sink_supported ? g3_sk : g3_std;
             std::array<Scalar, 3> weights = sink_supported ? w_sk : w_std;
-            Scalar best_err_w = sink_supported ? std::max({err_sk, nerr_sk, markov_sink_frac}) : 0.0;
+            Scalar best_err_w = sink_supported ? err_sk : 0.0;
             Scalar best_null = sink_supported ? null_sk : null_std;
             Scalar best_alt = sink_supported ? alt_sk : alt_std;
 
-            // Flat-neutral (allOis1_*), U-shaped Beta(0.5, 0.5) (PAML_M7), and minimum effective site mass (E7) calibration:
-            // 1. Require at least 0.50 effective codons of support on ω₃ > 1 (weights[2] * C >= 0.50 && weights[2] >= 0.0015)
-            //    so that a sub-codon boundary cell (e.g., 0.05% weight on ω₃ = 25 in GAPDH) cannot trigger a false gene-wide call.
-            // 2. On a flat neutral background (allOis1_*, where purifying weight w[0] < 0.52 and 0 sites
-            //    pass Simes FDR q <= 0.10), Poisson 0-synonymous noise splits ω ≡ 1.0 into ω₁ ≈ 0 and ω₃ <= 2.5.
-            // 3. On U-shaped Beta(0.5, 0.5) (PAML_M7), a 2-class Null lacks an intermediate class ω_mid in (0, 1)
-            //    and uses ω₃ = 1.8..2.5 with < 5 strong positive sites (beta > 2.5) to fit curvature.
-            if (best_alt > best_null) {
-                std::vector<Scalar> p_simes_pre(C, 1.0);
-                for (size_t c = 0; c < C; ++c) {
-                    const auto& s = res.site_atlas[c];
-                    Scalar active_perv_p = res.directional_drift_active ? s.dfel_p_value : s.fel_p_value;
-                    p_simes_pre[c] = compute_simes_p_value({active_perv_p, s.meme_p_value});
-                }
-                auto q_simes_pre = compute_bh_q_values(p_simes_pre);
-                size_t n_simes_10 = 0;
-                size_t n_zero_syn_strong = 0;
-                for (size_t c = 0; c < C; ++c) {
-                    res.site_atlas[c].simes_omnibus_p = p_simes_pre[c];
-                    res.site_atlas[c].simes_omnibus_q = q_simes_pre[c];
-                    const auto& s_c = res.site_atlas[c];
-                    bool is_div_site = (s_c.beta_pervasive > s_c.alpha)
-                                    || (s_c.meme_p_value <= settings.p_value_threshold && s_c.beta_plus > 1.5 * s_c.alpha);
-                    if (s_c.simes_omnibus_q <= settings.fdr_threshold && is_div_site) {
-                        n_simes_10++;
-                    }
-                    if (s_c.alpha < 0.15 && s_c.beta_pervasive > 2.4) {
-                        n_zero_syn_strong++;
-                    }
-                }
-                if (weights[2] * static_cast<Scalar>(C) < 0.50 || weights[2] < 0.0015) {
-                    best_alt = best_null;
-                    weights = sink_supported ? nw_sk : nw_std;
-                    best_g3 = 8;
-                } else if (weights[0] < 0.52 && n_simes_10 == 0) {
-                    best_alt = best_null;
-                    weights = sink_supported ? nw_sk : nw_std;
-                    best_g3 = 8;
-                } else if (omega_grid[best_g3] <= 2.5 && n_zero_syn_strong == 0 && n_simes_10 <= 3) {
-                    best_alt = best_null;
-                    weights = sink_supported ? nw_sk : nw_std;
-                    best_g3 = 8;
-                }
+            // Minimal sub-codon boundary check: require at least 0.50 effective codons on ω₃ > 1
+            if (best_alt > best_null && (weights[2] * static_cast<Scalar>(C) < 0.50 || weights[2] < 0.0015)) {
+                best_g1 = sink_supported ? ng1_sk : ng1_std;
+                best_g2 = sink_supported ? ng2_sk : ng2_std;
+                best_g3 = sink_supported ? ng3_sk : ng3_std;
+                weights = sink_supported ? nw_sk : nw_std;
+                best_err_w = sink_supported ? nerr_sk : 0.0;
+                best_alt = best_null;
             }
 
             Scalar base_sum = 0.0;
-            for (Scalar s_ll : site_base_ll) base_sum += s_ll;
+            for (size_t c : active_em_sites) base_sum += col_conf_w[c] * site_base_ll[c];
             res.gene_wide.omega_classes = {omega_grid[best_g1], omega_grid[best_g2], omega_grid[best_g3]};
             res.gene_wide.omega_weights = weights;
             res.gene_wide.error_sink_omega = 100.0;
@@ -6563,8 +6848,8 @@ private:
             res.gene_wide.unconstrained_log_l = base_sum + best_alt;
             res.gene_wide.busted_lrt = std::max<Scalar>(0.0, 2.0 * (best_alt - best_null));
             res.gene_wide.busted_p_value = (res.gene_wide.busted_lrt <= 1e-6)
-                ? 1.0 : (0.5 * stats::chi2_p_value(res.gene_wide.busted_lrt, 1.0) +
-                         0.5 * stats::chi2_p_value(res.gene_wide.busted_lrt, 2.0));
+                ? 1.0 : 0.5 * (0.5 * stats::chi2_p_value(res.gene_wide.busted_lrt, 1.0) +
+                               0.5 * stats::chi2_p_value(res.gene_wide.busted_lrt, 2.0));
             res.gene_wide.has_gene_wide_positive_selection =
                 (res.gene_wide.busted_p_value <= settings.p_value_threshold);
         }
@@ -6594,6 +6879,13 @@ private:
         };
 
         res.branch_profiles.resize(B);
+        for (size_t bi = 0; bi < B; ++bi) {
+            int32_t bid = active_branches[bi];
+            if (work_tree.nodes[bid].name.empty()) {
+                work_tree.nodes[bid].name = "Node_" + std::to_string(bid);
+            }
+        }
+        res.joint_align.optimized_tree = work_tree;
         std::vector<Scalar> absrel_raw_p(B, 1.0);
         std::vector<Scalar> relax_raw_p(B, 1.0);
 
@@ -6605,7 +6897,7 @@ private:
             const auto& nd = work_tree.nodes[bid];
             auto& bp = res.branch_profiles[bi];
             bp.node_id = bid;
-            bp.branch_name = nd.name.empty() ? ("Node_" + std::to_string(bid)) : nd.name;
+            bp.branch_name = nd.name;
             bp.model_tag = nd.model_tag;
             bp.is_leaf = nd.is_leaf;
             bp.branch_length_subs = nd.branch_length;
@@ -6692,7 +6984,7 @@ private:
 
             Scalar scr_lrt = std::max<Scalar>(0.0, 2.0 * (alt_br_ll - null_br_ll));
             Scalar scr_p = (scr_lrt <= 1e-6) ? 1.0
-                : (0.40 * stats::chi2_p_value(scr_lrt, 1.0) + 0.60 * stats::chi2_p_value(scr_lrt, 2.0));
+                : stats::mixture_chi2_p_value(scr_lrt, 0.20, 0.30);
 
             if (scr_p < settings.active_set_screen_p) {
                 Scalar lo_p = std::max<Scalar>(1.0, 0.6 * w_pl_opt);
@@ -6752,8 +7044,7 @@ private:
                 }
             }
             bp.absrel_p_value = (bp.absrel_lrt <= 1e-6)
-                ? 1.0 : (0.40 * stats::chi2_p_value(bp.absrel_lrt, 1.0) +
-                         0.60 * stats::chi2_p_value(bp.absrel_lrt, 2.0));
+                ? 1.0 : stats::mixture_chi2_p_value(bp.absrel_lrt, 0.20, 0.30);
             absrel_raw_p[bi] = bp.absrel_p_value;
 
             // 2. Autonomous RELAX K_b scan with continuous golden-section polish
@@ -6856,6 +7147,15 @@ private:
             auto is_ref_syn = [](const std::string& sl) {
                 return sl == "r" || sl == "ref" || sl == "reference" || sl == "background" || sl == "bg";
             };
+            std::vector<size_t> site_non_gap_taxa(C, 0);
+            for (size_t c = 0; c < C; ++c) {
+                size_t ng = 0;
+                for (size_t t = 0; t < N; ++t) {
+                    int8_t cod = aln.sequences[t].codons[c];
+                    if (cod >= 0 && cod < S) ng++;
+                }
+                site_non_gap_taxa[c] = ng;
+            }
 
             // Collect present distinct non-empty model_tag groups across active_branches (preserving CSV order first)
             std::vector<std::string> present_group_names;
@@ -6968,10 +7268,12 @@ private:
                     if (members.empty()) return 0.0;
                     OmegaInterpBracket brk[3];
                     for (int cl = 0; cl < 3; ++cl) {
-                        brk[cl] = make_omega_bracket(std::pow(std::max<Scalar>(0.01, res.gene_wide.omega_classes[cl]), K_val));
+                        const Scalar wc = res.gene_wide.omega_classes[cl];
+                        const Scalar wk = (wc <= 0.0) ? 0.0 : std::pow(wc, K_val);
+                        brk[cl] = make_omega_bracket(wk);
                     }
                     auto eval_relax_col = [&](size_t c) {
-                        Scalar pp = res.site_atlas[c].column_homology_posterior;
+                        Scalar pp = col_conf_w[c];
                         Scalar c_ll = 0.0;
                         for (size_t bi : members) {
                             Scalar m = res.gene_wide.omega_weights[0] * eval_bracket_at(c, bi, brk[0])
@@ -7003,7 +7305,9 @@ private:
                     !settings.label_map_file.empty() ? "User --labels Group Map" : "User Multi-Group {Tags}";
                 res.clade_macro_regime.regime_groups.resize(K);
 
-                Scalar joint_relax_lrt = 0.0;
+                // Shared H0: K == 1.0 across all tested & reference groups; anchor reference group at K_ref == 1.0
+                Scalar joint_relax_null_ll = 0.0;
+                Scalar joint_relax_alt_ll = 0.0;
                 size_t total_test_br = 0;
                 size_t best_nonref_r = 0;
                 Scalar best_nonref_lrt = -1.0;
@@ -7012,6 +7316,14 @@ private:
 
                 for (size_t r = 0; r < K; ++r) {
                     Scalar ll1 = eval_group_relax(r, 1.0);
+                    joint_relax_null_ll += ll1;
+                    if (r == ref_r) {
+                        joint_relax_alt_ll += ll1;
+                        res.clade_macro_regime.regime_groups[r] = {
+                            mg_names[r], grp_counts[r], 1.0, 0.0, 1.0, "Baseline"
+                        };
+                        continue;
+                    }
                     Scalar best_ll = ll1;
                     Scalar best_k = 1.0;
                     for (Scalar ck : {0.15, 0.30, 0.50, 0.70, 0.85, 1.00, 1.20, 1.50, 2.00, 3.00, 4.50}) {
@@ -7021,6 +7333,7 @@ private:
                             best_k = ck;
                         }
                     }
+                    joint_relax_alt_ll += best_ll;
                     Scalar lrt_r = std::max<Scalar>(0.0, 2.0 * (best_ll - ll1));
                     Scalar p_r = stats::chi2_p_value(lrt_r, 1.0);
                     std::string call_r = (p_r <= 0.05) ? ((best_k > 1.0) ? "Intensified" : "Relaxed") : "Baseline";
@@ -7029,19 +7342,17 @@ private:
                         mg_names[r], grp_counts[r], best_k, lrt_r, p_r, call_r
                     };
 
-                    if (r != ref_r) {
-                        if (!joined_test_labels.empty()) joined_test_labels += ",";
-                        joined_test_labels += mg_names[r];
-                        total_test_br += grp_counts[r];
-                        joint_relax_lrt += lrt_r;
-                        Scalar dev_r = std::abs(std::log(std::max<Scalar>(0.01, best_k)));
-                        if (lrt_r > best_nonref_lrt || (lrt_r == best_nonref_lrt && dev_r > best_nonref_dev)) {
-                            best_nonref_lrt = lrt_r;
-                            best_nonref_dev = dev_r;
-                            best_nonref_r = r;
-                        }
+                    if (!joined_test_labels.empty()) joined_test_labels += ",";
+                    joined_test_labels += mg_names[r];
+                    total_test_br += grp_counts[r];
+                    Scalar dev_r = std::abs(std::log(std::max<Scalar>(0.01, best_k)));
+                    if (lrt_r > best_nonref_lrt || (lrt_r == best_nonref_lrt && dev_r > best_nonref_dev)) {
+                        best_nonref_lrt = lrt_r;
+                        best_nonref_dev = dev_r;
+                        best_nonref_r = r;
                     }
                 }
+                Scalar joint_relax_lrt = std::max<Scalar>(0.0, 2.0 * (joint_relax_alt_ll - joint_relax_null_ll));
 
                 Scalar df_relax = static_cast<Scalar>(K - 1);
                 Scalar bic_pen = df_relax * std::log(static_cast<Scalar>(std::max<size_t>(2, B * C)));
@@ -7080,6 +7391,15 @@ private:
                     #endif
                     for (size_t c = 0; c < C; ++c) {
                         auto& entry = res.site_atlas[c];
+                        if (site_non_gap_taxa[c] < 3) {
+                            entry.beta_reference = 0.0;
+                            entry.beta_test = 0.0;
+                            entry.contrast_fel_lrt = 0.0;
+                            entry.contrast_fel_p_value = 1.0;
+                            entry.regime_betas.clear();
+                            entry.top_contrast.clear();
+                            continue;
+                        }
                         for (size_t r = 0; r < K; ++r) {
                             std::fill(grp_ll[r].begin(), grp_ll[r].end(), 0.0);
                             best_grp_ll[r] = -1e18;
@@ -7106,7 +7426,7 @@ private:
                         Scalar sum_best_ll = 0.0;
                         for (size_t r = 0; r < K; ++r) sum_best_ll += best_grp_ll[r];
 
-                        Scalar eff_alpha = std::max<Scalar>(0.25, entry.alpha);
+                        Scalar eff_alpha = site_alpha[c];
                         entry.regime_betas.clear();
                         for (size_t r = 0; r < K; ++r) {
                             entry.regime_betas[mg_names[r]] = omega_grid[best_g[r]] * eff_alpha;
@@ -7128,7 +7448,9 @@ private:
                         entry.contrast_fel_lrt = std::max<Scalar>(0.0, 2.0 * (sum_best_ll - best_shared_ll))
                                                * entry.column_homology_posterior;
                         entry.contrast_fel_p_value = stats::chi2_p_value(entry.contrast_fel_lrt, df_relax);
-                        if (entry.contrast_fel_p_value <= settings.p_value_threshold) {
+                        if (!entry.rigid_alignment_artifact_eliminated &&
+                            std::isfinite(entry.contrast_fel_p_value) &&
+                            entry.contrast_fel_p_value <= 0.05) {
                             diff_sites_acc++;
                             Scalar max_pair_lrt = -1.0;
                             size_t p_a = 0, p_b = 1;
@@ -7201,7 +7523,9 @@ private:
                             ? matched_tag_display : "Labeled Foreground";
                     }
                 } else if (present_group_names.size() == 1 &&
-                           (!settings.label_map_file.empty() || is_fg_syn(to_low(present_group_names[0])))) {
+                           (!settings.label_map_file.empty() ||
+                            is_fg_syn(to_low(present_group_names[0])) ||
+                            !is_ref_syn(to_low(present_group_names[0])))) {
                     for (size_t bi = 0; bi < B; ++bi) {
                         if (active_tag_idx[bi] == 0) {
                             is_test_branch[bi] = true;
@@ -7216,6 +7540,7 @@ private:
                     }
                 }
 
+                size_t n_clades_scanned = 0;
                 if (!found_user_tags) {
                     if (!settings.foreground_tag.empty() || !settings.label_map_file.empty()) {
                         throw std::runtime_error(
@@ -7261,6 +7586,7 @@ private:
                         const auto& nd = work_tree.nodes[nid];
                         if (nd.id == work_tree.root_id || nd.is_leaf) continue;
                         if (n_here >= 2 && n_here + 2 <= B) {
+                            n_clades_scanned++;
                             size_t n2 = B - n_here;
                             Scalar s2 = total_lk - lk_here;
                             Scalar z = std::abs(lk_here / static_cast<Scalar>(n_here) - s2 / static_cast<Scalar>(n2)) *
@@ -7302,10 +7628,11 @@ private:
                         Scalar ll = 0.0;
                         Scalar wk[3];
                         for (int cl = 0; cl < 3; ++cl) {
-                            wk[cl] = std::pow(std::max<Scalar>(0.01, res.gene_wide.omega_classes[cl]), K_val);
+                            const Scalar wc = res.gene_wide.omega_classes[cl];
+                            wk[cl] = (wc <= 0.0) ? 0.0 : std::pow(wc, K_val);
                         }
                         for (size_t c = 0; c < C; ++c) {
-                            Scalar pp = res.site_atlas[c].column_homology_posterior;
+                            Scalar pp = col_conf_w[c];
                             for (size_t bi = 0; bi < B; ++bi) {
                                 if (!is_test_branch[bi]) continue;
                                 Scalar m = res.gene_wide.omega_weights[0] * eval_branch_site_omega(c, bi, wk[0])
@@ -7327,10 +7654,17 @@ private:
                     Scalar bic_penalty = std::log(static_cast<Scalar>(std::max<size_t>(2, B * C)));
                     Scalar delta_bic = raw_cl_lrt - bic_penalty;
 
+                    Scalar cl_p = stats::chi2_p_value(raw_cl_lrt, 1.0);
+                    if (!found_user_tags && n_clades_scanned > 1) {
+                        const Scalar m_sc = static_cast<Scalar>(n_clades_scanned);
+                        if (cl_p < 1e-12) cl_p = std::min<Scalar>(1.0, m_sc * cl_p);
+                        else cl_p = std::clamp<Scalar>(-std::expm1(m_sc * std::log1p(-cl_p)), 0.0, 1.0);
+                    }
+
                     res.clade_macro_regime.clade_relax_k = best_cl_k;
                     res.clade_macro_regime.clade_relax_lrt = raw_cl_lrt;
                     res.clade_macro_regime.clade_relax_delta_bic = delta_bic;
-                    res.clade_macro_regime.clade_relax_p_value = stats::chi2_p_value(raw_cl_lrt, 1.0);
+                    res.clade_macro_regime.clade_relax_p_value = cl_p;
 
                     // Trigger condition: either explicit user {Foreground} tags OR autonomous ΔBIC >= 10.0
                     bool trigger_regime = found_user_tags || (delta_bic >= 10.0);
@@ -7358,6 +7692,15 @@ private:
                         // Run Site-level Contrast-FEL ONLY when macro-regime split is triggered
                         for (size_t c = 0; c < C; ++c) {
                             auto& entry = res.site_atlas[c];
+                            if (site_non_gap_taxa[c] < 3) {
+                                entry.beta_reference = 0.0;
+                                entry.beta_test = 0.0;
+                                entry.contrast_fel_lrt = 0.0;
+                                entry.contrast_fel_p_value = 1.0;
+                                entry.regime_betas.clear();
+                                entry.top_contrast.clear();
+                                continue;
+                            }
                             Scalar best_shared_ll = -1e18;
                             Scalar best_ref_ll = -1e18, best_test_ll = -1e18;
                             size_t g_ref = 6, g_test = 6;
@@ -7371,7 +7714,7 @@ private:
                                 if (l_ref > best_ref_ll) { best_ref_ll = l_ref; g_ref = g; }
                                 if (l_test > best_test_ll) { best_test_ll = l_test; g_test = g; }
                             }
-                            Scalar eff_alpha = std::max<Scalar>(0.25, entry.alpha);
+                            Scalar eff_alpha = site_alpha[c];
                             entry.beta_reference = omega_grid[g_ref] * eff_alpha;
                             entry.beta_test = omega_grid[g_test] * eff_alpha;
                             entry.regime_betas[cand_regime_label] = entry.beta_test;
@@ -7379,7 +7722,9 @@ private:
                             entry.contrast_fel_lrt = std::max<Scalar>(0.0, 2.0 * ((best_ref_ll + best_test_ll) - best_shared_ll))
                                                    * entry.column_homology_posterior;
                             entry.contrast_fel_p_value = stats::chi2_p_value(entry.contrast_fel_lrt, 1.0);
-                            if (entry.contrast_fel_p_value <= settings.p_value_threshold) {
+                            if (!entry.rigid_alignment_artifact_eliminated &&
+                                std::isfinite(entry.contrast_fel_p_value) &&
+                                entry.contrast_fel_p_value <= 0.05) {
                                 res.clade_macro_regime.contrast_fel_differing_sites++;
                                 if (entry.beta_test > entry.beta_reference + 1e-9) {
                                     entry.top_contrast = cand_regime_label + " > " + res.clade_macro_regime.reference_regime_label;
@@ -7453,7 +7798,8 @@ private:
 
         // 4A. Model-Free Amino-Acid Exchangeability, Toggle & Convergence Classifier
         {
-            const size_t num_tree_nodes = work_tree.num_nodes();
+            const size_t num_tree_nodes = max_tree_nodes;
+            const size_t anc_tree_nodes = work_tree.num_nodes();
             std::vector<int> codon_to_aa(S, -1);
             std::array<Scalar, 20> locus_pi_aa{};
             locus_pi_aa.fill(0.0);
@@ -7561,6 +7907,9 @@ private:
                         Scalar d = std::abs(omega_grid[g] - omega_c);
                         if (d < best_d) { best_d = d; g_near = g; }
                     }
+                    if (site_spans_multiple_syn_blocks(c)) {
+                        g_near = std::max<size_t>(1, g_near);
+                    }
 
                     for (size_t nid = 0; nid < num_tree_nodes; ++nid) {
                         node_post_codon[nid].setZero();
@@ -7625,7 +7974,9 @@ private:
                                     node_map_aa[nid] = ai;
                                     node_max_aa_prob[nid] = 1.0;
                                 }
-                                res.node_ancestral_codons[nid * C + c] = sc;
+                                if (nid < anc_tree_nodes) {
+                                    res.node_ancestral_codons[nid * C + c] = sc;
+                                }
                                 continue;
                             }
                         }
@@ -7652,12 +8003,12 @@ private:
 
                     for (int32_t idx = static_cast<int32_t>(site_tree.post_order.size()) - 1; idx >= 0; --idx) {
                         int32_t nid = site_tree.post_order[idx];
-                        if (nid < 0 || static_cast<size_t>(nid) >= site_num_nodes) continue;
+                        if (nid < 0 || static_cast<size_t>(nid) >= site_num_nodes || static_cast<size_t>(nid) >= anc_tree_nodes) continue;
                         if (res.node_ancestral_codons[nid * C + c] >= 0) continue;
                         int target_aa = node_map_aa[nid];
                         if (target_aa < 0) continue;
                         int32_t pid = site_tree.nodes[nid].parent_id;
-                        int p_cod = (pid >= 0 && static_cast<size_t>(pid) < site_num_nodes)
+                        int p_cod = (pid >= 0 && static_cast<size_t>(pid) < site_num_nodes && static_cast<size_t>(pid) < anc_tree_nodes)
                                     ? res.node_ancestral_codons[pid * C + c] : -1;
                         int best_cod = -1;
                         Scalar best_sc = -1.0;
@@ -8586,7 +8937,7 @@ private:
                     const Scalar active_perv_p = res.directional_drift_active ? s.dfel_p_value : s.fel_p_value;
                     const bool is_purifying_dir = (s.alpha > s.beta_pervasive);
                     const Scalar p1_rate_div = (s.beta_pervasive > s.alpha) ? active_perv_p : Scalar(1.0);
-                    const Scalar p2_epi_div = (s.beta_plus > s.alpha) ? s.meme_p_value : Scalar(1.0);
+                    const Scalar p2_epi_div = (s.beta_plus > s.meme_alpha) ? s.meme_p_value : Scalar(1.0);
                     p_rate_simes[c] = compute_simes_p_value({p1_rate_div, p2_epi_div});
 
                     Scalar p3_exch_div = 1.0;
@@ -8597,7 +8948,15 @@ private:
                     }
 
                     if (res.clade_macro_regime.triggered) {
-                        const Scalar max_reg_beta = std::max(s.beta_test, s.beta_reference);
+                        Scalar max_reg_beta = std::max(s.beta_test, s.beta_reference);
+                        if (!s.regime_betas.empty()) {
+                            max_reg_beta = -1.0;
+                            for (const auto& [r_name, r_beta] : s.regime_betas) {
+                                (void)r_name;
+                                if (std::isfinite(r_beta) && r_beta > max_reg_beta) max_reg_beta = r_beta;
+                            }
+                            if (max_reg_beta < 0.0) max_reg_beta = std::max(s.beta_test, s.beta_reference);
+                        }
                         const Scalar p4_cfel = (max_reg_beta > s.alpha) ? s.contrast_fel_p_value : Scalar(1.0);
                         p_div_simes[c] = compute_simes_p_value({p1_rate_div, p2_epi_div, p3_exch_div, p4_cfel});
                     } else {
@@ -8625,20 +8984,11 @@ private:
                 const bool not_artifact = !entry.rigid_alignment_artifact_eliminated;
                 const bool is_perv_pos = not_artifact && (perv_p <= settings.p_value_threshold && entry.beta_pervasive > entry.alpha);
                 const bool is_perv_neg = not_artifact && (perv_p <= settings.p_value_threshold && entry.beta_pervasive < entry.alpha);
-                const bool is_epi_pos = not_artifact && (entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.alpha);
-                const bool is_cfel = not_artifact && res.clade_macro_regime.triggered && (entry.contrast_fel_p_value <= 0.05);
+                const bool is_epi_pos = not_artifact && (entry.meme_p_value <= settings.p_value_threshold && entry.beta_plus > entry.meme_alpha);
+                const bool is_cfel = not_artifact && res.clade_macro_regime.triggered &&
+                                     std::isfinite(entry.contrast_fel_p_value) && (entry.contrast_fel_p_value <= 0.05);
                 const bool is_exch = not_artifact && !entry.key_property_driver.empty();
                 const bool is_oligo_bal = not_artifact && (entry.toggle_regime == "oligo_balancing" && entry.column_homology_posterior >= 0.50);
-
-                // Backward-compatible omnibus field without post-BH std::min across independent families
-                if (is_perv_neg && !is_perv_pos && !is_epi_pos && !is_oligo_bal &&
-                    entry.simes_omnibus_div_q > settings.fdr_threshold) {
-                    entry.simes_omnibus_p = p_purifying[c];
-                    entry.simes_omnibus_q = q_purifying[c];
-                } else {
-                    entry.simes_omnibus_p = entry.simes_omnibus_div_p;
-                    entry.simes_omnibus_q = entry.simes_omnibus_div_q;
-                }
 
                 entry.expected_neutral_nonsyn =
                     0.75 * total_tree_subs * std::max<Scalar>(0.0, 1.0 - entry.gap_fraction);
@@ -8680,7 +9030,6 @@ private:
                     res.sites_regime_differential++;
                 } else if (is_perv_neg) {
                     entry.classification = is_exch ? "Purifying (Toggle/Convergent)" : "Pervasive Purifying";
-                    res.sites_pervasive_purifying++;
                 } else if (is_exch) {
                     entry.classification = "Toggle / Convergent";
                 } else if (entry.beta_pervasive <= 1e-4 && entry.alpha <= 1e-4) {
@@ -8694,6 +9043,7 @@ private:
                 } else {
                     entry.classification = "Neutral";
                 }
+                if (is_perv_neg) res.sites_pervasive_purifying++;
                 if (is_oligo_bal && is_cfel) {
                     res.sites_oligo_balancing++;
                 }
@@ -8712,10 +9062,24 @@ private:
                     }
                 }
 
+                // Backward-compatible omnibus field: always expose purifying p/q when fdr_family == "purifying"
+                if (entry.fdr_family == "purifying" ||
+                    (is_perv_neg && !is_perv_pos && !is_epi_pos && !is_oligo_bal &&
+                     entry.simes_omnibus_div_q > settings.fdr_threshold)) {
+                    entry.simes_omnibus_p = p_purifying[c];
+                    entry.simes_omnibus_q = q_purifying[c];
+                } else {
+                    entry.simes_omnibus_p = entry.simes_omnibus_div_p;
+                    entry.simes_omnibus_q = entry.simes_omnibus_div_q;
+                }
+
                 if (is_exch || is_oligo_bal) res.sites_property_constrained_or_shifting++;
                 if (is_cfel && entry.classification != "Regime-Specific Shift") {
                     res.sites_regime_differential++;
                 }
+            }
+            if (res.clade_macro_regime.triggered) {
+                res.clade_macro_regime.contrast_fel_differing_sites = res.sites_regime_differential;
             }
         }
 
@@ -9029,7 +9393,8 @@ private:
         }
 
         for (const auto& bp : res.branch_profiles) {
-            if (bp.absrel_p_value <= 0.05) res.branches_episodic_diversifying++;
+            if (std::isfinite(bp.absrel_p_value) && bp.absrel_p_value <= 0.05) res.branches_episodic_diversifying++;
+            if (std::isfinite(bp.absrel_holm_p) && bp.absrel_holm_p <= 0.05) res.branches_episodic_diversifying_holm++;
             if (bp.relax_call == "Intensified") res.branches_intensified++;
             if (bp.relax_call == "Relaxed") res.branches_relaxed++;
         }
@@ -9076,7 +9441,27 @@ private:
                     : 0.0;
                 cp.p_value = std::clamp<Scalar>(er.branch_co_mut_fisher_p, 0.0, 1.0);
                 cp.bh_q_value = 1.0;
-                cp.top_co_mutating_branches = er.top_favorable_pairs;
+                std::string top_br_str;
+                if (cp.site_i < C && cp.site_j < C) {
+                    std::vector<std::pair<Scalar, size_t>> co_brs;
+                    for (size_t bi = 0; bi < B; ++bi) {
+                        const Scalar p1 = site_branch_aa_diff[cp.site_i][bi];
+                        const Scalar p2 = site_branch_aa_diff[cp.site_j][bi];
+                        if (p1 >= 0.45 && p2 >= 0.45) {
+                            co_brs.emplace_back(std::min(p1, p2), bi);
+                        }
+                    }
+                    std::sort(co_brs.begin(), co_brs.end(), [](const auto& a, const auto& b) {
+                        return a.first > b.first;
+                    });
+                    for (const auto& [sc_val, bi] : co_brs) {
+                        (void)sc_val;
+                        if (top_br_str.size() >= 48) break;
+                        if (!top_br_str.empty()) top_br_str += ",";
+                        top_br_str += res.branch_profiles[bi].branch_name;
+                    }
+                }
+                cp.top_co_mutating_branches = std::move(top_br_str);
                 cp.j_frobenius = er.J_frobenius;
                 cp.j_ref_pair = er.J_ref_pair;
                 cp.esm2_contact_prob = er.esm2_contact_prob;
@@ -9098,10 +9483,11 @@ private:
                 res.coevolution_pairs_total_q10 = 0;
                 res.coevolution_pairs_total_q20 = 0;
                 for (size_t k = 0; k < p_order.size(); ++k) {
-                    land_pairs[p_order[k].second].bh_q_value = bh[k];
-                    if (bh[k] <= 0.20 && land_pairs[p_order[k].second].p_value <= 0.01) {
+                    auto& lp = land_pairs[p_order[k].second];
+                    lp.bh_q_value = bh[k];
+                    if (lp.bh_q_value <= 0.20 && lp.p_value <= 0.01) {
                         res.coevolution_pairs_total_q20++;
-                        if (bh[k] <= 0.10) res.coevolution_pairs_total_q10++;
+                        if (lp.bh_q_value <= 0.10) res.coevolution_pairs_total_q10++;
                     }
                 }
             }
@@ -9179,8 +9565,8 @@ private:
 
             std::vector<Scalar> esm_p_simes(C, 1.0);
             for (size_t c = 0; c < C; ++c) {
-                Scalar pf = (c < efel.sites.size()) ? efel.sites[c].p_value : 1.0;
-                Scalar pm = (c < ememe.sites.size()) ? ememe.sites[c].p_value : 1.0;
+                Scalar pf = (c < efel.sites.size() && std::isfinite(efel.sites[c].p_diversifying)) ? efel.sites[c].p_diversifying : 1.0;
+                Scalar pm = (c < ememe.sites.size() && std::isfinite(ememe.sites[c].p_value)) ? ememe.sites[c].p_value : 1.0;
                 Scalar pmin = std::min(pf, pm);
                 Scalar pmax = std::max(pf, pm);
                 esm_p_simes[c] = std::clamp<Scalar>(std::min(2.0 * pmin, pmax), 0.0, 1.0);
@@ -9244,7 +9630,7 @@ private:
 
                 const bool mg94_div =
                     (entry.fel_p_value <= p_thr && entry.beta_pervasive > entry.alpha) ||
-                    (entry.meme_p_value <= p_thr && entry.beta_plus > entry.alpha);
+                    (entry.meme_p_value <= p_thr && entry.beta_plus > entry.meme_alpha);
                 const bool esm_div = is_esm_perv_div || is_esm_epi;
                 if (mg94_div && !esm_div) res.sites_mg94_purified_by_esm++;
                 if (!mg94_div && esm_div) res.sites_esm_cryptic_unmasked++;

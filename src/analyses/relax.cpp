@@ -200,6 +200,7 @@ nlohmann::json RELAXResult::to_modern_json(const Tree& tree, const Alignment& al
                  (settings.normalization == RELAXNormalization::SharedMixture) ? "shared_mixture" : "per_class"},
                 {"mixture_level",
                  (settings.mixture_level == RELAXMixtureLevel::BranchSite) ? "branch_site" : "site"},
+                {"p_value_threshold", finite_or_null(settings.p_value_threshold)},
                 {"refine_branch_lengths", settings.refine_branch_lengths},
                 {"max_joint_cycles", settings.max_joint_cycles}
             }
@@ -321,8 +322,14 @@ nlohmann::json RELAXResult::to_modern_json(const Tree& tree, const Alignment& al
             decision_str = "Optimization failed: " + error_message;
             j["status"] = "failed";
             j["error"] = error_message;
-        } else if (p_value <= 0.05) {
-            decision_str = (k < 1.0) ? "Relaxed selection detected on test branches" : "Intensified selection detected on test branches";
+        } else if (is_significant) {
+            if (k < 1.0) {
+                decision_str = "Relaxed selection detected on test branches";
+            } else if (k > 1.0) {
+                decision_str = "Intensified selection detected on test branches";
+            } else {
+                decision_str = "No evidence of relaxed or intensified selection";
+            }
         } else {
             decision_str = "No evidence of relaxed or intensified selection";
         }
